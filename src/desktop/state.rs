@@ -43,6 +43,7 @@ pub struct UndoRecord {
 #[derive(Default)]
 pub struct NiriState {
     pub bar_height: u32,
+    pub resize_steps: [Option<ResizeSteps>; 2],
     pub workspaces: Workspaces,
     pub windows: Windows,
     pub casts: BTreeMap<u64, Cast>,
@@ -72,6 +73,38 @@ pub struct TileDimension {
 impl TileDimension {
     pub fn percent(self) -> i32 {
         (100.0 * self.tile / self.available).round() as i32
+    }
+}
+
+/// One short run per axis for the open window menu. Percentages on screen
+/// always come from Niri, even when several requests await a client commit.
+pub struct ResizeSteps {
+    pub id: u64,
+    pub epoch: u64,
+    pub observed: TileDimension,
+    pub targets: std::collections::VecDeque<i32>,
+    pub last_step: std::time::Instant,
+}
+
+impl ResizeSteps {
+    pub fn reconcile(&mut self, id: u64, epoch: u64, axis: TileDimension) -> bool {
+        if self.id != id
+            || self.epoch != epoch
+            || self.observed.available != axis.available
+            || self.last_step.elapsed() >= std::time::Duration::from_millis(500)
+        {
+            return false;
+        }
+        if self.observed != axis {
+            // A client may commit just an intermediate size or skip straight to
+            // the last one. A different size supersedes the whole pending run.
+            let Some(index) = self.targets.iter().position(|&v| v == axis.percent()) else {
+                return false;
+            };
+            self.targets.drain(..=index);
+            self.observed = axis;
+        }
+        true
     }
 }
 
@@ -126,6 +159,7 @@ impl NiriState {
     }
 
     pub fn reset_on_disconnect(&mut self, message: impl Into<String>) {
+        self.resize_steps = [None, None];
         self.workspaces.clear();
         self.windows.clear();
         self.casts.clear();

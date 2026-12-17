@@ -11,7 +11,7 @@
 
 use super::ipc::Client;
 use super::plan::{self, LayoutSnap, Outputs, Windows, Workspaces};
-use super::state::{ClientResize, NiriState, UndoKind, UndoRecord};
+use super::state::{ClientResize, NiriState, ResizeSteps, UndoKind, UndoRecord};
 use crate::model::{Command, Service};
 use niri_ipc::{Action, ConfiguredMode, SizeChange, WorkspaceReferenceArg};
 
@@ -722,19 +722,35 @@ async fn handle_command_with_client(client: &Client, state: &mut NiriState, comm
     }
 }
 
-async fn step_size(client: &Client, state: &NiriState, id: u64, height: bool, delta: i32) {
+async fn step_size(client: &Client, state: &mut NiriState, id: u64, height: bool, delta: i32) {
     if !matches!(delta, -5 | 5) {
         return;
     }
+    let index = usize::from(height);
+    let previous = state.resize_steps[index].take();
     let Ok(windows) = fresh_windows(client).await else {
         return;
     };
     let Some(size) = windows.get(&id).and_then(|w| state.tile_dimensions(w)) else {
         return;
     };
-    let axis = size[usize::from(height)];
-    let current = axis.percent();
+    let axis = size[index];
+    let mut steps = previous
+        .and_then(|mut s| s.reconcile(id, state.epoch, axis).then_some(s))
+        .unwrap_or_else(|| ResizeSteps {
+            id,
+            epoch: state.epoch,
+            observed: axis,
+            targets: Default::default(),
+            last_step: Instant::now(),
+        });
+    let current = steps
+        .targets
+        .back()
+        .copied()
+        .unwrap_or_else(|| axis.percent());
     if (delta < 0 && current <= 5) || (delta > 0 && current >= 100) {
+        state.resize_steps[index] = Some(steps);
         return;
     }
     // Niri proportions deduct gaps, but our labels measure the actual tile.
@@ -754,24 +770,16 @@ async fn step_size(client: &Client, state: &NiriState, id: u64, height: bool, de
             change,
         }
     };
-    if !act(client, action).await {
-        return;
-    }
-    // A following click needs the applied geometry. Wait at most a few frames
-    // for a change, never retry a write or assume the app accepted the size.
-    let _ = tokio::time::timeout(Duration::from_millis(75), async {
-        loop {
-            let Ok(windows) = fresh_windows(client).await else {
-                break;
-            };
-            let observed = windows.get(&id).and_then(|w| state.tile_dimensions(w));
-            if observed.is_none_or(|s| s[usize::from(height)] != axis) {
-                break;
-            }
-            tokio::time::sleep(WIDTH_SETTLE_POLL).await;
+    if act(client, action).await {
+        // Keep at most one full sweep of the range. Never poll or block the
+        // Desktop queue waiting for a client to accept a requested size.
+        if steps.targets.len() == 20 {
+            steps.targets.pop_front();
         }
-    })
-    .await;
+        steps.targets.push_back(next);
+        steps.last_step = Instant::now();
+        state.resize_steps[index] = Some(steps);
+    }
 }
 
 async fn cycle_width(client: &Client, state: &mut NiriState, target: &str) {

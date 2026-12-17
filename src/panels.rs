@@ -1220,6 +1220,11 @@ impl Popup {
             && let Some(gesture) = self.focused_stepper(window)
         {
             cx.stop_propagation();
+            // A constrained client can keep the same percentage indefinitely.
+            // Only distinct key presses request steps, as with pointer clicks.
+            if event.is_held {
+                return;
+            }
             let x = f32::from(window.mouse_position().x);
             self.dispatch_stepper_step(gesture, direction, x, window, cx);
         }

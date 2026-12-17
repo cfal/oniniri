@@ -1363,10 +1363,73 @@ async fn menu_size_steps_target_the_column_or_row_without_focusing() {
         command.value = 5;
         exec::handle_command(&path, &mut state, command).await;
     }
-    let model = shared.lock().unwrap();
+    let mut model = shared.lock().unwrap();
+    model.advance_pending_widths();
     assert_eq!(model.widths[&2], 1.0);
     assert_eq!(model.actions.len(), 6);
     assert!(model.pending_widths.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn delayed_menu_steps_accumulate_reverse_and_expire_without_blocking_focus() {
+    let mut model = LayoutModel::new();
+    model.set_columns(10, vec![vec![1], vec![2]]);
+    model.set_focus(Some(1));
+    model.set_width(2, 0.5);
+    model.delay_width_apply_reads = 8;
+    let (_dir, path, shared, server) = start_layout_mock(model).await;
+    let mut state = state_for(&shared.lock().unwrap());
+    let step = |value| {
+        let mut command = desktop_cmd("width-step", "2");
+        command.value = value;
+        command
+    };
+    for value in [5, 5, -5, -5] {
+        exec::handle_command(&path, &mut state, step(value)).await;
+    }
+    {
+        let mut model = shared.lock().unwrap();
+        let requested: Vec<_> = model
+            .pending_widths
+            .iter()
+            .map(|&(_, width, _)| width)
+            .collect();
+        assert_eq!(requested, [0.55, 0.60, 0.55, 0.50]);
+        assert_eq!(model.widths[&2], 0.50);
+        model.pending_widths.clear();
+        model.delay_width_apply_reads = 1000;
+    }
+    exec::handle_command(&path, &mut state, step(5)).await;
+    state.resize_steps[0].as_mut().unwrap().last_step -= Duration::from_secs(1);
+    exec::handle_command(&path, &mut state, step(5)).await;
+    state.epoch += 1;
+    exec::handle_command(&path, &mut state, step(5)).await;
+    {
+        let mut model = shared.lock().unwrap();
+        assert!(
+            model
+                .pending_widths
+                .iter()
+                .all(|&(_, width, _)| width == 0.55)
+        );
+        model.pending_widths.clear();
+        model.set_width(2, 0.8);
+    }
+    // The fresh 80% is external. A client ignoring all requests cannot
+    // cause more than four writes, and the next Focus runs immediately.
+    for _ in 0..32 {
+        exec::handle_command(&path, &mut state, step(5)).await;
+    }
+    exec::handle_command(&path, &mut state, desktop_cmd("focus", "2")).await;
+    let model = shared.lock().unwrap();
+    let requested: Vec<_> = model
+        .pending_widths
+        .iter()
+        .map(|&(_, width, _)| width)
+        .collect();
+    assert_eq!(requested, [0.85, 0.90, 0.95, 1.0]);
+    assert_eq!(model.focused, Some(2));
     server.abort();
 }
 

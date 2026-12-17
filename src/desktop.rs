@@ -132,10 +132,11 @@ async fn run_with_source(mut ctx: Context, source: SocketSource) {
             changed = settings.changed(), if settings_open => {
                 match changed {
                     Ok(()) => {
-                        current_settings = {
-                            let _ = settings.borrow_and_update();
-                            settings.borrow().clone()
-                        };
+                        let new_settings = settings.borrow_and_update().clone();
+                        if current_settings.panel_epoch != new_settings.panel_epoch {
+                            state.resize_steps = [None, None];
+                        }
+                        current_settings = new_settings;
                         state.bar_height = current_settings.config.bar.height;
                         let hidden = current_settings.config.hidden_apps.clone();
                         ctx.publish(view::build_view_for_panel(
