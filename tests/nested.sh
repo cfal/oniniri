@@ -397,7 +397,7 @@ echo 'Compact task icon painted above the focus edge'
 # Niri can restore the pre-F2 view even when IPC reports the right
 # column order and sizes. Check the actual clients across both halves.
 visible_pair() {
-    grim -s 1 -g '0,600 1800x2' -t ppm - | python3 -c '
+    grim -s 1 -g "0,${3:-600} 1800x2" -t ppm - | python3 -c '
 import sys
 s = sys.stdin.buffer
 assert s.readline().strip() == b"P6"
@@ -407,6 +407,7 @@ def client(x):
     r, g, b = row[3*x:3*x+3]
     if g > max(r, b) + 35: return "Files"
     if b > max(r, g) + 35: return "Browser"
+    if r > max(g, b) + 50: return "Lower"
     return "Editor" if max(r, g, b) < 60 else "unknown"
 sys.exit(0 if all(client(x) == sys.argv[1 + x//900] for x in range(50,1800,100)) else 1)
 ' "$1" "$2"
@@ -538,6 +539,36 @@ niri msg action focus-window --id "$editor"
 niri msg action reset-window-height
 wait_for windows "$original"
 echo 'Right-click on the split control kept the column width and placed the partner below'
+# With five 360px buttons, split the second tile (Files), then stack the
+# last tile under Browser. Bringing Lower past Neighbor must not scroll
+# Files off the left of the screen. Verify both rows, not just IPC order.
+niri msg action focus-window --id "$browser"
+open_window Neighbor '#554411'
+open_window Lower '#982527'
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser","Neighbor","Lower"]'
+niri msg action focus-window --id "$files"
+niri msg action maximize-window-to-edges --id "$files"
+wait_for visible_pair Files Files
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1068 14
+sleep .2
+wlrctl pointer click
+wait_for visible_pair Files Browser
+wlrctl pointer move -168 0
+wlrctl pointer click
+wait_for windows "any(.[]; .id==$browser and .is_focused)"
+wlrctl pointer move 888 0
+sleep .2
+wlrctl pointer click right
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser","Lower","Neighbor"] and .[2].is_focused and .[3].layout.pos_in_scrolling_layout==[3,2] and all(.[2:4][]; (.layout.tile_size[1]-547.5|fabs)<3)'
+wait_for visible_pair Files Browser 300
+wait_for visible_pair Files Lower 850
+for name in Lower Neighbor; do
+    niri msg action close-window --id "$(niri msg -j windows | jq -r --arg name "$name" '.[]|select(.app_id==$name)|.id')"
+done
+wait_for windows 'length==3'
+niri msg action focus-window --id "$editor"
+echo 'Stacking beneath the right half kept both halves in view'
 # Also exercise the dedicated F1 workspace. A task menu takes keyboard
 # focus, but the strip must still show the apps on the ordinary workspace.
 niri msg action unset-workspace-name terminal

@@ -39,7 +39,9 @@ If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for 
 | Double-click, middle-click, right-click | Maximize or restore, request close, or open a compact menu of available window actions. Close is at the bottom. |
 | Wheel over overflowing tasks | Scroll without changing focus. Hover a truncated title for the full text. |
 
-The **◫** control covers the last 24 logical pixels of the button. Both clicks keep keyboard focus on the original window and require two single-window tiled columns on the same workspace. Niri applies its normal gaps and application size constraints. Shift+click anywhere on the button, the window menu's split action and `ctl split` still give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
+The **◫** control covers the last 24 logical pixels of the button. Both clicks require two single-window tiled columns on the same workspace. Moving a column can briefly change focus. If you split A and B side by side, then stack C below B, Oniniri uses the last split to keep A visible on the left and return focus to B. This requires A and B to retain their original split widths and order. Niri applies its normal gaps and application size constraints.
+
+Shift+click anywhere on the button, the window menu's split action and `ctl split` give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
 
 Right-click a tiled window's button to adjust **Width** for the whole column or **Height** for that window's row. The **−** and **+** buttons change the size in 5 percentage point steps and leave the menu open. You can also select a row with ↑ or ↓ and adjust it with ← or →. The percentages reflect Niri's reported tile size relative to the monitor, excluding the bar. Gaps, other reserved space and application limits can affect the result.
 

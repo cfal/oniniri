@@ -369,6 +369,7 @@ struct LayoutModel {
     actions: Vec<Action>,
     output_requests: Vec<(String, OutputAction)>,
     reject_focus: bool,
+    reject_focus_id: Option<u64>,
     reject_move_index: bool,
     reject_set_width: bool,
     steal_focus_after_focus: Option<u64>,
@@ -403,6 +404,7 @@ impl LayoutModel {
             actions: Vec::new(),
             output_requests: Vec::new(),
             reject_focus: false,
+            reject_focus_id: None,
             reject_move_index: false,
             reject_set_width: false,
             steal_focus_after_focus: None,
@@ -618,7 +620,7 @@ impl LayoutModel {
         self.actions.push(action.clone());
         match action {
             Action::FocusWindow { id } => {
-                if self.reject_focus {
+                if self.reject_focus || self.reject_focus_id == Some(id) {
                     return Err("focus rejected".to_string());
                 }
                 if self.windows.contains_key(&id) {
@@ -1999,6 +2001,90 @@ async fn rejected_glyph_move_restores_anchor_without_resizing_or_consuming() {
                 Action::FocusWindow { id: 2 },
             ]
         ));
+        assert!(state.undo.is_none());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn stacking_on_the_right_reveals_only_the_previous_split_peer() {
+    for (partner, expected_focuses) in [
+        (5, vec![5, 2, 3]), // From further right.
+        (1, vec![1, 2, 3]), // From the other side of the pair.
+        (4, vec![]),        // Already alongside the anchor.
+        (2, vec![2, 3]),    // Consuming the left peer itself.
+    ] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3], vec![4]]);
+        model.set_focus(Some(2));
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut split = desktop_cmd("split-right", "3");
+        split.input = "2".into();
+        exec::handle_command(&path, &mut state, split).await;
+        assert!(state.undo_valid());
+        {
+            let mut model = shared.lock().unwrap();
+            // A new window outside the pair shouldn't invalidate it.
+            model.set_columns(10, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
+            model.set_focus(Some(3));
+            model.clear_actions();
+            sync_windows(&mut state, &model);
+        }
+        let mut stack = desktop_cmd("split-below", &partner.to_string());
+        stack.input = "3".into();
+        exec::handle_command(&path, &mut state, stack).await;
+        let model = shared.lock().unwrap();
+        let focuses: Vec<_> = model
+            .actions
+            .iter()
+            .filter_map(|action| match action {
+                Action::FocusWindow { id } => Some(*id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(focuses, expected_focuses);
+        assert_eq!(model.focused, Some(3));
+        assert!(model.columns[&10].contains(&vec![3, partner]));
+        assert_eq!(model.widths[&3], 0.5);
+        assert_eq!(model.widths[&partner], 0.5);
+        assert!(state.undo.is_none());
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn stacking_rechecks_layout_and_focus_while_revealing_the_left_peer() {
+    for reject in [true, false] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
+        model.set_focus(Some(2));
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut split = desktop_cmd("split-right", "3");
+        split.input = "2".into();
+        exec::handle_command(&path, &mut state, split).await;
+        {
+            let mut model = shared.lock().unwrap();
+            model.set_focus(Some(3));
+            model.clear_actions();
+            if reject {
+                model.reject_focus_id = Some(2);
+            } else {
+                model.swap_on_focus = Some((2, 1, 4));
+            }
+            sync_windows(&mut state, &model);
+        }
+        let mut stack = desktop_cmd("split-below", "5");
+        stack.input = "3".into();
+        exec::handle_command(&path, &mut state, stack).await;
+        let model = shared.lock().unwrap();
+        assert_eq!(model.focused, Some(if reject { 3 } else { 2 }));
+        assert!(model.columns[&10].iter().all(|col| col.len() == 1));
+        assert!(model.actions.iter().all(|a| matches!(
+            a,
+            Action::FocusWindow { .. } | Action::MoveColumnToIndex { .. }
+        )));
         assert!(state.undo.is_none());
         server.abort();
     }

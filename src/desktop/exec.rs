@@ -1070,6 +1070,34 @@ async fn split_below(
     .await;
 }
 
+/// Only revisit a known split pair. Windows outside the pair may have
+/// appeared or closed since the split, invalidating a full layout Undo.
+fn split_left_peer(
+    previous: &UndoRecord,
+    before: &LayoutSnap,
+    workspace_id: u64,
+    focused_id: u64,
+    chosen_id: u64,
+) -> Option<u64> {
+    if previous.kind == UndoKind::Move || !previous.affected_ids.contains(&focused_id) {
+        return None;
+    }
+    let pair = before
+        .workspaces
+        .get(&workspace_id)?
+        .columns
+        .windows(2)
+        .find(|pair| pair[1].members == [focused_id])?;
+    let &[left] = pair[0].members.as_slice() else {
+        return None;
+    };
+    if left == chosen_id || !previous.affected_ids.contains(&left) {
+        return None;
+    }
+    let saved = &previous.after.workspaces.get(&workspace_id)?.columns;
+    saved.windows(2).any(|old| old == pair).then_some(left)
+}
+
 async fn execute_split(
     client: &Client,
     state: &mut NiriState,
@@ -1219,7 +1247,7 @@ async fn execute_split(
         {
             return;
         }
-        state.undo = None;
+        let previous = state.undo.take();
         let moved = act(
             client,
             Action::MoveColumnToIndex {
@@ -1240,6 +1268,29 @@ async fn execute_split(
                 || !(actual == expected_columns || (!moved && actual == pre_move_columns))
             {
                 return;
+            }
+            // Moving a distant partner scrolls the viewport to it. For
+            // A | B -> A | (B/C), focusing B alone leaves A offscreen.
+            // Reveal A first, then return to B before consuming C.
+            if moved
+                && kind == SplitKind::Below
+                && let Some(left) = previous.as_ref().and_then(|record| {
+                    split_left_peer(record, &before, workspace_id, focused_id, chosen_id)
+                })
+            {
+                match focus_and_confirm(client, left, workspace_id, &actual).await {
+                    FocusCheck::Confirmed(_) => {}
+                    FocusCheck::Conflict => return,
+                    FocusCheck::Unavailable => {
+                        if let Ok(check) = fresh_windows(client).await
+                            && matches!(plan::focused_window_id(&check), Some(id) if id == left || id == chosen_id)
+                            && column_signature(&check, workspace_id) == actual
+                        {
+                            let _ = act(client, Action::FocusWindow { id: focused_id }).await;
+                        }
+                        return;
+                    }
+                }
             }
             latest = match focus_and_confirm(client, focused_id, workspace_id, &actual).await {
                 FocusCheck::Confirmed(windows) => windows,
