@@ -2054,6 +2054,41 @@ async fn stacking_on_the_right_reveals_only_the_previous_split_peer() {
 }
 
 #[tokio::test]
+async fn proportional_split_with_gaps_preserves_the_view_without_granting_undo() {
+    let mut model = LayoutModel::new();
+    model.gap = 16.0;
+    model.set_columns(10, vec![vec![1], vec![2], vec![3], vec![4]]);
+    model.set_focus(Some(2));
+    let (_dir, path, shared, server) = start_layout_mock(model).await;
+    let mut state = state_for(&shared.lock().unwrap());
+    // The focused window is the right member of this proportional split.
+    exec::handle_command(&path, &mut state, desktop_cmd("split", "1")).await;
+    assert!(state.undo.is_none());
+    let pair = state.split_pair.unwrap();
+    assert_eq!(pair.ids, [1, 2]);
+    assert_eq!(pair.widths, [476.0, 476.0]);
+    shared.lock().unwrap().clear_actions();
+    let mut stack = desktop_cmd("split-below", "4");
+    stack.input = "2".into();
+    exec::handle_command(&path, &mut state, stack).await;
+    let model = shared.lock().unwrap();
+    assert!(matches!(
+        model.actions.as_slice(),
+        [
+            Action::FocusWindow { id: 4 },
+            Action::MoveColumnToIndex { .. },
+            Action::FocusWindow { id: 1 },
+            Action::FocusWindow { id: 2 },
+            ..
+        ]
+    ));
+    assert_eq!(model.columns[&10], vec![vec![1], vec![2, 4], vec![3]]);
+    assert!(state.undo.is_none());
+    assert!(state.split_pair.is_none());
+    server.abort();
+}
+
+#[tokio::test]
 async fn stacking_rechecks_layout_and_focus_while_revealing_the_left_peer() {
     for reject in [true, false] {
         let mut model = LayoutModel::new();

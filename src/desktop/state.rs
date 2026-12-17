@@ -40,6 +40,14 @@ pub struct UndoRecord {
     pub moved_original_index: Option<usize>,
 }
 
+/// A viewport hint, independent of whether the split can safely be undone.
+#[derive(Clone, Copy)]
+pub struct SplitPair {
+    pub workspace: u64,
+    pub ids: [u64; 2],
+    pub widths: [f64; 2],
+}
+
 #[derive(Default)]
 pub struct NiriState {
     pub bar_height: u32,
@@ -56,6 +64,7 @@ pub struct NiriState {
     pub last_ordinary_ws: HashMap<String, u64>,
     pub connection_error: Option<String>,
     pub undo: Option<UndoRecord>,
+    pub split_pair: Option<SplitPair>,
     pub last_screenshot: Option<String>,
     pub epoch: u64,
     pub connected: bool,
@@ -158,6 +167,11 @@ impl NiriState {
         self.got_windows = false;
     }
 
+    pub fn forget_layout(&mut self) {
+        self.undo = None;
+        self.split_pair = None;
+    }
+
     pub fn reset_on_disconnect(&mut self, message: impl Into<String>) {
         self.resize_steps = [None, None];
         self.workspaces.clear();
@@ -170,7 +184,7 @@ impl NiriState {
         self.connected = false;
         self.socket_identity = None;
         self.last_ordinary_ws.clear();
-        self.undo = None;
+        self.forget_layout();
         self.last_screenshot = None;
         self.connection_error = Some(message.into());
     }
@@ -190,7 +204,7 @@ impl NiriState {
 
         let changed = self.outputs_loaded && geometry(&self.outputs) != geometry(&outputs);
         if changed {
-            self.undo = None;
+            self.forget_layout();
         }
         self.outputs = outputs;
         self.outputs_loaded = true;
@@ -265,6 +279,9 @@ impl NiriState {
             Event::WindowClosed { id } => {
                 let before = plan::focused_window_id(&self.windows);
                 self.windows.remove(&id);
+                if self.split_pair.is_some_and(|pair| pair.ids.contains(&id)) {
+                    self.split_pair = None;
+                }
                 if plan::focused_window_id(&self.windows) != before {
                     self.bump_focus_revision();
                 }

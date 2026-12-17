@@ -11,7 +11,7 @@
 
 use super::ipc::Client;
 use super::plan::{self, LayoutSnap, Outputs, Windows, Workspaces};
-use super::state::{ClientResize, NiriState, ResizeSteps, UndoKind, UndoRecord};
+use super::state::{ClientResize, NiriState, ResizeSteps, SplitPair, UndoKind, UndoRecord};
 use crate::model::{Command, Service};
 use niri_ipc::{Action, ConfiguredMode, SizeChange, WorkspaceReferenceArg};
 
@@ -197,7 +197,7 @@ impl Width {
 
 enum SettleOutcome {
     Verified(Windows),
-    Timeout,
+    Timeout(Windows),
     Conflict,
 }
 
@@ -245,7 +245,7 @@ async fn wait_split_widths_settled(
             return SettleOutcome::Verified(windows);
         }
         if started.elapsed() >= WIDTH_SETTLE_TIMEOUT {
-            return SettleOutcome::Timeout;
+            return SettleOutcome::Timeout(windows);
         }
         tokio::time::sleep(WIDTH_SETTLE_POLL).await;
     }
@@ -290,7 +290,7 @@ async fn wait_undo_widths_settled(
             return SettleOutcome::Verified(windows);
         }
         if started.elapsed() >= WIDTH_SETTLE_TIMEOUT {
-            return SettleOutcome::Timeout;
+            return SettleOutcome::Timeout(windows);
         }
         tokio::time::sleep(WIDTH_SETTLE_POLL).await;
     }
@@ -1070,32 +1070,30 @@ async fn split_below(
     .await;
 }
 
-/// Only revisit a known split pair. Windows outside the pair may have
-/// appeared or closed since the split, invalidating a full layout Undo.
-fn split_left_peer(
-    previous: &UndoRecord,
-    before: &LayoutSnap,
-    workspace_id: u64,
-    focused_id: u64,
-    chosen_id: u64,
-) -> Option<u64> {
-    if previous.kind == UndoKind::Move || !previous.affected_ids.contains(&focused_id) {
-        return None;
+impl SplitPair {
+    /// The two windows must still be adjacent singletons in the saved order.
+    /// Let unrelated windows open or close without losing the pair.
+    fn left_peer(
+        self,
+        windows: &Windows,
+        columns: &[(usize, Vec<u64>)],
+        workspace: u64,
+        focused: u64,
+        chosen: u64,
+    ) -> Option<u64> {
+        let [left, right] = self.ids;
+        (self.workspace == workspace
+            && right == focused
+            && left != chosen
+            && columns
+                .windows(2)
+                .any(|p| p[0].1 == [left] && p[1].1 == [right])
+            && self
+                .ids
+                .map(|id| windows.get(&id).map(|w| w.layout.tile_size.0))
+                == self.widths.map(Some))
+        .then_some(left)
     }
-    let pair = before
-        .workspaces
-        .get(&workspace_id)?
-        .columns
-        .windows(2)
-        .find(|pair| pair[1].members == [focused_id])?;
-    let &[left] = pair[0].members.as_slice() else {
-        return None;
-    };
-    if left == chosen_id || !previous.affected_ids.contains(&left) {
-        return None;
-    }
-    let saved = &previous.after.workspaces.get(&workspace_id)?.columns;
-    saved.windows(2).any(|old| old == pair).then_some(left)
 }
 
 async fn execute_split(
@@ -1157,7 +1155,7 @@ async fn execute_split(
             return;
         };
         if column_size(&current, workspace_id, column) > 1 {
-            state.undo = None;
+            state.forget_layout();
             if client
                 .action(Action::ConsumeOrExpelWindowRight { id: Some(selected) })
                 .await
@@ -1247,7 +1245,8 @@ async fn execute_split(
         {
             return;
         }
-        let previous = state.undo.take();
+        let previous = state.split_pair;
+        state.forget_layout();
         let moved = act(
             client,
             Action::MoveColumnToIndex {
@@ -1274,8 +1273,14 @@ async fn execute_split(
             // Reveal A first, then return to B before consuming C.
             if moved
                 && kind == SplitKind::Below
-                && let Some(left) = previous.as_ref().and_then(|record| {
-                    split_left_peer(record, &before, workspace_id, focused_id, chosen_id)
+                && let Some(left) = previous.and_then(|pair| {
+                    pair.left_peer(
+                        &latest,
+                        &pre_move_columns,
+                        workspace_id,
+                        focused_id,
+                        chosen_id,
+                    )
                 })
             {
                 match focus_and_confirm(client, left, workspace_id, &actual).await {
@@ -1327,7 +1332,7 @@ async fn execute_split(
         return;
     }
 
-    state.undo = None;
+    state.forget_layout();
     if kind == SplitKind::Below {
         split_below(
             client,
@@ -1418,7 +1423,7 @@ async fn execute_split(
             return;
         }
     }
-    let after_windows = match wait_split_widths_settled(
+    let (after_windows, verified) = match wait_split_widths_settled(
         client,
         state,
         state.epoch,
@@ -1435,31 +1440,12 @@ async fn execute_split(
     )
     .await
     {
-        SettleOutcome::Verified(windows) => windows,
-        SettleOutcome::Timeout => {
-            // Unverified widths: never record undo. Restore the temporary
-            // focus only while ownership and layout are still intact.
-            if let Some(owned) = owned_focus {
-                let _ = restore_split_owned_focus(
-                    client,
-                    owned,
-                    focused_id,
-                    workspace_id,
-                    &expected_columns,
-                    focused_id,
-                    focused_col,
-                    &focused_members,
-                    chosen_id,
-                    target_index,
-                    &chosen_members,
-                )
-                .await;
-            }
-            return;
-        }
+        SettleOutcome::Verified(windows) => (windows, true),
+        SettleOutcome::Timeout(windows) => (windows, false),
         SettleOutcome::Conflict => return,
     };
 
+    let observed = ids.map(|id| after_windows[&id].layout.tile_size.0);
     let final_windows = if let Some(owned) = owned_focus {
         match restore_split_owned_focus(
             client,
@@ -1485,6 +1471,11 @@ async fn execute_split(
     {
         let _ = client.action(Action::FocusWindow { id: focused_id }).await;
         fresh_windows(client).await.unwrap_or(after_windows)
+    } else if !verified && kind == SplitKind::Screen {
+        let Ok(windows) = fresh_windows(client).await else {
+            return;
+        };
+        windows
     } else {
         after_windows
     };
@@ -1505,9 +1496,36 @@ async fn execute_split(
     ) {
         return;
     }
-    if !targets[0].matches(&final_windows, state, focused_id)
-        || !targets[1].matches(&final_windows, state, chosen_id)
-    {
+    // Gaps can leave two stable, equal halves outside the tolerance for
+    // proportional Undo. Remember their actual widths for viewport placement
+    // only. Never infer that a timed-out resize is safe to undo.
+    let widths = ids.map(|id| final_windows[&id].layout.tile_size.0);
+    let settled = verified
+        && targets[0].matches(&final_windows, state, focused_id)
+        && targets[1].matches(&final_windows, state, chosen_id);
+    let gapped_pair = kind == SplitKind::Screen
+        && widths == observed
+        && widths[0] > 0.0
+        && (widths[0] - widths[1]).abs() <= 1.0
+        && plan::output_width_for_window(&focused, &state.workspaces, &state.outputs)
+            .is_some_and(|output| widths[0] + widths[1] <= output);
+    if settled || gapped_pair {
+        let reverse = focused_col > target_index;
+        state.split_pair = Some(SplitPair {
+            workspace: workspace_id,
+            ids: if reverse {
+                [chosen_id, focused_id]
+            } else {
+                ids
+            },
+            widths: if reverse {
+                [widths[1], widths[0]]
+            } else {
+                widths
+            },
+        });
+    }
+    if !settled {
         return;
     }
     state.windows = final_windows.clone();
@@ -1600,7 +1618,7 @@ async fn move_relative(
         {
             return;
         }
-        state.undo = None;
+        state.forget_layout();
         if client
             .action(Action::MoveColumnToIndex {
                 index: target_index,
@@ -1657,7 +1675,7 @@ async fn move_relative(
     ) {
         return;
     }
-    state.undo = None;
+    state.forget_layout();
     if client
         .action(Action::MoveColumnToWorkspace {
             reference: WorkspaceReferenceArg::Id(dest_ws),
@@ -1785,7 +1803,7 @@ async fn stack_columns(
             return;
         }
         last_owned_focus = Some(source_id);
-        state.undo = None;
+        state.forget_layout();
         undo_cleared = true;
         if client
             .action(Action::MoveColumnToWorkspace {
@@ -1859,7 +1877,7 @@ async fn stack_columns(
         }
         last_owned_focus = Some(source_id);
         if !undo_cleared {
-            state.undo = None;
+            state.forget_layout();
             undo_cleared = true;
         }
         if client
@@ -1951,7 +1969,7 @@ async fn stack_columns(
             }
             last_owned_focus = Some(representative);
             if !undo_cleared {
-                state.undo = None;
+                state.forget_layout();
                 undo_cleared = true;
             }
             if client
@@ -1987,7 +2005,7 @@ async fn stack_columns(
         }
         last_owned_focus = Some(dest_id);
         if !undo_cleared {
-            state.undo = None;
+            state.forget_layout();
             undo_cleared = true;
         }
         if client
@@ -2030,7 +2048,7 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
     if !plan::grouping_preserved(&record.before, &record.after) {
         return;
     }
-    state.undo = None;
+    state.forget_layout();
     let width_restores: Vec<(u64, Width)> = match record.kind {
         UndoKind::Move => Vec::new(),
         UndoKind::Split => {
@@ -2192,7 +2210,7 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
         .await
         {
             SettleOutcome::Verified(windows) => windows,
-            SettleOutcome::Timeout => {
+            SettleOutcome::Timeout(_) => {
                 // Leave no undo on timeout; restore the temporary focus only
                 // while ownership and order still match.
                 if let Some(owned) = last_owned_focus {
