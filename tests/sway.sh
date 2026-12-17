@@ -79,6 +79,10 @@ printf '[bar]\nright = []\n' >config/oniniri/config.toml
 mkdir -p bin
 printf '#!/bin/sh\necho opened >> "$HOME/blueman-launched"\n' >bin/blueman-manager
 chmod +x bin/blueman-manager
+# Refuse a noexec test directory before relying on PATH to shadow the real app.
+"$PWD/bin/blueman-manager"
+test "$(cat "$HOME/blueman-launched")" = opened
+unlink "$HOME/blueman-launched"
 export PATH="$PWD/bin:$PATH"
 "$app" --no-tray >app.log 2>&1 &
 bar=$!
@@ -233,6 +237,16 @@ test "$(cat "$HOME/blueman-launched")" = opened
 click 1590 left 300
 wait_for focus "$(winid G)"
 echo 'Fractional bar, popup navigation and click-through after shrinking passed'
+# Start again and use Escape immediately after growing the panel. A pointer
+# click inside the larger panel could otherwise hide a loss of keyboard focus.
+click 1784
+wait_for popup_painted 1420 58
+click 1732 left 65
+wait_for popup_painted 1420 270
+wtype -k Escape
+popup_gone() { ! popup_painted 1420 58 && ! popup_painted 1420 270; }
+wait_for popup_gone
+echo 'Quick Settings retained keyboard focus after growing'
 "$app" ctl quit
 wait "$bar"
 wait_for tree "any(..|objects; .id?==$a and .rect.y==0)"
