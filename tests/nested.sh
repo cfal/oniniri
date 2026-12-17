@@ -253,6 +253,67 @@ niri msg action set-window-width --id "$browser" 60%
 original='sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[0].is_focused and ((.[0].layout.tile_size[0]-720|fabs)<3) and ((.[2].layout.tile_size[0]-1080|fabs)<3)'
 wait_for windows "$original"
 sleep .65
+# Each button spans 600 logical pixels. Check the painted edge independently
+# of the hover fill and split glyph, including after a focus-triggered redraw.
+strip_matches() {
+    grim -s 1 -g '0,0 1800x30' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"1800", b"30"] and s.readline().strip() == b"255"
+data = s.read()
+def pixel(x, y):
+    i = 3 * (1800 * y + x)
+    return tuple(data[i:i+3])
+def yellow(x, y):
+    r, g, b = pixel(x, y)
+    return r > 200 and g > 155 and b < 140
+active, hover = map(int, sys.argv[1:])
+for i in range(3):
+    for x in (600*i + 2, 600*i + 300, 600*i + 597):
+        if yellow(x, 1) != (i == active) or yellow(x, 4):
+            sys.exit(1)
+# The middle and the other inactive button must match again after exit.
+other = 1500 if active == 0 else 300
+fill = pixel(800, 15) != pixel(other, 15)
+glyph = pixel(1180, 15)[1] > 120
+sys.exit(0 if fill == glyph == bool(hover) else 1)
+' "$1" "$2"
+}
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 950 75
+wait_for strip_matches 0 0
+for pass in 1 2; do
+    wlrctl pointer move 0 -60
+    wait_for strip_matches 0 1
+    wlrctl pointer move 0 60
+    wait_for strip_matches 0 0
+done
+niri msg action focus-window --id "$browser"
+wait_for strip_matches 2 0
+niri msg action focus-window --id "$editor"
+wait_for strip_matches 0 0
+echo 'Task focus edge followed focus and hover cleared on exit and re-entry'
+# At 18 px a centered 16 px icon overlaps the stripe. The top of the icon
+# must stay blue while the adjacent background shows the yellow indicator.
+echo '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><rect width="16" height="16" fill="#1188ee"/></svg>' >"$HOME/editor.svg"
+printf '[bar]\nheight = 18\nright = []\n[icons]\nEditor = "%s/editor.svg"\n' "$HOME" >config/oniniri/config.toml
+compact_icon_visible() {
+    grim -s 1 -g '0,0 100x18' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"100", b"18"] and s.readline().strip() == b"255"
+row = s.read()[600:900]
+sys.exit(0 if row[15*3+2] > 190 and row[80*3] > 200 else 1)
+'
+}
+# At 160%, 18 logical pixels round to 29 physical pixels (18.125 logical).
+wait_for windows "any(.[]; .id==$editor and ((($before - .layout.tile_size[1])*1.6|round)==29))"
+wait_for compact_icon_visible
+printf '[bar]\nright = []\n' >config/oniniri/config.toml
+wait_for windows "any(.[]; .id==$editor and .layout.tile_size[1]==($before - 30))"
+echo 'Compact task icon painted above the focus edge'
 wlrctl pointer move -4000 -4000
 wlrctl pointer move 1788 14
 sleep .38

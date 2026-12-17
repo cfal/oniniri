@@ -29,9 +29,9 @@
 use crate::model::*;
 use gpui::prelude::*;
 use gpui::{
-    Context, Font, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
-    ScrollDelta, ScrollEvent, SharedString, Task as GpuiTask, TextRun, Window, canvas, div, px,
-    rgb, rgba,
+    Context, Font, Modifiers, MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent,
+    MouseUpEvent, Render, ScrollDelta, ScrollEvent, SharedString, Task as GpuiTask, TextRun,
+    Window, canvas, div, px, rgb, rgba,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -57,6 +57,8 @@ const BAR_BG: u32 = 0x0f1217;
 const ACTIVE_BG: u32 = 0x171b22;
 const HOVER_BG: u32 = 0x1c2430;
 const ACCENT: u32 = 0x63e1a2;
+const FOCUS_STRIPE: u32 = 0xf6c85f;
+const FOCUS_STRIPE_HEIGHT: f32 = 3.0;
 const TEXT: u32 = 0xf5f7fa;
 const TEXT_DIM: u32 = 0xc8d0db;
 const URGENT_TEXT: u32 = 0xff7b72;
@@ -1527,6 +1529,30 @@ impl Strip {
         }
     }
 
+    fn pointer_within_strip(&self, window: &Window) -> bool {
+        let mouse = window.mouse_position();
+        let (x, y) = self.model.local_coords(mouse.x.as_f32(), mouse.y.as_f32());
+        x >= 0.0 && y >= 0.0 && x < self.model.width && y < self.model.height
+    }
+
+    fn clear_hover_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut effects = self.model.cancel_external();
+        effects.notify = true;
+        self.apply_effects(effects, window, cx);
+    }
+
+    fn handle_hover_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // On a window leave the last pointer position is still inside the
+        // strip; the bar root's MouseExit handler hides the tooltip once. Only
+        // hide here when the pointer left the strip for a sibling in the same
+        // window (e.g. the clock), where no window-level exit is dispatched.
+        if !self.pointer_within_strip(window) {
+            let pointer_x = f32::from(window.mouse_position().x);
+            crate::shell::tooltip(window, cx, None, pointer_x);
+        }
+        self.clear_hover_state(window, cx);
+    }
+
     fn emit(&self, action: Action, pointer_x: f32, window: &mut Window, cx: &mut Context<Self>) {
         let action = stamp_action(action, self.model.screen.epoch);
         (self.dispatch)(action, pointer_x, window, cx);
@@ -1638,7 +1664,8 @@ fn measure_text_width(window: &Window, text: &str) -> f32 {
 }
 
 impl Render for Strip {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let hover_enabled = window.is_window_hovered();
         let layout = self.model.layout();
         let height = layout.height.max(1.0);
         let weak = cx.entity().downgrade();
@@ -1769,11 +1796,11 @@ impl Render for Strip {
             }))
             .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
                 if !*hovered {
-                    let pointer_x = f32::from(window.mouse_position().x);
-                    crate::shell::tooltip(window, cx, None, pointer_x);
-                    let effects = this.model.cancel_external();
-                    this.apply_effects(effects, window, cx);
+                    this.handle_hover_leave(window, cx);
                 }
+            }))
+            .on_mouse_exit(cx.listener(|this, _ev: &MouseExitEvent, window, cx| {
+                this.clear_hover_state(window, cx);
             }))
             .on_scroll(cx.listener(|this, ev: &ScrollEvent, window, cx| {
                 let effects = this.model.scroll_wheel(wheel_scroll_delta(ev.delta));
@@ -1865,8 +1892,21 @@ impl Render for Strip {
                 .text_color(rgb(text_color))
                 .font_family(FONT_FAMILY)
                 .text_size(px(FONT_SIZE))
-                .hover(move |style| style.bg(rgb(hover_bg)))
+                .when(hover_enabled, move |button| {
+                    button.hover(move |style| style.bg(rgb(hover_bg)))
+                })
                 .when(is_source, |this| this.opacity(0.55))
+                .when(focused, |button| {
+                    button.child(
+                        div()
+                            .absolute()
+                            .left(px(0.0))
+                            .top(px(0.0))
+                            .w(px(slot.width))
+                            .h(px(FOCUS_STRIPE_HEIGHT))
+                            .bg(rgb(FOCUS_STRIPE)),
+                    )
+                })
                 .child(
                     div()
                         .flex_none()
@@ -1884,7 +1924,8 @@ impl Render for Strip {
                         .child(SharedString::from(label)),
                 );
 
-            if drag_active.is_none()
+            if hover_enabled
+                && drag_active.is_none()
                 && external_target.is_none()
                 && self.model.hovered_task == Some(task.id)
                 && let Some(glyph) = split_glyph_rect_for(
@@ -1929,7 +1970,9 @@ impl Render for Strip {
                 .text_color(foreground)
                 .font_family(FONT_FAMILY)
                 .text_size(px(FONT_SIZE))
-                .hover(|style| style.bg(rgb(HOVER_BG)));
+                .when(hover_enabled, |control| {
+                    control.hover(|style| style.bg(rgb(HOVER_BG)))
+                });
             if let Some(icon_element) = icon_element {
                 control = control.child(
                     div()
@@ -1970,7 +2013,9 @@ impl Render for Strip {
                         .text_size(px(16.0))
                         .bg(rgb(BAR_BG))
                         .text_color(rgb(if active { ACCENT } else { 0x4a5462 }))
-                        .hover(|style| style.bg(rgb(HOVER_BG)))
+                        .when(hover_enabled, |control| {
+                            control.hover(|style| style.bg(rgb(HOVER_BG)))
+                        })
                         .id(("strip-scroll-left", 0usize))
                         .child("‹"),
                 );
@@ -1991,7 +2036,9 @@ impl Render for Strip {
                         .text_size(px(16.0))
                         .bg(rgb(BAR_BG))
                         .text_color(rgb(if active { ACCENT } else { 0x4a5462 }))
-                        .hover(|style| style.bg(rgb(HOVER_BG)))
+                        .when(hover_enabled, |control| {
+                            control.hover(|style| style.bg(rgb(HOVER_BG)))
+                        })
                         .id(("strip-scroll-right", 0usize))
                         .child("›"),
                 );
@@ -2015,7 +2062,9 @@ impl Render for Strip {
                     .text_color(rgb(BAR_BG))
                     .font_family(FONT_FAMILY)
                     .text_size(px(16.0))
-                    .hover(|style| style.bg(rgb(0x7bf0b6)))
+                    .when(hover_enabled, |glyph| {
+                        glyph.hover(|style| style.bg(rgb(0x7bf0b6)))
+                    })
                     .child("◫"),
             );
         }
