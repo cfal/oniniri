@@ -729,27 +729,49 @@ async fn step_size(client: &Client, state: &NiriState, id: u64, height: bool, de
     let Ok(windows) = fresh_windows(client).await else {
         return;
     };
-    let Some(size) = windows.get(&id).and_then(|w| state.tile_percentages(w)) else {
+    let Some(size) = windows.get(&id).and_then(|w| state.tile_dimensions(w)) else {
         return;
     };
-    let current = size[usize::from(height)];
+    let axis = size[usize::from(height)];
+    let current = axis.percent();
     if (delta < 0 && current <= 5) || (delta > 0 && current >= 100) {
         return;
     }
-    // Let Niri accumulate repeated clicks against pending changes. Only
-    // specify an absolute size at the endpoints to avoid overshooting.
-    let change = match current + delta {
-        ..=5 => SizeChange::SetProportion(5.0),
-        100.. => SizeChange::SetProportion(100.0),
-        _ => SizeChange::AdjustProportion(f64::from(delta)),
-    };
-    let id = Some(id);
+    // Niri proportions deduct gaps, but our labels measure the actual tile.
+    // Bound each request even if several steps arrive before a client commits.
+    let next = current.saturating_add(delta).clamp(5, 100);
+    let tile = axis.available * f64::from(next) / 100.0;
+    let decoration = (axis.tile - f64::from(axis.client)).max(0.0);
+    let change = SizeChange::SetFixed((tile - decoration).round().max(1.0) as i32);
     let action = if height {
-        Action::SetWindowHeight { id, change }
+        Action::SetWindowHeight {
+            id: Some(id),
+            change,
+        }
     } else {
-        Action::SetWindowWidth { id, change }
+        Action::SetWindowWidth {
+            id: Some(id),
+            change,
+        }
     };
-    let _ = act(client, action).await;
+    if !act(client, action).await {
+        return;
+    }
+    // A following click needs the applied geometry. Wait at most a few frames
+    // for a change, never retry a write or assume the app accepted the size.
+    let _ = tokio::time::timeout(Duration::from_millis(75), async {
+        loop {
+            let Ok(windows) = fresh_windows(client).await else {
+                break;
+            };
+            let observed = windows.get(&id).and_then(|w| state.tile_dimensions(w));
+            if observed.is_none_or(|s| s[usize::from(height)] != axis) {
+                break;
+            }
+            tokio::time::sleep(WIDTH_SETTLE_POLL).await;
+        }
+    })
+    .await;
 }
 
 async fn cycle_width(client: &Client, state: &mut NiriState, target: &str) {

@@ -41,11 +41,13 @@ If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for 
 
 The **◫** control covers the last 24 logical pixels of the button. Both clicks keep keyboard focus on the original window and require two single-window tiled columns on the same workspace. Niri applies its normal gaps and application size constraints. Shift+click anywhere on the button, the window menu's split action and `ctl split` still give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
 
+Right-click a tiled window's button to adjust **Width** for the whole column or **Height** for that window's row. The **−** and **+** buttons change the size in 5 percentage point steps and leave the menu open. You can also select a row with ↑ or ↓ and adjust it with ← or →. The percentages reflect Niri's reported tile size relative to the monitor, excluding the bar. Gaps, other reserved space and application limits can affect the result.
+
 Floating windows sit at the end of the list and stay out of column calculations. The dedicated F1 Ghostty and Xwayland Video Bridge are hidden.
 
 If F1 opens before any other window, the first workspace can end up named `terminal`. Normal apps there still get buttons. When Ghostty has focus, the bar keeps the usual workspace's buttons in view if it has any. Use the workspace chooser to reach apps sharing Ghostty's workspace.
 
-Undo applies to the most recent supported layout change while the resulting layout still matches. A multi-step operation can stop partway through if another application closes or focus moves. Niri does not provide atomic layout transactions. Check the current arrangement before retrying.
+Undo appears on the affected window buttons' menus while the most recent supported layout change still matches. A multi-step operation can stop partway through if another application closes or focus moves. Niri does not provide atomic layout transactions. Check the current arrangement before retrying.
 
 ## Controls
 

@@ -62,10 +62,23 @@ pub struct NiriState {
     pub focus_revision: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TileDimension {
+    pub available: f64,
+    pub tile: f64,
+    pub client: i32,
+}
+
+impl TileDimension {
+    pub fn percent(self) -> i32 {
+        (100.0 * self.tile / self.available).round() as i32
+    }
+}
+
 impl NiriState {
     /// Tile dimensions are logical pixels. Exclude the space reserved by our
     /// bar so an ordinary full-height column reads 100% at any output scale.
-    pub fn tile_percentages(&self, window: &niri_ipc::Window) -> Option<[i32; 2]> {
+    pub fn tile_dimensions(&self, window: &niri_ipc::Window) -> Option<[TileDimension; 2]> {
         plan::tiled_pos(window)?;
         let output = self
             .workspaces
@@ -79,8 +92,16 @@ impl NiriState {
             return None;
         }
         Some([
-            (100.0 * w / f64::from(logical.width)).round() as i32,
-            (100.0 * h / f64::from(height)).round() as i32,
+            TileDimension {
+                available: f64::from(logical.width),
+                tile: w,
+                client: window.layout.window_size.0,
+            },
+            TileDimension {
+                available: f64::from(height),
+                tile: h,
+                client: window.layout.window_size.1,
+            },
         ])
     }
 

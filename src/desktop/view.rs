@@ -903,14 +903,14 @@ fn build_window_panel(state: &NiriState, window_id: u64, shared: &ViewShared) ->
         ),
     ]));
 
-    if let Some([width, height]) = state.tile_percentages(window) {
-        for (label, verb, value) in [
+    if let Some([width, height]) = state.tile_dimensions(window) {
+        for (label, verb, dimension) in [
             ("Width", "width-step", width),
             ("Height", "height-step", height),
         ] {
             rows.push(Row::Slider {
                 label: label.into(),
-                value,
+                value: dimension.percent(),
                 min: 5,
                 max: 100,
                 command: cmd(state, verb, &id_text),
@@ -1988,7 +1988,7 @@ mod tests {
         assert_eq!(controls(&state, 2)[1].2, 50);
         assert!(controls(&state, 5).is_empty());
         state.outputs.remove("eDP-1");
-        assert_eq!(state.tile_percentages(&state.windows[&2]), None);
+        assert_eq!(state.tile_dimensions(&state.windows[&2]), None);
     }
 
     #[test]

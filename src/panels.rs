@@ -508,6 +508,65 @@ pub(crate) fn button_activation_is_current(
     captured.generation == current_generation
 }
 
+/// Semantic identity of a compact Width/Height stepper row. The live row value
+/// is deliberately excluded so percentage updates keep keyboard selection and
+/// repeated clicks alive; command target/epoch/range and label changes alter it.
+fn stepper_semantic_hash(stepper: &menu::WindowStepper) -> u64 {
+    let mut state = DefaultHasher::new();
+    9u8.hash(&mut state);
+    stepper.label.hash(&mut state);
+    hash_command(&stepper.command, &mut state);
+    stepper.min.hash(&mut state);
+    stepper.max.hash(&mut state);
+    state.finish()
+}
+
+fn menu_entry_action_hash(entry: &menu::MenuItem) -> u64 {
+    match &entry.stepper {
+        Some(stepper) => stepper_semantic_hash(stepper),
+        None => item_semantic_hash(&entry.item),
+    }
+}
+
+/// Compact Width/Height steppers are menu-only controls for `window-<id>`
+/// popups. Everywhere else `Row::Slider` keeps regular slider state.
+fn is_window_menu_stepper(key: &str, row: &Row) -> bool {
+    is_window_menu_key(key) && menu::is_window_stepper(row)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StepperGesture {
+    row_index: usize,
+    action_hash: u64,
+    generation: u64,
+}
+
+/// Validate a stepper gesture against the current panel row and bounds.
+/// Percentage changes keep the same semantic hash and layout generation, so
+/// repeated quick clicks survive value updates. Identity, target, epoch, range
+/// or layout changes replace the hash/generation and reject stale presses.
+fn stepper_step_action(
+    current_generation: u64,
+    expected_generation: u64,
+    row: Option<&Row>,
+    row_index: usize,
+    expected_hash: u64,
+    direction: menu::StepperDirection,
+) -> Option<Action> {
+    if current_generation != expected_generation {
+        return None;
+    }
+    let row = row?;
+    let current = menu::window_stepper(row, row_index)?;
+    if stepper_semantic_hash(&current) != expected_hash {
+        return None;
+    }
+    if !menu::stepper_can_step(current.value, current.min, current.max, direction) {
+        return None;
+    }
+    Some(Action::Send(direction.command(&current.command)))
+}
+
 /// Stable identity of a menu row across panel refreshes: semantic action hash
 /// (without the stale-click generation) plus duplicate occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -529,7 +588,10 @@ fn menu_row_specs(generation: u64, model: &WindowMenuModel) -> Vec<MenuRowSpec> 
     let mut row_ordinal = 0usize;
     for section in &model.sections {
         for entry in section {
-            let identity = button_identity(generation, &entry.item);
+            let identity = ButtonIdentity {
+                generation,
+                action_hash: menu_entry_action_hash(entry),
+            };
             let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
             occurrences.insert(identity.action_hash, occurrence + 1);
             let child_index = layout
@@ -922,6 +984,11 @@ impl Popup {
         let dispatch = self.dispatch.clone();
 
         for (ix, row) in rows.iter().enumerate() {
+            if is_window_menu_stepper(&self.key, row) {
+                // Window Width/Height controls are compact menu steppers, not
+                // regular slider controls with drag/trailing state.
+                continue;
+            }
             match row {
                 Row::Slider {
                     label,
@@ -1147,6 +1214,59 @@ impl Popup {
             cx.stop_propagation();
             let _ = self.move_menu_focus(direction, window, cx);
         }
+        if is_window_menu_key(&self.key)
+            && !modifiers.modified()
+            && let Some(direction) = menu::stepper_key_direction(key)
+            && let Some(gesture) = self.focused_stepper(window)
+        {
+            cx.stop_propagation();
+            let x = f32::from(window.mouse_position().x);
+            self.dispatch_stepper_step(gesture, direction, x, window, cx);
+        }
+    }
+
+    fn focused_stepper(&self, window: &Window) -> Option<StepperGesture> {
+        let focused = self
+            .menu_focus
+            .iter()
+            .position(|row| row.focus_handle.is_focused(window))?;
+        let model = build_window_menu(&self.panel);
+        let entry = model.sections.iter().flatten().nth(focused)?;
+        let stepper = entry.stepper.as_ref()?;
+        let action_hash = menu_entry_action_hash(entry);
+        if self.menu_focus.get(focused)?.key.action_hash != action_hash {
+            return None;
+        }
+        Some(StepperGesture {
+            row_index: stepper.row_index,
+            action_hash,
+            generation: self.buttons_generation,
+        })
+    }
+
+    fn dispatch_stepper_step(
+        &mut self,
+        gesture: StepperGesture,
+        direction: menu::StepperDirection,
+        pointer_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !is_window_menu_key(&self.key) {
+            return;
+        }
+        let action = stepper_step_action(
+            self.buttons_generation,
+            gesture.generation,
+            self.panel.rows.get(gesture.row_index),
+            gesture.row_index,
+            gesture.action_hash,
+            direction,
+        );
+        let Some(action) = action else {
+            return;
+        };
+        self.dispatch_action(action, pointer_x, window, cx);
     }
 
     fn slider_row_values(&self, ix: usize, identity: &SliderIdentity) -> Option<(i32, i32, i32)> {
@@ -1480,10 +1600,10 @@ impl Popup {
             .items_center()
             .w_full()
             .h(px(menu::MENU_ROW_HEIGHT))
-            .px(px(10.))
+            .px(px(menu::MENU_ROW_PADDING_X))
             .rounded(px(6.))
             .text_color(rgb(TEXT))
-            .border_1()
+            .border(px(menu::MENU_ROW_BORDER))
             .border_color(rgb(BACKGROUND))
             .when(hover_enabled, move |el| {
                 el.hover(move |style| {
@@ -1495,6 +1615,123 @@ impl Popup {
             .focus(|style| style.border_color(rgb(ACCENT)))
             .on_click(click_listener)
             .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
+            .into_any_element()
+    }
+
+    fn render_stepper_row(
+        &self,
+        stepper: &menu::WindowStepper,
+        identity: ButtonIdentity,
+        occurrence: usize,
+        focus_handle: Option<&FocusHandle>,
+        hover_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let label = stepper.label.clone();
+        let value = stepper.value;
+        let min = stepper.min;
+        let max = stepper.max;
+        let gesture = StepperGesture {
+            row_index: stepper.row_index,
+            action_hash: identity.action_hash,
+            generation: identity.generation,
+        };
+        let element_id = format!(
+            "window-menu-stepper-{:x}-{:016x}-{occurrence}",
+            identity.generation, identity.action_hash
+        );
+        let button = |direction| {
+            use menu::StepperDirection::{Decrease, Increase};
+            let (verb, glyph, bound, limit) = match direction {
+                Decrease => ("Decrease", "−", "minimum", min),
+                Increase => ("Increase", "+", "maximum", max),
+            };
+            let enabled = menu::stepper_can_step(value, min, max, direction);
+            let description = if enabled {
+                format!("{verb} by {} percentage points", menu::STEPPER_STEP)
+            } else {
+                format!("Disabled at the {bound} of {limit} percent")
+            };
+            div()
+                .id(format!("{element_id}-{verb}"))
+                .role(Role::Button)
+                .aria_label(SharedString::from(format!(
+                    "{verb} {}",
+                    label.to_ascii_lowercase()
+                )))
+                .aria_description(SharedString::from(description))
+                .flex()
+                .flex_shrink_0()
+                .items_center()
+                .justify_center()
+                .w(px(menu::STEPPER_BUTTON_WIDTH))
+                .h(px(menu::STEPPER_BUTTON_HEIGHT))
+                .rounded(px(4.))
+                .bg(rgb(BUTTON_BG))
+                .border(px(menu::MENU_ROW_BORDER))
+                .border_color(rgb(BUTTON_BG))
+                .text_color(rgb(if enabled { TEXT } else { DISABLED }))
+                .when(enabled, |el| {
+                    el.cursor_pointer()
+                        .when(hover_enabled, |el| {
+                            el.hover(|style| style.bg(rgb(BUTTON_HOVER)).border_color(rgb(ACCENT)))
+                        })
+                        .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if !event.is_right_click() && !event.is_middle_click() {
+                                let x = f32::from(event.position().x);
+                                this.dispatch_stepper_step(gesture, direction, x, window, cx);
+                            }
+                        }))
+                })
+                .when(!enabled, |el| el.opacity(0.5))
+                .child(glyph)
+        };
+        let decrease = button(menu::StepperDirection::Decrease);
+        let increase = button(menu::StepperDirection::Increase);
+        let value_text = format!("{value}%");
+        let value_el = div()
+            .flex()
+            .flex_shrink_0()
+            .items_center()
+            .justify_center()
+            .w(px(menu::STEPPER_VALUE_WIDTH))
+            .text_color(rgb(TEXT))
+            .child(value_text.clone());
+        let description = format!(
+            "{value}% (minimum {min}%, maximum {max}%). Use Left and Right arrows to change by {}%.",
+            menu::STEPPER_STEP
+        );
+
+        div()
+            .id(element_id)
+            .role(Role::Group)
+            .aria_label(SharedString::from(label.clone()))
+            .aria_description(SharedString::from(description))
+            .aria_value(SharedString::from(value_text))
+            .aria_numeric_value(value as f64)
+            .aria_min_numeric_value(min as f64)
+            .aria_max_numeric_value(max as f64)
+            .aria_numeric_value_step(menu::STEPPER_STEP as f64)
+            .focusable()
+            .tab_stop(true)
+            .when_some(focus_handle, |el, handle| el.track_focus(handle))
+            .flex()
+            .flex_row()
+            .flex_shrink_0()
+            .items_center()
+            .gap(px(menu::STEPPER_GAP))
+            .w_full()
+            .h(px(menu::MENU_ROW_HEIGHT))
+            .px(px(menu::MENU_ROW_PADDING_X))
+            .rounded(px(6.))
+            .text_color(rgb(TEXT))
+            .border(px(menu::MENU_ROW_BORDER))
+            .border_color(rgb(BACKGROUND))
+            .focus(|style| style.border_color(rgb(ACCENT)))
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(decrease)
+            .child(value_el)
+            .child(increase)
             .into_any_element()
     }
 
@@ -1553,11 +1790,11 @@ impl Popup {
                 );
             }
             for entry in section {
-                let identity = button_identity(self.generation, &entry.item);
-                let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
-                occurrences.insert(identity.action_hash, occurrence + 1);
+                let action_hash = menu_entry_action_hash(entry);
+                let occurrence = *occurrences.entry(action_hash).or_insert(0);
+                occurrences.insert(action_hash, occurrence + 1);
                 let key = MenuSemanticKey {
-                    action_hash: identity.action_hash,
+                    action_hash,
                     occurrence,
                 };
                 let focus_handle = self
@@ -1565,14 +1802,30 @@ impl Popup {
                     .get(row_ordinal)
                     .filter(|row| row.key == key)
                     .map(|row| &row.focus_handle);
-                scroll_children.push(self.render_menu_row(
-                    entry,
-                    identity,
-                    occurrence,
-                    focus_handle,
-                    hover_enabled,
-                    cx,
-                ));
+                if let Some(stepper) = &entry.stepper {
+                    let identity = ButtonIdentity {
+                        generation: self.buttons_generation,
+                        action_hash,
+                    };
+                    scroll_children.push(self.render_stepper_row(
+                        stepper,
+                        identity,
+                        occurrence,
+                        focus_handle,
+                        hover_enabled,
+                        cx,
+                    ));
+                } else {
+                    let identity = button_identity(self.generation, &entry.item);
+                    scroll_children.push(self.render_menu_row(
+                        entry,
+                        identity,
+                        occurrence,
+                        focus_handle,
+                        hover_enabled,
+                        cx,
+                    ));
+                }
                 row_ordinal += 1;
             }
         }
@@ -4083,6 +4336,355 @@ mod tests {
                 item("rate-eDP-1-120000", "120 Hz", Action::Close),
             ]),
             BUTTON_HEIGHT
+        );
+    }
+    fn stepper_row(label: &str, verb: &str, value: i32, epoch: u64) -> Row {
+        let mut command = Command::new(Service::Desktop, verb, "2");
+        command.epoch = epoch;
+        Row::Slider {
+            label: label.into(),
+            value,
+            min: 5,
+            max: 100,
+            command,
+        }
+    }
+
+    fn stepper_row_with(label: &str, value: i32, min: i32, max: i32, command: Command) -> Row {
+        Row::Slider {
+            label: label.into(),
+            value,
+            min,
+            max,
+            command,
+        }
+    }
+
+    #[test]
+    fn window_stepper_identity_ignores_value_but_tracks_epoch_target_range_and_label() {
+        let width = stepper_row("Width", "width-step", 50, 7);
+        let width_55 = stepper_row("Width", "width-step", 55, 7);
+        assert!(is_window_menu_stepper("window-2", &width));
+        assert!(!is_window_menu_stepper("audio", &width));
+        let regular = Row::Slider {
+            label: "Volume".into(),
+            value: 50,
+            min: 0,
+            max: 100,
+            command: Command::new(Service::Audio, "set-volume", "sink"),
+        };
+        assert!(!is_window_menu_stepper("window-2", &regular));
+
+        let base = menu::window_stepper(&width, 1).unwrap();
+        let changed_value = menu::window_stepper(&width_55, 1).unwrap();
+        assert_eq!(
+            stepper_semantic_hash(&base),
+            stepper_semantic_hash(&changed_value)
+        );
+
+        let mut reconnected = Command::new(Service::Desktop, "width-step", "2");
+        reconnected.epoch = 8;
+        let row_epoch = stepper_row_with("Width", 50, 5, 100, reconnected);
+        assert_ne!(
+            stepper_semantic_hash(&base),
+            stepper_semantic_hash(&menu::window_stepper(&row_epoch, 1).unwrap())
+        );
+
+        let mut other_target = Command::new(Service::Desktop, "width-step", "3");
+        other_target.epoch = 7;
+        let row_target = stepper_row_with("Width", 50, 5, 100, other_target);
+        assert_ne!(
+            stepper_semantic_hash(&base),
+            stepper_semantic_hash(&menu::window_stepper(&row_target, 1).unwrap())
+        );
+
+        let mut same_command = Command::new(Service::Desktop, "width-step", "2");
+        same_command.epoch = 7;
+        let row_label = stepper_row_with("Height", 50, 5, 100, same_command.clone());
+        let row_range = stepper_row_with("Width", 50, 10, 100, same_command);
+        assert_ne!(
+            stepper_semantic_hash(&base),
+            stepper_semantic_hash(&menu::window_stepper(&row_label, 1).unwrap())
+        );
+        assert_ne!(
+            stepper_semantic_hash(&base),
+            stepper_semantic_hash(&menu::window_stepper(&row_range, 1).unwrap())
+        );
+
+        let panel = Panel {
+            title: "Window 2".into(),
+            radio: None,
+            rows: vec![
+                Row::Buttons(vec![item(
+                    "window-2-focus",
+                    "Focus",
+                    Action::Send(Command::new(Service::Desktop, "focus", "2")),
+                )]),
+                width,
+                stepper_row("Height", "height-step", 100, 7),
+            ],
+        };
+        let mut updated = panel.clone();
+        updated.rows[1] = width_55;
+        assert_eq!(
+            panel_button_layout_signature(&panel),
+            panel_button_layout_signature(&updated)
+        );
+        updated.rows[1] = row_epoch;
+        assert_ne!(
+            panel_button_layout_signature(&panel),
+            panel_button_layout_signature(&updated)
+        );
+    }
+
+    #[test]
+    fn stepper_semantic_selection_survives_percentage_updates() {
+        let focus = item(
+            "window-2-focus",
+            "Focus",
+            Action::Send(Command::new(Service::Desktop, "focus", "2")),
+        );
+        let close = item(
+            "window-2-close",
+            "Close",
+            Action::Send(Command::new(Service::Desktop, "close", "2")),
+        );
+        let panel_before = Panel {
+            title: "Window 2".into(),
+            radio: None,
+            rows: vec![
+                Row::Buttons(vec![focus, close]),
+                stepper_row("Width", "width-step", 50, 7),
+                stepper_row("Height", "height-step", 100, 7),
+            ],
+        };
+        let mut panel_after = panel_before.clone();
+        panel_after.rows[1] = stepper_row("Width", "width-step", 55, 7);
+        panel_after.rows[2] = stepper_row("Height", "height-step", 95, 7);
+        let model_before = build_window_menu(&panel_before);
+        let model_after = build_window_menu(&panel_after);
+        assert_eq!(model_before.sections.len(), 3);
+        assert_eq!(model_before.sections[1].len(), 2);
+        let specs_before = menu_row_specs(1, &model_before);
+        let specs_after = menu_row_specs(2, &model_after);
+        let keys_before: Vec<MenuSemanticKey> = specs_before.iter().map(|spec| spec.key).collect();
+        let keys_after: Vec<MenuSemanticKey> = specs_after.iter().map(|spec| spec.key).collect();
+        assert_eq!(keys_before, keys_after);
+        let children_before: Vec<usize> =
+            specs_before.iter().map(|spec| spec.child_index).collect();
+        let children_after: Vec<usize> = specs_after.iter().map(|spec| spec.child_index).collect();
+        assert_eq!(children_before, children_after);
+        assert_eq!(children_before, vec![0, 2, 3, 5]);
+        let old_handles: Vec<(MenuSemanticKey, &str)> =
+            keys_before.iter().map(|key| (*key, "handle")).collect();
+        let width_key = keys_before[1];
+        let rebind = plan_menu_focus_rebind(&old_handles, &keys_after, Some(width_key));
+        assert!(!rebind.restore_to_root);
+        assert_eq!(rebind.selected, Some(width_key));
+        assert_eq!(rebind.handles[1], Some("handle"));
+        assert_eq!(rebind.handles[2], Some("handle"));
+        let values: Vec<i32> = model_after.sections[1]
+            .iter()
+            .filter_map(|entry| entry.stepper.as_ref().map(|stepper| stepper.value))
+            .collect();
+        assert_eq!(values, vec![55, 95]);
+    }
+
+    #[test]
+    fn stepper_step_accepts_value_updates_and_rejects_stale_identity_or_generation() {
+        let width = stepper_row("Width", "width-step", 50, 7);
+        let row_index = 1;
+        let base = menu::window_stepper(&width, row_index).unwrap();
+        let hash = stepper_semantic_hash(&base);
+        let action = stepper_step_action(
+            3,
+            3,
+            Some(&width),
+            row_index,
+            hash,
+            menu::StepperDirection::Decrease,
+        )
+        .unwrap();
+        let Action::Send(command) = action else {
+            panic!("expected a resize step command");
+        };
+        assert_eq!(command.value, -5);
+        assert_eq!(command.epoch, 7);
+        assert_eq!(command.target, "2");
+        assert_eq!(command.verb, "width-step");
+        assert_eq!(command.service, Service::Desktop);
+
+        let increased = stepper_row("Width", "width-step", 55, 7);
+        let action = stepper_step_action(
+            3,
+            3,
+            Some(&increased),
+            row_index,
+            hash,
+            menu::StepperDirection::Increase,
+        )
+        .unwrap();
+        let Action::Send(command) = action else {
+            panic!("expected a resize step command");
+        };
+        assert_eq!(command.value, 5);
+        assert_eq!(command.epoch, 7);
+
+        let at_min = stepper_row("Width", "width-step", 5, 7);
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&at_min),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&at_min),
+                row_index,
+                hash,
+                menu::StepperDirection::Increase
+            )
+            .is_some()
+        );
+        let at_max = stepper_row("Width", "width-step", 100, 7);
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&at_max),
+                row_index,
+                hash,
+                menu::StepperDirection::Increase
+            )
+            .is_none()
+        );
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&at_max),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_some()
+        );
+
+        // A changed layout/button signature generation rejects the press.
+        assert!(
+            stepper_step_action(
+                4,
+                3,
+                Some(&width),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+
+        // Epoch and target changes reject even with the old generation.
+        let mut reconnected = Command::new(Service::Desktop, "width-step", "2");
+        reconnected.epoch = 8;
+        let row_epoch = stepper_row_with("Width", 50, 5, 100, reconnected);
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&row_epoch),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+        let mut other_target = Command::new(Service::Desktop, "width-step", "3");
+        other_target.epoch = 7;
+        let row_target = stepper_row_with("Width", 50, 5, 100, other_target);
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&row_target),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+
+        // Removed or replaced rows reject stale gestures.
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                None,
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+        let regular = Row::Slider {
+            label: "Width".into(),
+            value: 50,
+            min: 5,
+            max: 100,
+            command: Command::new(Service::Audio, "set-volume", "sink"),
+        };
+        assert!(
+            stepper_step_action(
+                3,
+                3,
+                Some(&regular),
+                row_index,
+                hash,
+                menu::StepperDirection::Decrease
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn window_menu_sizes_compact_stepper_rows_without_changing_regular_panels() {
+        let panel = Panel {
+            title: "Window 2".into(),
+            radio: None,
+            rows: vec![
+                Row::Buttons(vec![
+                    item(
+                        "window-2-focus",
+                        "Focus",
+                        Action::Send(Command::new(Service::Desktop, "focus", "2")),
+                    ),
+                    item(
+                        "window-2-close",
+                        "Close",
+                        Action::Send(Command::new(Service::Desktop, "close", "2")),
+                    ),
+                ]),
+                stepper_row("Width", "width-step", 50, 7),
+                stepper_row("Height", "height-step", 100, 7),
+            ],
+        };
+        let model = build_window_menu(&panel);
+        assert_eq!(model.sections.len(), 3);
+        assert_eq!(model.sections[1].len(), 2);
+        let expected = menu::MENU_PADDING * 2.0
+            + 4.0 * menu::MENU_ROW_HEIGHT
+            + 2.0 * (menu::MENU_SEPARATOR_HEIGHT + 2.0 * menu::MENU_SEPARATOR_MARGIN);
+        assert_eq!(popup_width("window-2"), 232.0);
+        assert_eq!(popup_height("window-2", &panel, 1000.0), expected);
+        assert_eq!(
+            popup_height("audio", &panel, 1000.0),
+            height(&panel, 1000.0)
         );
     }
 }

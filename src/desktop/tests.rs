@@ -669,7 +669,6 @@ impl LayoutModel {
                     SizeChange::SetFixed(width) => {
                         f64::from(width) / self.workspace_width(self.windows[&id].workspace)
                     }
-                    SizeChange::AdjustProportion(delta) => self.widths[&id] + delta / 100.0,
                     _ => panic!("unexpected relative width"),
                 };
                 if self.delay_width_apply_reads == 0 {
@@ -1299,6 +1298,7 @@ async fn cycle_width_steps_and_restores_focus_for_non_focused_target() {
 #[tokio::test]
 async fn menu_size_steps_target_the_column_or_row_without_focusing() {
     let mut model = LayoutModel::new();
+    model.gap = 16.0;
     model.set_columns(10, vec![vec![1], vec![2, 3]]);
     model.set_focus(Some(1));
     model.set_width(2, 0.5);
@@ -1332,17 +1332,17 @@ async fn menu_size_steps_target_the_column_or_row_without_focusing() {
             [
                 Action::SetWindowWidth {
                     id: Some(2),
-                    change: SizeChange::AdjustProportion(-5.0)
+                    change: SizeChange::SetFixed(450)
                 },
                 Action::SetWindowHeight {
                     id: Some(3),
-                    change: SizeChange::AdjustProportion(-5.0)
+                    change: SizeChange::SetFixed(950)
                 }
             ]
         ));
     }
     // Use fresh geometry for each step, including non-multiples of five.
-    for (initial, delta, expected) in [(0.08, -5, 0.05), (0.97, 5, 1.0)] {
+    for (initial, delta, expected) in [(0.08, -5, 0.05), (0.99, 5, 1.0)] {
         shared.lock().unwrap().set_width(2, initial);
         let mut command = desktop_cmd("width-step", "2");
         command.value = delta;
@@ -1351,6 +1351,22 @@ async fn menu_size_steps_target_the_column_or_row_without_focusing() {
         assert_eq!(shared.lock().unwrap().widths[&2], expected);
     }
     assert_eq!(shared.lock().unwrap().actions.len(), 4);
+    // Repeated clicks near the limit must not overrun it or lose the
+    // second step while the client is still applying the first.
+    {
+        let mut model = shared.lock().unwrap();
+        model.delay_width_apply_reads = 2;
+        model.set_width(2, 0.90);
+    }
+    for _ in 0..3 {
+        let mut command = desktop_cmd("width-step", "2");
+        command.value = 5;
+        exec::handle_command(&path, &mut state, command).await;
+    }
+    let model = shared.lock().unwrap();
+    assert_eq!(model.widths[&2], 1.0);
+    assert_eq!(model.actions.len(), 6);
+    assert!(model.pending_widths.is_empty());
     server.abort();
 }
 

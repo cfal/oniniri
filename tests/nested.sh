@@ -433,6 +433,39 @@ niri msg action set-window-width --id "$files" 50%
 niri msg action set-window-width --id "$browser" 60%
 wait_for windows "$original"
 echo 'Splitting after F2 revealed the selected pair instead of the previous left neighbor'
+# Adjust the unfocused Files tile without closing the menu between steps.
+files_size() {
+    windows "any(.[]; .id==$files and (.layout.tile_size[0]-$1|fabs)<3 and (.layout.tile_size[1]-$2|fabs)<3)" &&
+        layers 'any(.[]; .namespace=="oniniri-popup")'
+}
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 720 14
+wlrctl pointer click right
+wait_for popup_content
+sleep .2
+wtype -k Down -k Down -k Left
+wait_for files_size 810 1095
+wtype -k Left
+wait_for files_size 720 1095
+wtype -k Right -k Right
+wait_for files_size 900 1095
+wtype -k Down -k Left
+wait_for files_size 900 1040
+wtype -k Right
+wait_for files_size 900 1095
+# The height controls are the third row, centered at y=119. Use the
+# mouse for a second round trip through the same menu.
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 850 119
+wlrctl pointer click
+wait_for files_size 900 1040
+wlrctl pointer move 74 0
+wlrctl pointer click
+wait_for files_size 900 1095
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+wait_for windows "$original"
+echo 'Menu size controls adjusted the selected column and row without transferring focus'
 wlrctl pointer move -4000 -4000
 wlrctl pointer move 1788 14
 sleep .38
@@ -486,6 +519,17 @@ sleep .25
 wlrctl pointer click right
 wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and .[0].layout.pos_in_scrolling_layout==[1,1] and .[1].layout.pos_in_scrolling_layout==[1,2] and all(.[0:2][]; (.layout.tile_size[0]-720|fabs)<3 and (.layout.tile_size[1]-547.5|fabs)<3)'
 layers 'all(.[]; .namespace!="oniniri-popup")'
+# Resize the lower row while the upper row owns the original focus.
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 720 14
+wlrctl pointer click right
+wait_for popup_content
+sleep .2
+wlrctl pointer move 130 105
+wlrctl pointer click
+wait_for windows "any(.[]; .id==$browser and (.layout.tile_size[1]-493|fabs)<3) and any(.[]; .id==$editor and (.layout.tile_size[1]-602|fabs)<3)"
+wtype -k Escape
+wait_for windows "any(.[]; .id==$editor and .is_focused)"
 niri msg action expel-window-from-column
 niri msg action focus-window --id "$browser"
 niri msg action move-column-to-index 3

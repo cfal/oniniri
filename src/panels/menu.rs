@@ -1,6 +1,6 @@
 //! Compact context-menu model for `window-<decimal>` popups.
 
-use crate::model::{Action, Item, Panel, Row};
+use crate::model::{Action, Command, Item, Panel, Row, Service};
 
 use super::{BUTTON_HOVER, TEXT, item_enabled};
 
@@ -12,6 +12,102 @@ pub(crate) const MENU_SEPARATOR_HEIGHT: f32 = 1.0;
 pub(crate) const MENU_SEPARATOR_MARGIN: f32 = 4.0;
 pub(crate) const MENU_DANGER_HOVER_BG: u32 = 0x6b2f37;
 pub(crate) const MENU_DANGER_HOVER_FG: u32 = 0xffc1b9;
+pub(crate) const MENU_ROW_PADDING_X: f32 = 10.0;
+pub(crate) const MENU_ROW_BORDER: f32 = 1.0;
+/// Step sent by the compact window Width/Height controls, in percent.
+pub(crate) const STEPPER_STEP: i32 = 5;
+pub(crate) const STEPPER_GAP: f32 = 4.0;
+pub(crate) const STEPPER_BUTTON_WIDTH: f32 = 24.0;
+pub(crate) const STEPPER_BUTTON_HEIGHT: f32 = 22.0;
+pub(crate) const STEPPER_VALUE_WIDTH: f32 = 44.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StepperDirection {
+    Decrease,
+    Increase,
+}
+
+impl StepperDirection {
+    pub(crate) const fn delta(self) -> i32 {
+        match self {
+            Self::Decrease => -STEPPER_STEP,
+            Self::Increase => STEPPER_STEP,
+        }
+    }
+
+    /// Clone the row command for one step, preserving target, epoch and input.
+    pub(crate) fn command(self, command: &Command) -> Command {
+        let mut next = command.clone();
+        next.value = self.delta();
+        next
+    }
+}
+
+pub(crate) fn stepper_key_direction(key: &str) -> Option<StepperDirection> {
+    match key {
+        "left" => Some(StepperDirection::Decrease),
+        "right" => Some(StepperDirection::Increase),
+        _ => None,
+    }
+}
+
+pub(crate) fn stepper_can_step(
+    value: i32,
+    min: i32,
+    max: i32,
+    direction: StepperDirection,
+) -> bool {
+    match direction {
+        StepperDirection::Decrease => value > min,
+        StepperDirection::Increase => value < max,
+    }
+}
+
+/// One of the compact window Width/Height controls supplied as `Row::Slider`
+/// rows in a window context menu. They are rendered as menu rows rather than
+/// regular slider state.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct WindowStepper {
+    pub label: String,
+    pub value: i32,
+    pub min: i32,
+    pub max: i32,
+    pub command: Command,
+    pub row_index: usize,
+}
+
+pub(crate) fn is_window_stepper(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Slider { command, .. }
+            if command.service == Service::Desktop
+                && matches!(command.verb.as_str(), "width-step" | "height-step")
+    )
+}
+
+pub(crate) fn window_stepper(row: &Row, row_index: usize) -> Option<WindowStepper> {
+    let Row::Slider {
+        label,
+        value,
+        min,
+        max,
+        command,
+    } = row
+    else {
+        return None;
+    };
+    if !is_window_stepper(row) {
+        return None;
+    }
+    Some(WindowStepper {
+        label: label.clone(),
+        value: *value,
+        min: *min,
+        max: *max,
+        command: command.clone(),
+        row_index,
+    })
+}
 
 pub(crate) fn is_window_menu_key(key: &str) -> bool {
     key.strip_prefix("window-")
@@ -22,6 +118,7 @@ pub(crate) fn is_window_menu_key(key: &str) -> bool {
 pub(crate) struct MenuItem {
     pub item: Item,
     pub danger: bool,
+    pub stepper: Option<WindowStepper>,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -52,7 +149,11 @@ fn menu_item(item: &Item, danger: bool) -> MenuItem {
     // Menu rows are self-describing; GPUI hover tooltips/descriptions are
     // redundant and suppressed.
     item.tooltip.clear();
-    MenuItem { item, danger }
+    MenuItem {
+        item,
+        danger,
+        stepper: None,
+    }
 }
 
 pub(crate) fn build_window_menu(panel: &Panel) -> WindowMenuModel {
@@ -60,8 +161,34 @@ pub(crate) fn build_window_menu(panel: &Panel) -> WindowMenuModel {
     let mut close_items: Vec<MenuItem> = Vec::new();
     let mut has_structural_rows = false;
     let mut text_fallback: Option<String> = None;
+    let mut stepper_section_open = false;
 
-    for row in &panel.rows {
+    for (row_index, row) in panel.rows.iter().enumerate() {
+        if let Some(stepper) = window_stepper(row, row_index) {
+            has_structural_rows = true;
+            if !stepper_section_open {
+                sections.push(Vec::new());
+                stepper_section_open = true;
+            }
+            let item = Item {
+                id: format!(
+                    "window-stepper-{}-{}",
+                    stepper.command.verb, stepper.command.target
+                ),
+                text: stepper.label.clone(),
+                left: Action::Send(stepper.command.clone()),
+                ..Default::default()
+            };
+            if let Some(section) = sections.last_mut() {
+                section.push(MenuItem {
+                    item,
+                    danger: false,
+                    stepper: Some(stepper),
+                });
+            }
+            continue;
+        }
+        stepper_section_open = false;
         match row {
             Row::Buttons(items) => {
                 has_structural_rows = true;
@@ -528,5 +655,155 @@ mod tests {
         for pair in layout.windows(2) {
             assert!(pair[1].child_index > pair[0].child_index);
         }
+    }
+
+    fn stepper_row(label: &str, verb: &str, value: i32) -> Row {
+        let mut command = Command::new(Service::Desktop, verb, "2");
+        command.epoch = 7;
+        Row::Slider {
+            label: label.into(),
+            value,
+            min: 5,
+            max: 100,
+            command,
+        }
+    }
+
+    #[test]
+    fn window_steppers_group_consecutively_as_two_compact_rows() {
+        let focus = button("window-2-focus", "Focus", command("focus", "2"));
+        let maximize = button("window-2-maximize", "Maximize", command("maximize", "2"));
+        let close = button("window-2-close", "Close", command("close", "2"));
+        let panel = panel(vec![
+            Row::Buttons(vec![focus, close]),
+            stepper_row("Width", "width-step", 50),
+            stepper_row("Height", "height-step", 100),
+            Row::Buttons(vec![maximize]),
+        ]);
+        let model = build_window_menu(&panel);
+        assert_eq!(model.sections.len(), 4);
+        assert_eq!(model.sections[0][0].item.id, "window-2-focus");
+        assert_eq!(model.sections[1].len(), 2);
+        assert!(model.sections[1][0].item.left != Action::None);
+        let width = model.sections[1][0].stepper.as_ref().unwrap();
+        assert_eq!(width.label, "Width");
+        assert_eq!(width.value, 50);
+        assert_eq!((width.min, width.max), (5, 100));
+        assert_eq!(width.row_index, 1);
+        assert_eq!(width.command.verb, "width-step");
+        assert_eq!(width.command.target, "2");
+        assert_eq!(width.command.epoch, 7);
+        let height = model.sections[1][1].stepper.as_ref().unwrap();
+        assert_eq!(height.label, "Height");
+        assert_eq!(height.value, 100);
+        assert_eq!(height.row_index, 2);
+        assert_eq!(height.command.verb, "height-step");
+        assert_eq!(model.sections[2][0].item.id, "window-2-maximize");
+        assert_eq!(model.sections[3][0].item.id, "window-2-close");
+        assert!(model.sections[3][0].danger);
+        assert!(model.sections[1][0].stepper.is_some());
+        assert!(model.sections[0][0].stepper.is_none());
+
+        let layout = menu_row_layout(&model);
+        assert_eq!(layout.len(), 5);
+        assert_eq!(
+            layout.iter().map(|row| row.child_index).collect::<Vec<_>>(),
+            vec![0, 2, 3, 5, 7]
+        );
+        assert_eq!(
+            layout[1].top,
+            MENU_ROW_HEIGHT + MENU_SEPARATOR_HEIGHT + 2.0 * MENU_SEPARATOR_MARGIN
+        );
+        assert_eq!(layout[2].top, layout[1].top + MENU_ROW_HEIGHT);
+        assert_eq!(layout[1].height, MENU_ROW_HEIGHT);
+        assert_eq!(layout[2].height, MENU_ROW_HEIGHT);
+        let expected = MENU_PADDING * 2.0
+            + 5.0 * MENU_ROW_HEIGHT
+            + 3.0 * (MENU_SEPARATOR_HEIGHT + 2.0 * MENU_SEPARATOR_MARGIN);
+        assert_eq!(menu_natural_height(&model), expected);
+        assert_eq!(menu_height(&panel, 1000.0), expected);
+    }
+
+    #[test]
+    fn non_step_slider_rows_keep_previous_structural_behavior() {
+        let ordinary = Row::Slider {
+            label: "Volume".into(),
+            value: 50,
+            min: 0,
+            max: 100,
+            command: Command::new(Service::Audio, "set-volume", "sink"),
+        };
+        let system_step = Row::Slider {
+            label: "Width".into(),
+            value: 50,
+            min: 5,
+            max: 100,
+            command: Command::new(Service::System, "width-step", "2"),
+        };
+        assert!(!is_window_stepper(&ordinary));
+        assert!(!is_window_stepper(&system_step));
+        assert!(window_stepper(&ordinary, 0).is_none());
+        let model = build_window_menu(&panel(vec![ordinary, system_step]));
+        assert!(model.sections.is_empty());
+        assert!(model.placeholder.is_none());
+        assert_eq!(menu_natural_height(&model), MENU_PADDING * 2.0);
+    }
+
+    #[test]
+    fn stepper_steps_preserve_command_and_respect_bounds() {
+        let mut base = Command::new(Service::Desktop, "width-step", "42");
+        base.epoch = 9;
+        base.input = "extra".into();
+        let down = StepperDirection::Decrease.command(&base);
+        assert_eq!(down.value, -5);
+        assert_eq!(down.epoch, 9);
+        assert_eq!(down.service, Service::Desktop);
+        assert_eq!(down.verb, "width-step");
+        assert_eq!(down.target, "42");
+        assert_eq!(down.input, "extra");
+        assert_eq!(base.value, 0);
+        let up = StepperDirection::Increase.command(&base);
+        assert_eq!(up.value, 5);
+        assert_eq!(up.epoch, 9);
+        assert_eq!(up.target, "42");
+        assert_eq!(StepperDirection::Decrease.delta(), -5);
+        assert_eq!(StepperDirection::Increase.delta(), 5);
+        assert!(stepper_can_step(50, 5, 100, StepperDirection::Decrease));
+        assert!(stepper_can_step(50, 5, 100, StepperDirection::Increase));
+        assert!(!stepper_can_step(5, 5, 100, StepperDirection::Decrease));
+        assert!(stepper_can_step(5, 5, 100, StepperDirection::Increase));
+        assert!(stepper_can_step(100, 5, 100, StepperDirection::Decrease));
+        assert!(!stepper_can_step(100, 5, 100, StepperDirection::Increase));
+        assert_eq!(
+            stepper_key_direction("left"),
+            Some(StepperDirection::Decrease)
+        );
+        assert_eq!(
+            stepper_key_direction("right"),
+            Some(StepperDirection::Increase)
+        );
+        assert_eq!(stepper_key_direction("up"), None);
+        assert_eq!(stepper_key_direction("down"), None);
+    }
+
+    #[test]
+    fn stepper_columns_match_compact_menu_geometry() {
+        let content =
+            WINDOW_MENU_WIDTH - 2.0 * MENU_PADDING - 2.0 * (MENU_ROW_BORDER + MENU_ROW_PADDING_X);
+        let label_width =
+            content - (2.0 * STEPPER_BUTTON_WIDTH + STEPPER_VALUE_WIDTH + 3.0 * STEPPER_GAP);
+        assert_eq!(label_width, 98.0);
+        let start = MENU_PADDING + MENU_ROW_BORDER + MENU_ROW_PADDING_X;
+        let minus_left = start + label_width + STEPPER_GAP;
+        let value_left = minus_left + STEPPER_BUTTON_WIDTH + STEPPER_GAP;
+        let plus_left = value_left + STEPPER_VALUE_WIDTH + STEPPER_GAP;
+        assert_eq!(minus_left + STEPPER_BUTTON_WIDTH / 2.0, 129.0);
+        assert_eq!(value_left + STEPPER_VALUE_WIDTH / 2.0, 167.0);
+        assert_eq!(plus_left + STEPPER_BUTTON_WIDTH / 2.0, 205.0);
+        assert_eq!(
+            plus_left + STEPPER_BUTTON_WIDTH + MENU_ROW_PADDING_X + MENU_ROW_BORDER,
+            WINDOW_MENU_WIDTH - MENU_PADDING
+        );
+        assert_eq!(STEPPER_BUTTON_HEIGHT, 22.0);
     }
 }

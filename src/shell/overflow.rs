@@ -60,12 +60,13 @@ pub fn indicator_extra_width(item: &Item) -> f32 {
     }
 }
 
-/// Gap between numeric text and an inline icon for sound, network, brightness
-/// and power. It applies only when both text and icon are shown; tray items
-/// with icons are icon-only and other modules keep their tight layout.
+/// Keep counts and levels equally far from their icons. Icon-only states
+/// and text-only overrides need no extra space.
 pub fn inline_icon_gap(module: &str, item: &Item) -> f32 {
-    if matches!(module, "sound" | "network" | "brightness" | "power")
-        && item.icon.is_some()
+    if matches!(
+        module,
+        "bluetooth" | "sound" | "network" | "brightness" | "power"
+    ) && item.icon.is_some()
         && bar_item_shows_text(module, item)
     {
         INLINE_ICON_GAP_PX
@@ -466,10 +467,10 @@ mod tests {
     }
 
     #[test]
-    fn inline_icon_gap_applies_to_all_four_modules_only_with_text_and_icon() {
+    fn inline_icon_gap_applies_to_counts_and_levels_only_with_text_and_icon() {
         let icon = Some(crate::model::Icon::Name("profile-balanced-symbolic".into()));
         let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
-        for module in ["sound", "network", "brightness", "power"] {
+        for module in ["bluetooth", "sound", "network", "brightness", "power"] {
             let item = Item {
                 id: module.into(),
                 text: "80%".into(),
@@ -636,9 +637,9 @@ mod tests {
         let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
         let bt_width = item_width("bluetooth", &bluetooth, BAR_FONT_PX, &mut measure);
         let net_width = item_width("network", &network, BAR_FONT_PX, &mut measure);
-        assert_eq!(bt_width, 7.0 + 13.0 + 14.0);
+        assert_eq!(bt_width, 7.0 + INLINE_ICON_GAP_PX + 13.0 + 14.0);
         assert_eq!(net_width, 7.0 + INLINE_ICON_GAP_PX + 16.0 + 14.0);
-        assert_eq!(bt_width, net_width - 3.0 - INLINE_ICON_GAP_PX);
+        assert_eq!(bt_width, net_width - 3.0);
     }
 
     #[test]
