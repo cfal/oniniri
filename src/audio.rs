@@ -733,10 +733,8 @@ fn build_panel(snapshot: &BackendSnapshot) -> Panel {
 
 fn build_view(snapshot: &BackendSnapshot, settings: &Settings) -> View {
     let mut view = View {
-        items: Default::default(),
-        panels: Default::default(),
-        screens: Vec::new(),
         error: snapshot.error.clone(),
+        ..View::default()
     };
     view.item(build_sound_item(snapshot, settings));
     view.panels

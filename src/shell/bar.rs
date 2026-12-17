@@ -1,5 +1,5 @@
-//! Bar surface view: composes Strip with the right-hand modules, idle button,
-//! errors and per-surface idle inhibitor.
+//! Bar surface view: composes Strip with the right-hand modules, errors and
+//! per-surface Wayland idle inhibitor.
 
 use crate::model::{Action, Config, Dispatch, Icon, IconView, Item, Screen, Snapshot};
 use crate::shell::content::{self, collect_errors, visible_modules};
@@ -8,7 +8,7 @@ use crate::shell::layout::{
     SPEED_LINE_HEIGHT_PX, SPEED_MODULE_WIDTH, SPEED_TEXT_WIDTH_PX, module_icon_width,
 };
 use crate::shell::overflow::{
-    OVERFLOW_BUTTON_TEXT, OverflowPlan, bar_item_shows_text, shows_on_indicator,
+    OVERFLOW_BUTTON_TEXT, OverflowPlan, bar_item_shows_text, inline_icon_gap, shows_on_indicator,
 };
 use crate::shell::theme::{
     INDICATOR_ON_GREEN, bar_background, default_text, error_colors, item_background,
@@ -70,6 +70,7 @@ pub(super) struct BarSurface {
     inhibitor: Option<crate::idle::Inhibitor>,
     idle_cache: Option<crate::idle::IdleCache>,
     idle_attempted: bool,
+    idle_retry_seen: u64,
     idle_error: Option<String>,
     dispatch: Dispatch,
     icons: IconView,
@@ -90,6 +91,7 @@ impl BarSurface {
         icons: IconView,
         snapshot: &Snapshot,
         idle_enabled: bool,
+        idle_retry: u64,
         output_key: u64,
         module_centers: ModuleCenters,
         idle_statuses: IdleStatuses,
@@ -118,6 +120,7 @@ impl BarSurface {
             inhibitor: None,
             idle_cache: None,
             idle_attempted: false,
+            idle_retry_seen: idle_retry,
             idle_error: None,
             dispatch,
             icons,
@@ -137,6 +140,7 @@ impl BarSurface {
         config: Arc<Config>,
         snapshot: &Snapshot,
         idle_enabled: bool,
+        idle_retry: u64,
         command_error: Option<&str>,
         plan: OverflowPlan,
         window: &mut Window,
@@ -176,7 +180,7 @@ impl BarSurface {
         self.screen = screen;
         self.config = config;
 
-        self.apply_idle(idle_enabled, window);
+        self.apply_idle(idle_enabled, idle_retry, window);
         self.publish_idle_status();
         let idle_error_changed = self.idle_error != old_idle_error;
 
@@ -209,9 +213,16 @@ impl BarSurface {
         );
     }
 
-    fn apply_idle(&mut self, enabled: bool, window: &mut Window) {
-        let configured = self.config.bar.right.iter().any(|module| module == "idle");
-        let should_inhibit = enabled && configured;
+    fn apply_idle(&mut self, enabled: bool, idle_retry: u64, window: &mut Window) {
+        if idle_retry != self.idle_retry_seen {
+            self.idle_retry_seen = idle_retry;
+            // An explicit retry after a failed creation must be able to attempt
+            // again instead of becoming a dead click.
+            self.idle_attempted = false;
+        }
+        // The Power panel toggle is usable via ctl/Quick Settings even when
+        // Power is omitted from the bar configuration.
+        let should_inhibit = enabled;
         if !should_inhibit {
             // Dropping the inhibitor releases it; keep the cache across toggles
             // and module removal for the lifetime of this surface.
@@ -305,29 +316,17 @@ impl Render for BarSurface {
 
         let visible = self.plan.visible.clone();
         for name in &visible {
-            match name.as_str() {
-                "idle" => {
-                    // Display the confirmed per-surface inhibitor state, not the
-                    // requested toggle: a failed creation reads as off plus error.
-                    let active = self.inhibitor.is_some();
-                    let item =
-                        content::idle_bar_item(&self.config, active, self.idle_error.as_deref());
-                    children.push(self.render_item("idle", &item, 0, BAR_FONT_PX, cx));
-                }
-                other => {
-                    if let Some(items) = self.modules.get(other) {
-                        for (index, item) in items.iter().enumerate() {
-                            if item_is_empty(item) {
-                                continue;
-                            }
-                            let font_size = if other == "speed" {
-                                SPEED_FONT_PX
-                            } else {
-                                BAR_FONT_PX
-                            };
-                            children.push(self.render_item(other, item, index, font_size, cx));
-                        }
+            if let Some(items) = self.modules.get(name) {
+                for (index, item) in items.iter().enumerate() {
+                    if item_is_empty(item) {
+                        continue;
                     }
+                    let font_size = if name == "speed" {
+                        SPEED_FONT_PX
+                    } else {
+                        BAR_FONT_PX
+                    };
+                    children.push(self.render_item(name, item, index, font_size, cx));
                 }
             }
         }
@@ -466,7 +465,19 @@ fn render_bar_item(
         }
     }
     if let Some(icon_element) = icon_element {
-        button = button.child(icon_element);
+        let gap = inline_icon_gap(module, item);
+        if gap > 0.0 {
+            button = button.child(
+                div()
+                    .ml(px(gap))
+                    .flex()
+                    .items_center()
+                    .flex_shrink_0()
+                    .child(icon_element),
+            );
+        } else {
+            button = button.child(icon_element);
+        }
     }
     if shows_on_indicator(item) {
         button = button.child(

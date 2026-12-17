@@ -19,18 +19,16 @@ pub struct BarConfig {
     pub button_min_width: u32,
     pub right: Vec<String>,
 }
-/// Order is the default presentation order. A module without a service is
-/// owned by the bar surface itself.
-pub const MODULES: &[(&str, Option<Service>)] = &[
-    ("idle", None),
-    ("sound", Some(Service::Audio)),
-    ("network", Some(Service::Network)),
-    ("bluetooth", Some(Service::Network)),
-    ("brightness", Some(Service::System)),
-    ("tray", Some(Service::Tray)),
-    ("power", Some(Service::System)),
-    ("clock", Some(Service::System)),
-    ("speed", Some(Service::Network)),
+/// Service ownership in default presentation order.
+pub const MODULES: &[(&str, Service)] = &[
+    ("sound", Service::Audio),
+    ("network", Service::Network),
+    ("bluetooth", Service::Network),
+    ("brightness", Service::System),
+    ("tray", Service::Tray),
+    ("power", Service::System),
+    ("clock", Service::System),
+    ("speed", Service::Network),
 ];
 
 impl Default for BarConfig {
@@ -208,6 +206,8 @@ pub struct Screen {
 pub struct View {
     /// Non-tray modules have a single item per module. Tray may have many.
     pub items: BTreeMap<String, Vec<Item>>,
+    /// Tray slot whose right-click action opens NetworkManager's applet menu.
+    pub network_applet_id: Option<String>,
     pub panels: BTreeMap<String, Panel>,
     pub screens: Vec<Screen>,
     pub error: Option<String>,
@@ -259,6 +259,55 @@ impl Snapshot {
             .find_map(|v| v.items.get(name))
             .map_or(&[], Vec::as_slice)
     }
+
+    /// Use the applet's own live menu, including its path/generation stamp.
+    /// Keep its icon if there is no signal button to take over the menu.
+    fn network_applet(&self) -> Option<&Item> {
+        let tray = self.views.get(&Service::Tray)?;
+        let id = tray.network_applet_id.as_deref()?;
+        if !self.config.bar.right.iter().any(|m| m == "network")
+            || !self.config.bar.right.iter().any(|m| m == "tray")
+        {
+            return None;
+        }
+        let signal = self.items("network").first()?;
+        if signal.icon.is_none() && signal.text.is_empty() {
+            return None;
+        }
+        let applet = tray.items.get("tray")?.iter().find(|item| item.id == id)?;
+        let Action::Open(panel, _) = &applet.right else {
+            return None;
+        };
+        tray.panels.contains_key(panel).then_some(applet)
+    }
+
+    /// Use the same filtered list for layout, painting and overflow.
+    pub fn visible_items(&self, name: &str) -> impl Iterator<Item = &Item> {
+        let hidden = if name == "tray" {
+            self.network_applet()
+        } else {
+            None
+        };
+        self.items(name)
+            .iter()
+            .filter(move |item| hidden.is_none_or(|applet| item.id != applet.id))
+    }
+
+    pub fn bar_items(&self, name: &str) -> Vec<Item> {
+        let mut items: Vec<_> = self.visible_items(name).cloned().collect();
+        if name == "network"
+            && let Some(signal) = items.first_mut()
+        {
+            signal.middle = signal.right.clone();
+            if let Some(applet) = self.network_applet() {
+                signal.right = applet.right.clone();
+                signal
+                    .tooltip
+                    .push_str("\nRight-click for NetworkManager · Middle-click for mobile data");
+            }
+        }
+        items
+    }
     pub fn panel(&self, name: &str) -> Option<&Panel> {
         self.views.values().find_map(|v| v.panels.get(name))
     }
@@ -291,3 +340,81 @@ impl Frontend {
 /// Events from a child control, anchored to the bar-local logical x coordinate.
 pub type Dispatch = std::rc::Rc<dyn Fn(Action, f32, &mut gpui::Window, &mut gpui::App)>;
 pub type IconView = std::rc::Rc<dyn Fn(&Icon, f32, &mut gpui::App) -> gpui::AnyElement>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn example() -> Snapshot {
+        let mut network = View::default();
+        network.item(Item {
+            id: "network".into(),
+            icon: Some(Icon::Name("network-wireless-symbolic".into())),
+            left: Action::Panel("wifi".into()),
+            right: Action::Panel("mobile".into()),
+            ..Item::default()
+        });
+        let mut tray = View {
+            network_applet_id: Some("tray-1".into()),
+            ..View::default()
+        };
+        let mut command = Command::new(Service::Tray, "menu-open", "tray-1");
+        command.input = "7:/Menu".into();
+        tray.panels.insert("tray-menu-1".into(), Panel::default());
+        tray.items.insert(
+            "tray".into(),
+            vec![
+                Item {
+                    id: "tray-1".into(),
+                    right: Action::Open("tray-menu-1".into(), command),
+                    ..Item::default()
+                },
+                Item {
+                    id: "tray-2".into(),
+                    text: "Other".into(),
+                    ..Item::default()
+                },
+            ],
+        );
+        Snapshot {
+            views: BTreeMap::from([
+                (Service::Network, Arc::new(network)),
+                (Service::Tray, Arc::new(tray)),
+            ]),
+            ..Snapshot::default()
+        }
+    }
+
+    #[test]
+    fn signal_reuses_stamped_applet_action_without_hiding_the_menu_or_other_icons() {
+        let mut snapshot = example();
+        let bar = snapshot.bar_items("network");
+        assert!(bar[0].left == Action::Panel("wifi".into()));
+        assert!(bar[0].right == snapshot.items("tray")[0].right);
+        assert!(bar[0].middle == Action::Panel("mobile".into()));
+        assert!(snapshot.panel("tray-menu-1").is_some());
+        assert_eq!(snapshot.visible_items("tray").count(), 1);
+        assert_eq!(snapshot.bar_items("tray")[0].id, "tray-2");
+        assert_eq!(snapshot.items("tray").len(), 2);
+        snapshot.views.remove(&Service::Tray);
+        let fallback = snapshot.bar_items("network");
+        assert!(fallback[0].right == Action::Panel("mobile".into()));
+        assert!(fallback[0].middle == fallback[0].right);
+    }
+
+    #[test]
+    fn only_hide_applet_if_both_controls_and_the_menu_are_available() {
+        let mut snapshot = example();
+        Arc::make_mut(&mut snapshot.config).bar.right = vec!["tray".into()];
+        assert_eq!(snapshot.bar_items("tray").len(), 2);
+        let mut snapshot = example();
+        snapshot.views.remove(&Service::Network);
+        assert_eq!(snapshot.bar_items("tray").len(), 2);
+        let mut snapshot = example();
+        Arc::make_mut(snapshot.views.get_mut(&Service::Tray).unwrap())
+            .panels
+            .clear();
+        assert_eq!(snapshot.bar_items("tray").len(), 2);
+        assert!(snapshot.bar_items("network")[0].right == Action::Panel("mobile".into()));
+    }
+}

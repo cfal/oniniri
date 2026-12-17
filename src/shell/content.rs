@@ -1,12 +1,12 @@
 //! Pure snapshot-to-bar-view helpers and panel resolution.
 
-use crate::model::{Action, Config, Item, Panel, Row, Screen, Snapshot};
+use crate::model::{Action, Config, Icon, Indicator, Item, Panel, Row, Screen, Snapshot};
 use crate::shell::layout;
-use crate::shell::overflow;
 use crate::shell::theme;
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Panels that the shell renders itself or that Strip owns.
+/// Panels that the shell renders itself or that Strip owns. The legacy idle
+/// module is retired (its toggle lives in Power) and never returns to the bar.
 fn is_special_module(name: &str) -> bool {
     matches!(name, "idle" | "workspace")
 }
@@ -37,7 +37,7 @@ pub fn visible_modules(snapshot: &Snapshot, config: &Config) -> BTreeMap<String,
         if is_special_module(name) {
             continue;
         }
-        modules.insert(name.clone(), snapshot.items(name).to_vec());
+        modules.insert(name.clone(), snapshot.bar_items(name));
     }
     modules
 }
@@ -49,7 +49,72 @@ pub fn panel_for_key_with_error(
     key: &str,
     extra_error: Option<&str>,
 ) -> Option<Panel> {
-    panel_for_key_with_error_and_rates(snapshot, key, extra_error, None)
+    panel_for_key_with_error_and_rates(snapshot, key, extra_error, None, None)
+}
+
+/// The full-width idle-inhibitor toggle for the Power panel, reflecting the
+/// confirmed per-surface Wayland state (never the requested toggle).
+pub fn power_idle_item(config: &Config, status: &IdleStatus) -> Item {
+    let (background, foreground) = theme::idle_colors(config, status.active);
+    let (text, tooltip, indicator) = if status.active {
+        (
+            "Idle inhibitor: On".to_string(),
+            "Turn off the idle inhibitor".to_string(),
+            Indicator::On,
+        )
+    } else if let Some(error) = &status.error {
+        (
+            "Idle inhibitor: Off".to_string(),
+            format!("Idle inhibitor off. {error}"),
+            Indicator::Off,
+        )
+    } else {
+        (
+            "Idle inhibitor: Off".to_string(),
+            "Turn on the idle inhibitor".to_string(),
+            Indicator::Off,
+        )
+    };
+    Item {
+        id: "power-idle".to_string(),
+        text,
+        tooltip,
+        icon: Some(Icon::Name("view-reveal-symbolic".to_string())),
+        indicator: Some(indicator),
+        background: Some(background),
+        foreground: Some(foreground),
+        left: Action::Inhibit,
+        ..Default::default()
+    }
+}
+
+fn is_profile_buttons_row(row: &Row) -> bool {
+    matches!(
+        row,
+        Row::Buttons(items)
+            if !items.is_empty() && items.iter().all(|item| item.id.starts_with("profile-"))
+    )
+}
+
+/// Insert the idle toggle (and any confirmed creation error) immediately after
+/// the Power profile buttons and before the refresh-rate section.
+pub fn insert_power_idle(panel: &mut Panel, config: &Config, status: &IdleStatus) {
+    let profile_end = panel
+        .rows
+        .iter()
+        .position(is_profile_buttons_row)
+        .map(|index| index + 1);
+    let fallback = panel
+        .rows
+        .iter()
+        .position(|row| matches!(row, Row::Separator))
+        .unwrap_or(panel.rows.len());
+    let insert_at = profile_end.unwrap_or(fallback);
+    let mut rows = vec![Row::Buttons(vec![power_idle_item(config, status)])];
+    if let Some(error) = &status.error {
+        rows.push(Row::Text(error.clone()));
+    }
+    panel.rows.splice(insert_at..insert_at, rows);
 }
 
 /// Insert the matched output's refresh-rate controls into the Power panel
@@ -80,6 +145,7 @@ pub fn panel_for_key_with_error_and_rates(
     key: &str,
     extra_error: Option<&str>,
     power_rates: Option<&[Item]>,
+    idle_status: Option<&IdleStatus>,
 ) -> Option<Panel> {
     let mut panel = if key == "main" {
         if let Some(error) = extra_error.filter(|error| !error.is_empty()) {
@@ -95,6 +161,8 @@ pub fn panel_for_key_with_error_and_rates(
         snapshot.panel(key)?.clone()
     };
     if key == "power" {
+        let status = idle_status.cloned().unwrap_or_default();
+        insert_power_idle(&mut panel, &snapshot.config, &status);
         insert_power_rates(&mut panel, power_rates);
     }
     Some(panel)
@@ -114,8 +182,28 @@ pub fn bar_height_changed(old: &Config, new: &Config) -> bool {
     old.bar.height != new.bar.height
 }
 
-pub fn idle_module_configured(config: &Config) -> bool {
-    config.bar.right.iter().any(|module| module == "idle")
+fn has_power_module(config: &Config) -> bool {
+    config.bar.right.iter().any(|module| module == "power")
+}
+
+/// Removing Power from the bar configuration must stop any active inhibitor,
+/// but unrelated config changes while Power was never listed must not reset a
+/// toggle the user explicitly enabled via ctl or Quick Settings. Adding Power
+/// later likewise must not revive an old request.
+pub fn power_removed(old: &Config, new: &Config) -> bool {
+    has_power_module(old) && !has_power_module(new)
+}
+
+/// Requested idle state after a click on the Power toggle. If the previous
+/// request failed to create an inhibitor (confirmed off with an error), the
+/// next click retries instead of turning the requested flag off and becoming
+/// a dead click. Otherwise it is a normal toggle.
+pub fn next_idle_enabled(requested: bool, any_active: bool, any_error: bool) -> bool {
+    if requested && !any_active && any_error {
+        true
+    } else {
+        !requested
+    }
 }
 
 /// Window menus are snapshots of live windows, not asynchronously loaded panels.
@@ -182,81 +270,6 @@ pub fn preferred_output(screens: &[(u64, Screen)]) -> Option<u64> {
         .map(|(output, _)| *output)
         .min()
         .or_else(|| screens.iter().map(|(output, _)| *output).min())
-}
-
-/// Bar item for the eye module, rendered from the confirmed inhibitor state.
-pub fn idle_bar_item(config: &Config, active: bool, error: Option<&str>) -> Item {
-    let (background, foreground) = theme::idle_colors(config, active);
-    let tooltip = if let Some(error) = error {
-        error.to_string()
-    } else if active {
-        "Idle inhibitor on".to_string()
-    } else {
-        "Idle inhibitor off".to_string()
-    };
-    Item {
-        id: "idle".to_string(),
-        text: if active {
-            "\u{f06e}".to_string()
-        } else {
-            "\u{f070}".to_string()
-        },
-        tooltip,
-        background: Some(background),
-        foreground: Some(foreground),
-        left: Action::Inhibit,
-        ..Default::default()
-    }
-}
-
-/// Readable item used when the idle module is collapsed into the overflow menu.
-pub fn idle_panel_item(config: &Config, status: &IdleStatus) -> Item {
-    let (background, foreground) = theme::idle_colors(config, status.active);
-    let (text, tooltip) = if let Some(error) = &status.error {
-        (
-            "Idle inhibitor off (unavailable)".to_string(),
-            error.clone(),
-        )
-    } else if status.active {
-        (
-            "Idle inhibitor on".to_string(),
-            "Turn off the idle inhibitor".to_string(),
-        )
-    } else {
-        (
-            "Idle inhibitor off".to_string(),
-            "Turn on the idle inhibitor".to_string(),
-        )
-    };
-    Item {
-        id: "idle".to_string(),
-        text,
-        tooltip,
-        background: Some(background),
-        foreground: Some(foreground),
-        left: Action::Inhibit,
-        ..Default::default()
-    }
-}
-
-pub fn overflow_panel(
-    collapsed: &[String],
-    snapshot: &Snapshot,
-    screen: &Screen,
-    config: &Config,
-    idle_status: &IdleStatus,
-) -> Panel {
-    let idle_item = collapsed
-        .iter()
-        .any(|module| module == "idle")
-        .then(|| idle_panel_item(config, idle_status));
-    let mut panel = overflow::overflow_panel(collapsed, snapshot, screen, idle_item);
-    if collapsed.iter().any(|module| module == "idle")
-        && let Some(error) = &idle_status.error
-    {
-        panel.rows.push(Row::Text(error.clone()));
-    }
-    panel
 }
 
 #[cfg(test)]
@@ -392,16 +405,24 @@ mod tests {
             rate("rate-eDP-1-120000", "120 Hz"),
         ];
 
-        let panel = panel_for_key_with_error_and_rates(&snapshot, "power", None, Some(&rates))
-            .expect("power panel");
-        assert_eq!(panel.rows.len(), 6);
+        let panel = panel_for_key_with_error_and_rates(
+            &snapshot,
+            "power",
+            None,
+            Some(&rates),
+            Some(&IdleStatus::default()),
+        )
+        .expect("power panel");
+        assert_eq!(panel.rows.len(), 7);
         assert!(matches!(&panel.rows[0], Row::Text(text) if text == "Battery 80%"));
         assert!(matches!(&panel.rows[1], Row::Buttons(items) if items[0].id == "profile-balanced"));
-        assert!(matches!(&panel.rows[2], Row::Heading(text) if text == "Refresh rate"));
-        assert!(matches!(&panel.rows[3], Row::Buttons(items)
+        assert!(matches!(&panel.rows[2], Row::Buttons(items)
+            if items.len() == 1 && items[0].id == "power-idle" && matches!(items[0].left, Action::Inhibit)));
+        assert!(matches!(&panel.rows[3], Row::Heading(text) if text == "Refresh rate"));
+        assert!(matches!(&panel.rows[4], Row::Buttons(items)
             if items.len() == 2 && items[0].id == "rate-eDP-1-60000" && items[1].id == "rate-eDP-1-120000"));
-        assert!(matches!(&panel.rows[4], Row::Separator));
-        assert!(matches!(&panel.rows[5], Row::Buttons(items) if items[0].id == "session-lock"));
+        assert!(matches!(&panel.rows[5], Row::Separator));
+        assert!(matches!(&panel.rows[6], Row::Buttons(items) if items[0].id == "session-lock"));
 
         // The snapshot panel itself is never mutated.
         let original = snapshot.panel("power").unwrap();
@@ -442,17 +463,37 @@ mod tests {
         snapshot.views.insert(Service::System, Arc::new(view));
         let rates = vec![rate("rate-eDP-1-60000", "60 Hz")];
 
-        let unmatched = panel_for_key_with_error_and_rates(&snapshot, "power", None, None).unwrap();
-        assert_eq!(unmatched.rows.len(), 4);
+        let unmatched = panel_for_key_with_error_and_rates(
+            &snapshot,
+            "power",
+            None,
+            None,
+            Some(&IdleStatus::default()),
+        )
+        .unwrap();
+        assert_eq!(unmatched.rows.len(), 5);
+        assert!(matches!(&unmatched.rows[2], Row::Buttons(items) if items[0].id == "power-idle"));
         assert!(!panel_contains_text(&unmatched, "Refresh rate"));
 
-        let empty =
-            panel_for_key_with_error_and_rates(&snapshot, "power", None, Some(&[])).unwrap();
-        assert_eq!(empty.rows.len(), 4);
+        let empty = panel_for_key_with_error_and_rates(
+            &snapshot,
+            "power",
+            None,
+            Some(&[]),
+            Some(&IdleStatus::default()),
+        )
+        .unwrap();
+        assert_eq!(empty.rows.len(), 5);
         assert!(!panel_contains_text(&empty, "Refresh rate"));
 
-        let audio =
-            panel_for_key_with_error_and_rates(&snapshot, "audio", None, Some(&rates)).unwrap();
+        let audio = panel_for_key_with_error_and_rates(
+            &snapshot,
+            "audio",
+            None,
+            Some(&rates),
+            Some(&IdleStatus::default()),
+        )
+        .unwrap();
         assert_eq!(audio.rows.len(), 2);
         assert!(!panel_contains_text(&audio, "Refresh rate"));
         assert!(matches!(&audio.rows[1], Row::Separator));
@@ -485,11 +526,28 @@ mod tests {
     }
 
     #[test]
-    fn idle_module_configuration_is_detected() {
-        let mut config = Config::default();
-        assert!(idle_module_configured(&config));
-        config.bar.right.retain(|module| module != "idle");
-        assert!(!idle_module_configured(&config));
+    fn power_removal_is_detected_without_resetting_unrelated_config_changes() {
+        let mut without = Config::default();
+        without.bar.right.retain(|module| module != "power");
+        let mut with = without.clone();
+        with.bar.right.push("power".into());
+
+        assert!(power_removed(&with, &without));
+        assert!(!power_removed(&with, &with));
+        assert!(!power_removed(&without, &without));
+        // Adding Power later is not a removal; it must not revive a request.
+        assert!(!power_removed(&without, &with));
+    }
+
+    #[test]
+    fn next_idle_click_retries_after_failure_and_toggles_normally() {
+        assert!(next_idle_enabled(false, false, false));
+        assert!(!next_idle_enabled(true, true, false));
+        // Previous creation failed: confirmed off + error; click retries ON.
+        assert!(next_idle_enabled(true, false, true));
+        // An explicit request with no active inhibitor and no error (e.g.
+        // Power not in bar config) still turns the requested state off.
+        assert!(!next_idle_enabled(true, false, false));
     }
 
     #[test]
@@ -618,24 +676,7 @@ mod tests {
     }
 
     #[test]
-    fn idle_bar_item_reflects_confirmed_state_and_error() {
-        let config = Config::default();
-        let off = idle_bar_item(&config, false, None);
-        let on = idle_bar_item(&config, true, None);
-        let failed = idle_bar_item(&config, false, Some("Idle inhibitor unavailable: denied"));
-        assert_eq!(off.text, "\u{f070}");
-        assert_eq!(on.text, "\u{f06e}");
-        assert_eq!(off.tooltip, "Idle inhibitor off");
-        assert_eq!(on.tooltip, "Idle inhibitor on");
-        assert_eq!(failed.text, "\u{f070}");
-        assert_eq!(failed.tooltip, "Idle inhibitor unavailable: denied");
-        assert_ne!(off.background, on.background);
-        assert_eq!(failed.background, off.background);
-        assert!(matches!(off.left, Action::Inhibit));
-    }
-
-    #[test]
-    fn idle_overflow_item_uses_confirmed_state_and_shows_failure() {
+    fn power_idle_toggle_uses_confirmed_state_error_icon_and_action() {
         let config = Config::default();
         let off_status = IdleStatus::default();
         let on_status = IdleStatus {
@@ -646,41 +687,71 @@ mod tests {
             active: false,
             error: Some("Idle inhibitor unavailable: denied".into()),
         };
-        let off = idle_panel_item(&config, &off_status);
-        let on = idle_panel_item(&config, &on_status);
-        let failed = idle_panel_item(&config, &failed_status);
+        let off = power_idle_item(&config, &off_status);
+        let on = power_idle_item(&config, &on_status);
+        let failed = power_idle_item(&config, &failed_status);
+
         assert!(matches!(off.left, Action::Inhibit));
         assert!(matches!(on.left, Action::Inhibit));
-        assert!(off.text.contains("off"));
-        assert!(on.text.contains("on"));
+        assert!(matches!(failed.left, Action::Inhibit));
+        assert_eq!(off.id, "power-idle");
+        assert!(off.text.contains("Off"));
+        assert!(on.text.contains("On"));
+        assert!(failed.text.contains("Off"));
+        assert_eq!(off.indicator, Some(Indicator::Off));
+        assert_eq!(on.indicator, Some(Indicator::On));
+        assert_eq!(failed.indicator, Some(Indicator::Off));
+        assert!(
+            matches!(off.icon.as_ref(), Some(Icon::Name(name)) if name == "view-reveal-symbolic")
+        );
+        assert!(on.tooltip.contains("Turn off"));
+        assert!(off.tooltip.contains("Turn on"));
+        assert!(
+            failed
+                .tooltip
+                .contains("Idle inhibitor unavailable: denied")
+        );
         assert_ne!(off.background, on.background);
         assert_eq!(failed.background, off.background);
-        assert!(failed.text.contains("off"));
-        assert!(failed.text.contains("unavailable"));
-        assert_eq!(failed.tooltip, "Idle inhibitor unavailable: denied");
+    }
 
-        let panel = overflow_panel(
-            &["idle".to_string()],
-            &Snapshot::default(),
-            &Screen::default(),
-            &config,
-            &failed_status,
-        );
-        let text_rows: Vec<&str> = panel
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Text(text) => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            text_rows
-                .iter()
-                .any(|text| text.contains("Idle inhibitor unavailable: denied"))
-        );
-        assert!(
-            matches!(&panel.rows[0], Row::Buttons(items) if matches!(items[0].left, Action::Inhibit))
-        );
+    #[test]
+    fn power_panel_inserts_idle_toggle_after_profiles_and_before_refresh_rates() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.panels.insert("power".into(), rates_panel());
+        snapshot.views.insert(Service::System, Arc::new(view));
+        let rates = vec![rate("rate-eDP-1-60000", "60 Hz")];
+        let failed = IdleStatus {
+            active: false,
+            error: Some("Idle inhibitor unavailable: denied".into()),
+        };
+
+        let panel = panel_for_key_with_error_and_rates(
+            &snapshot,
+            "power",
+            None,
+            Some(&rates),
+            Some(&failed),
+        )
+        .unwrap();
+        assert_eq!(panel.rows.len(), 8);
+        assert!(matches!(&panel.rows[1], Row::Buttons(items) if items[0].id == "profile-balanced"));
+        let Row::Buttons(idle_row) = &panel.rows[2] else {
+            panic!("idle row");
+        };
+        assert_eq!(idle_row.len(), 1, "single-item row renders full width");
+        assert_eq!(idle_row[0].id, "power-idle");
+        assert!(matches!(idle_row[0].left, Action::Inhibit));
+        assert!(matches!(&panel.rows[3], Row::Text(text)
+            if text.contains("Idle inhibitor unavailable: denied")));
+        assert!(matches!(&panel.rows[4], Row::Heading(text) if text == "Refresh rate"));
+        assert!(matches!(&panel.rows[5], Row::Buttons(items) if items[0].id == "rate-eDP-1-60000"));
+        assert!(matches!(&panel.rows[6], Row::Separator));
+        // Existing power panel rows are not mutated.
+        let original = snapshot.panel("power").unwrap();
+        assert_eq!(original.rows.len(), 4);
+        assert!(!panel_contains_text(original, "power-idle"));
+        assert!(!panel_contains_text(original, "Idle inhibitor"));
     }
 }

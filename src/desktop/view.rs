@@ -491,6 +491,7 @@ pub fn build_view_for_panel(
         panels,
         screens,
         error: view_error(state),
+        ..View::default()
     }
 }
 

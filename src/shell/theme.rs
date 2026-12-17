@@ -10,7 +10,6 @@ pub const INDICATOR_ON_GREEN: u32 = 0x63e1a2;
 
 fn module_defaults(module: &str) -> (u32, u32) {
     match module {
-        "idle" => (0x2d3436, 0xffffff),
         "sound" => (0xc19d0c, 0xffffff),
         "network" => (0x23435b, 0xffffff),
         "bluetooth" => (0x263d59, 0xdeecff),

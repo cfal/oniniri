@@ -837,10 +837,10 @@ fn redact_quoted(input: &str) -> String {
     output
 }
 
-/// Older configurations listed battery, profile, CPU and display separately.
+/// Older configurations listed battery, profile, CPU, display and idle separately.
 /// Keep the battery position when possible. Never rewrite the user's file.
 fn consolidate_power_modules(right: &mut Vec<String>) {
-    let legacy = ["battery", "profile", "refresh_rate", "cpu"];
+    let legacy = ["battery", "profile", "refresh_rate", "cpu", "idle"];
     if !right.iter().any(|name| name == "power")
         && let Some(slot) = legacy
             .iter()
@@ -1882,6 +1882,8 @@ mod tests {
             r#""battery","tray","power","clock","cpu""#,
             r#""tray","refresh_rate","clock""#,
             r#""tray","cpu","clock""#,
+            r#""tray","idle","clock""#,
+            r#""idle","tray","power","clock""#,
         ] {
             let text = format!("[bar]\nright = [{right}]\n");
             write_config(&paths, &text);
@@ -2028,7 +2030,7 @@ clock = 0x000000
         let config = load_config(&paths.config).unwrap();
         assert_eq!(config.bar.height, 32);
         assert_eq!(config.bar.button_min_width, 90);
-        assert_eq!(config.bar.right, vec!["idle", "clock", "speed"]);
+        assert_eq!(config.bar.right, vec!["power", "clock", "speed"]);
         assert_eq!(
             config.icons.get("firefox").map(String::as_str),
             Some("firefox")

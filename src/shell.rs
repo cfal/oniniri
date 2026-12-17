@@ -176,6 +176,7 @@ struct Shell {
     window_menu: Option<WindowMenuContext>,
     tooltip: TooltipState,
     idle_enabled: bool,
+    idle_retry: u64,
     command_error: Option<String>,
     module_centers: ModuleCenters,
     idle_statuses: IdleStatuses,
@@ -212,6 +213,7 @@ impl Shell {
             window_menu: None,
             tooltip: TooltipState::default(),
             idle_enabled: false,
+            idle_retry: 0,
             command_error: None,
             module_centers: Rc::new(RefCell::new(HashMap::new())),
             idle_statuses: Rc::new(RefCell::new(HashMap::new())),
@@ -322,7 +324,7 @@ impl Shell {
             config_changed && content::bar_height_changed(&old_config, &snapshot.config);
         if config_changed {
             crate::icons::configure(&snapshot.config, cx);
-            if !content::idle_module_configured(&snapshot.config) {
+            if content::power_removed(&old_config, &snapshot.config) {
                 self.idle_enabled = false;
             }
         }
@@ -354,22 +356,13 @@ impl Shell {
         let command_error = self.command_error.clone();
         let output = self.popup.current().map(|session| session.output);
         let power_rates = output.and_then(|output| self.matched_power_rates(output));
+        let popup_idle_status = output
+            .and_then(|output| self.idle_statuses.borrow().get(&output).cloned())
+            .unwrap_or_default();
         let overflow_panel = output.and_then(|output| {
             self.bars.get(&output).map(|slot| {
                 let screen = Self::effective_screen(slot);
-                let idle_status = self
-                    .idle_statuses
-                    .borrow()
-                    .get(&output)
-                    .cloned()
-                    .unwrap_or_default();
-                content::overflow_panel(
-                    &slot.plan.collapsed,
-                    &snapshot,
-                    &screen,
-                    &snapshot.config,
-                    &idle_status,
-                )
+                overflow::overflow_panel(&slot.plan.collapsed, &snapshot, &screen)
             })
         });
         let outcome = self.popup.sync_snapshot(move |key| {
@@ -381,6 +374,7 @@ impl Shell {
                     key,
                     command_error.as_deref(),
                     power_rates.as_deref(),
+                    Some(&popup_idle_status),
                 )
             } else {
                 content::panel_for_key_with_error(&snapshot, key, command_error.as_deref())
@@ -397,27 +391,26 @@ impl Shell {
         if overflow::is_overflow_key(key) {
             let slot = self.bars.get(&output)?;
             let screen = Self::effective_screen(slot);
+            return Some(overflow::overflow_panel(
+                &slot.plan.collapsed,
+                &self.snapshot,
+                &screen,
+            ));
+        }
+        if key == "power" {
+            let power_rates = self.matched_power_rates(output);
             let idle_status = self
                 .idle_statuses
                 .borrow()
                 .get(&output)
                 .cloned()
                 .unwrap_or_default();
-            return Some(content::overflow_panel(
-                &slot.plan.collapsed,
-                &self.snapshot,
-                &screen,
-                &self.snapshot.config,
-                &idle_status,
-            ));
-        }
-        if key == "power" {
-            let power_rates = self.matched_power_rates(output);
             content::panel_for_key_with_error_and_rates(
                 &self.snapshot,
                 key,
                 self.command_error.as_deref(),
                 power_rates.as_deref(),
+                Some(&idle_status),
             )
         } else {
             content::panel_for_key_with_error(&self.snapshot, key, self.command_error.as_deref())
@@ -493,6 +486,7 @@ impl Shell {
                 close_window_deferred(handle, cx);
             }
             self.module_centers.borrow_mut().remove(&key);
+            self.idle_statuses.borrow_mut().remove(&key);
             if self
                 .tooltip
                 .window
@@ -570,13 +564,7 @@ impl Shell {
         let text_system = cx.text_system();
         let mut measure =
             |text: &str, font_size: f32| bar::measure_text(text_system, text, font_size);
-        let entries = overflow::right_entries(
-            &self.snapshot,
-            config,
-            screen,
-            self.idle_enabled,
-            &mut measure,
-        );
+        let entries = overflow::right_entries(&self.snapshot, config, screen, &mut measure);
         let overflow_width = overflow::overflow_button_width(&mut measure);
         let errors = content::collect_errors(&self.snapshot);
         let extra_right_width = if !errors.is_empty() || self.command_error.is_some() {
@@ -599,6 +587,7 @@ impl Shell {
         let config = self.snapshot.config.clone();
         let snapshot = self.snapshot.clone();
         let idle_enabled = self.idle_enabled;
+        let idle_retry = self.idle_retry;
         let command_error = self.command_error.clone();
 
         let planned: Vec<(u64, OverflowPlan)> = self
@@ -648,6 +637,7 @@ impl Shell {
                     config.clone(),
                     &snapshot,
                     idle_enabled,
+                    idle_retry,
                     command_error.as_deref(),
                     plan.clone(),
                     window,
@@ -662,6 +652,7 @@ impl Shell {
                             config,
                             &snapshot,
                             idle_enabled,
+                            idle_retry,
                             command_error.as_deref(),
                             plan_retry,
                             window,
@@ -690,6 +681,7 @@ impl Shell {
         let config = self.snapshot.config.clone();
         let snapshot = self.snapshot.clone();
         let idle_enabled = self.idle_enabled;
+        let idle_retry = self.idle_retry;
         let dispatch = self.dispatch.clone();
         let icons = self.icons.clone();
         let centers = self.module_centers.clone();
@@ -710,6 +702,7 @@ impl Shell {
                     icons,
                     &snapshot,
                     idle_enabled,
+                    idle_retry,
                     key,
                     centers.clone(),
                     idle_statuses.clone(),
@@ -875,7 +868,16 @@ impl Shell {
                 }
             }
             Route::ToggleIdle => {
-                self.idle_enabled = !self.idle_enabled;
+                let (any_active, any_error) = {
+                    let statuses = self.idle_statuses.borrow();
+                    (
+                        statuses.values().any(|status| status.active),
+                        statuses.values().any(|status| status.error.is_some()),
+                    )
+                };
+                self.idle_enabled =
+                    content::next_idle_enabled(self.idle_enabled, any_active, any_error);
+                self.idle_retry = self.idle_retry.wrapping_add(1);
                 self.sync_bars(cx);
                 self.sync_popup_snapshot(cx);
             }
@@ -1566,6 +1568,7 @@ impl Shell {
         if let Some(key) = closed_bar {
             self.bars.remove(&key);
             self.module_centers.borrow_mut().remove(&key);
+            self.idle_statuses.borrow_mut().remove(&key);
             if self
                 .tooltip
                 .window

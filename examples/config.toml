@@ -6,7 +6,7 @@ hidden_apps = []
 height = 30
 button_min_width = 80
 right = [
-  "idle", "sound", "network", "bluetooth", "brightness",
+  "sound", "network", "bluetooth", "brightness",
   "tray", "power", "clock", "speed",
 ]
 
@@ -20,7 +20,8 @@ interfaces = [
 
 [colors]
 clock = 0x000000
-power = 0x353a41
+# "profile.power-saver" = 0x14613f
+# "profile.performance" = 0x922b32
 
 [icons]
 # "org.example.Editor" = "accessories-text-editor"

@@ -232,31 +232,54 @@ wait_for windows 'any(.[]; .is_focused and .layout.tile_size[1]==1125)'
 niri msg action fullscreen-window
 wait_for windows "any(.[]; .is_focused and .layout.tile_size[1]==($before - 30))"
 echo 'Overview and fullscreen toggles passed'
+# An old idle-only bar should now have a Power button. The inhibitor belongs
+# to the bar surface, so closing Power must not release it.
 printf '[bar]\nright = ["idle"]\n' >config/oniniri/config.toml
 sleep .65
-wlrctl pointer move -4000 -4000
-wlrctl pointer move 1785 15
-wait_for layers 'any(.[]; .namespace=="oniniri-tooltip" and .keyboard_interactivity=="None")'
+open_power() {
+    wlrctl pointer move -4000 -4000
+    wlrctl pointer move 1785 15
+    wlrctl pointer click
+    wait_for popup_content
+    wait_for power_meters
+    wlrctl pointer move -165 195
+}
+open_power
+! grep -q '\.create_inhibitor(' app.log || exit 1
 wlrctl pointer click
 wait_for grep -q '\.create_inhibitor(' app.log
-wait_for layers 'all(.[]; .namespace!="oniniri-tooltip")'
 inhibitor=$(sed -nE 's/.*\.create_inhibitor\(new id (zwp_idle_inhibitor_v1#[0-9]+),.*/\1/p' app.log | tail -1)
 test -n "$inhibitor"
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 sleep .25
 if grep -Fq "$inhibitor.destroy(" app.log; then
-    echo 'Idle inhibitor released before the module was removed' >&2
+    echo 'Idle inhibitor released on dismissal of Power' >&2
     exit 1
 fi
-echo 'Idle inhibitor acquired on click'
+echo 'Idle inhibitor acquired in Power and retained after dismissal'
 mark=$(wc -l <app.log)
 inhibitor_released() {
     tail -n +"$((mark+1))" app.log | grep -F "$inhibitor.destroy(" >/dev/null
 }
+open_power
+wlrctl pointer click
+wait_for inhibitor_released
+# Toggle again to check release on removal of the Power module.
+mark=$(wc -l <app.log)
+wlrctl pointer click
+new_inhibitor() {
+    tail -n +"$((mark+1))" app.log | grep '\.create_inhibitor(' >/dev/null
+}
+wait_for new_inhibitor
+inhibitor=$(sed -nE 's/.*\.create_inhibitor\(new id (zwp_idle_inhibitor_v1#[0-9]+),.*/\1/p' app.log | tail -1)
+test -n "$inhibitor"
+mark=$(wc -l <app.log)
 printf '[bar]\nheight = 40\nright = ["clock", "tray"]\n' >config/oniniri/config.toml
 wait_for windows ".[0].layout.tile_size[1] == ($before - 40)"
 no_watcher
 wait_for inhibitor_released
-echo 'Removing the eye released the idle inhibitor'
+echo 'Turning off idle inhibition and removing Power each released the inhibitor'
 echo 'invalid' >config/oniniri/config.toml
 sleep .5
 windows ".[0].layout.tile_size[1] == ($before - 40)"

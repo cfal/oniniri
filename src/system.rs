@@ -380,7 +380,7 @@ fn cycle_profile_forwards(available: &[String], active: Option<&str>) -> Option<
 }
 
 fn format_clock_time(now: DateTime<Local>) -> String {
-    now.format("%I:%M %p").to_string()
+    now.format("%-I:%M %p").to_string()
 }
 
 fn format_clock_date(now: DateTime<Local>) -> String {
@@ -1344,9 +1344,9 @@ fn profile_display(profile: &str) -> &str {
 
 fn profile_color(cfg: &Config, profile: &str) -> u32 {
     let default = match profile {
-        "performance" => 0xc43030,
+        "performance" => 0x922b32,
         "balanced" => 0x216694,
-        "power-saver" => 0x25a35a,
+        "power-saver" => 0x14613f,
         _ => 0x353a41,
     };
     cfg.colors
@@ -1356,38 +1356,27 @@ fn profile_color(cfg: &Config, profile: &str) -> u32 {
         .unwrap_or(default)
 }
 
-fn profile_glyph(cfg: &Config, active: Option<&str>) -> String {
-    if let Some(profile) = active {
-        if let Some(custom) = cfg.icons.get(&format!("profile.{profile}")) {
-            return custom.clone();
-        }
-        let default = match profile {
-            "performance" => "\u{f0e7}",
-            "balanced" => "\u{f24e}",
-            "power-saver" => "\u{f0eb}",
-            _ => "\u{2014}",
-        };
-        return default.to_string();
+fn profile_icon_name(profile: &str) -> Option<&'static str> {
+    match profile {
+        "power-saver" => Some("power-profile-power-saver-symbolic"),
+        "balanced" => Some("power-profile-balanced-symbolic"),
+        "performance" => Some("power-profile-performance-symbolic"),
+        _ => None,
     }
-    if let Some(custom) = cfg.icons.get("profile") {
-        return custom.clone();
-    }
-    "\u{2014}".to_string()
 }
 
-fn moon_glyph(cfg: &Config, percent: u32) -> String {
-    if let Some(custom) = cfg.icons.get("brightness") {
-        return custom.clone();
+fn profile_text_glyph(cfg: &Config, active: Option<&str>) -> Option<String> {
+    match active {
+        Some(profile) => cfg
+            .icons
+            .get(&format!("profile.{profile}"))
+            .or_else(|| cfg.icons.get("profile"))
+            .cloned(),
+        None => cfg.icons.get("profile").cloned(),
     }
-    let default = if percent < 34 {
-        "\u{f0c9e}"
-    } else if percent < 67 {
-        "\u{f0c9f}"
-    } else {
-        "\u{f0ca0}"
-    };
-    default.to_string()
 }
+
+const BRIGHTNESS_ICON: &str = "display-brightness-symbolic";
 
 fn battery_detail_text(state: &EngineState) -> String {
     match &state.battery {
@@ -1527,16 +1516,10 @@ fn profile_buttons(state: &EngineState) -> Vec<Item> {
         .map(|(id, label)| {
             let available = state.profiles.available.iter().any(|p| p == id);
             let active = state.profiles.active.as_deref() == Some(id);
-            let icon = match id {
-                "power-saver" => "power-profile-power-saver-symbolic",
-                "balanced" => "power-profile-balanced-symbolic",
-                "performance" => "power-profile-performance-symbolic",
-                _ => "power-profile-balanced-symbolic",
-            };
             let mut item = Item {
                 id: format!("profile-{id}"),
                 text: label.to_string(),
-                icon: Some(Icon::Name(icon.to_string())),
+                icon: profile_icon_name(id).map(|name| Icon::Name(name.to_string())),
                 tooltip: if active {
                     format!("Active power profile: {label}")
                 } else if available {
@@ -1658,7 +1641,18 @@ fn power_detail_text(state: &EngineState) -> String {
 fn power_item(state: &EngineState) -> Item {
     let cfg = &state.config;
     let active = state.profiles.active.as_deref();
-    let profile_icon = profile_glyph(cfg, active);
+    let custom_glyph = profile_text_glyph(cfg, active);
+    let symbolic_icon = if custom_glyph.is_none() {
+        active.and_then(profile_icon_name)
+    } else {
+        None
+    };
+    let fallback_glyph = if custom_glyph.is_some() || symbolic_icon.is_some() {
+        None
+    } else {
+        Some("\u{2014}".to_string())
+    };
+    let text_glyph = custom_glyph.or(fallback_glyph);
     let base_fg = cfg
         .colors
         .get("power_fg")
@@ -1676,6 +1670,7 @@ fn power_item(state: &EngineState) -> Item {
         id: "power".to_string(),
         left: Action::Panel("power".to_string()),
         right: Action::Send(Command::new(Service::System, "profile", "cycle-back")),
+        icon: symbolic_icon.map(|name| Icon::Name(name.to_string())),
         ..Item::default()
     };
     item.detail = power_detail_text(state);
@@ -1698,7 +1693,10 @@ fn power_item(state: &EngineState) -> Item {
             } else {
                 format!("{}%", reading.percent)
             };
-            item.text = format!("{value} {profile_icon}");
+            item.text = match &text_glyph {
+                Some(glyph) => format!("{value} {glyph}"),
+                None => value,
+            };
             item.indicator = (reading.status == BatteryStatus::Charging).then_some(Indicator::On);
             item.middle = Action::Send(Command::new(Service::System, "battery", "toggle-time"));
             tooltip.push_str(&format!(
@@ -1746,7 +1744,10 @@ fn power_item(state: &EngineState) -> Item {
             }
         }
         None => {
-            item.text = format!("\u{2014} {profile_icon}");
+            item.text = match &text_glyph {
+                Some(glyph) => format!("\u{2014} {glyph}"),
+                None => "\u{2014}".to_string(),
+            };
             item.indicator = None;
             item.middle = Action::None;
             tooltip.push_str(state.battery_error.as_deref().unwrap_or("No battery"));
@@ -1774,23 +1775,35 @@ fn power_item(state: &EngineState) -> Item {
 
 fn brightness_item(state: &EngineState) -> Item {
     let cfg = &state.config;
+    let custom_glyph = cfg.icons.get("brightness").cloned();
     let mut item = Item {
         id: "brightness".to_string(),
         left: Action::Panel("brightness".to_string()),
+        icon: if custom_glyph.is_none() {
+            Some(Icon::Name(BRIGHTNESS_ICON.to_string()))
+        } else {
+            None
+        },
         ..Item::default()
     };
     item.background = Some(color_or(cfg, "brightness", 0x35494b));
     item.foreground = Some(color_or(cfg, "brightness.foreground", 0xffffff));
     match &state.backlight {
         Some(device) => {
-            item.text = format!("{} {}", device.percent, moon_glyph(cfg, device.percent));
+            item.text = match custom_glyph {
+                Some(glyph) => format!("{} {glyph}", device.percent),
+                None => device.percent.to_string(),
+            };
             item.tooltip = format!("Brightness {}%", device.percent);
             item.detail = format!("{}%", device.percent);
             item.up = Action::Send(Command::new(Service::System, "brightness", "step").value(5));
             item.down = Action::Send(Command::new(Service::System, "brightness", "step").value(-5));
         }
         None => {
-            item.text = format!("\u{2014} {}", moon_glyph(cfg, 50));
+            item.text = match custom_glyph {
+                Some(glyph) => format!("\u{2014} {glyph}"),
+                None => "\u{2014}".to_string(),
+            };
             item.tooltip = "No backlight device".to_string();
             item.detail = "No backlight device".to_string();
         }
@@ -2831,7 +2844,12 @@ mod tests {
     #[test]
     fn clock_formatting_and_tick_alignment() {
         let afternoon = local_time(2026, 12, 17, 14, 5);
-        assert_eq!(format_clock_time(afternoon), "02:05 PM");
+        assert_eq!(format_clock_time(afternoon), "2:05 PM");
+        assert_eq!(
+            format_clock_time(local_time(2026, 12, 17, 18, 14)),
+            "6:14 PM"
+        );
+        assert_eq!(format_clock_time(local_time(2026, 12, 17, 9, 5)), "9:05 AM");
         assert_eq!(format_clock_date(afternoon), "2026-12-17");
         assert!(format_clock_tooltip(afternoon).contains("2026"));
         assert!(format_clock_tooltip(afternoon).contains("December"));
@@ -2938,7 +2956,7 @@ mod tests {
         }
         let calendar = &view.panels["calendar"];
         assert!(calendar.rows == vec![Row::Calendar]);
-        assert_eq!(view.items["clock"][0].text, "02:05 PM");
+        assert_eq!(view.items["clock"][0].text, "2:05 PM");
         assert!(same_action(
             &view.items["clock"][0].left,
             &Action::Panel("calendar".to_string())
@@ -2989,9 +3007,14 @@ mod tests {
         });
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         let item = &view.items["power"][0];
-        // Percentage with a percent sign then the active profile glyph only.
-        assert_eq!(item.text, "80% \u{f24e}");
+        // Percentage first, then the shared symbolic profile icon (no font glyph).
+        assert_eq!(item.text, "80%");
+        assert!(matches!(
+            item.icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
         assert!(!item.text.contains('\u{f09f}') && !item.text.contains('\u{f0a0}'));
+        assert!(!item.text.contains('\u{f24e}'));
         assert_eq!(item.indicator, None);
         assert!(same_action(&item.left, &Action::Panel("power".to_string())));
         assert!(same_action(
@@ -3013,7 +3036,11 @@ mod tests {
 
         state.battery_show_time = true;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert!(view.items["power"][0].text.starts_with("1:30 "));
+        assert_eq!(view.items["power"][0].text, "1:30");
+        assert!(matches!(
+            view.items["power"][0].icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
         state.battery_show_time = false;
         state.profiles.active = None;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
@@ -3064,7 +3091,11 @@ mod tests {
         state.battery_error = None;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         let item = &view.items["power"][0];
-        assert_eq!(item.text, "\u{2014} \u{f24e}");
+        assert_eq!(item.text, "\u{2014}");
+        assert!(matches!(
+            item.icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
         assert_eq!(item.indicator, None);
         assert!(same_action(&item.left, &Action::Panel("power".to_string())));
         assert!(same_action(
@@ -3104,6 +3135,120 @@ mod tests {
         assert!(view.items["power"][0].text.starts_with("80%"));
         assert!(view.items["power"][0].tooltip.contains("Not charging"));
         assert!(!view.items["power"][0].tooltip.contains("until full"));
+    }
+
+    #[test]
+    fn power_profile_icons_and_default_palette_are_shared_between_bar_and_panel() {
+        for (profile, icon, bg) in [
+            (
+                "power-saver",
+                "power-profile-power-saver-symbolic",
+                0x14613f,
+            ),
+            ("balanced", "power-profile-balanced-symbolic", 0x216694),
+            (
+                "performance",
+                "power-profile-performance-symbolic",
+                0x922b32,
+            ),
+        ] {
+            let mut state = base_state();
+            state.profiles = ProfileState {
+                available: vec![
+                    "power-saver".to_string(),
+                    "balanced".to_string(),
+                    "performance".to_string(),
+                ],
+                active: Some(profile.to_string()),
+            };
+            state.battery = Some(BatteryReading {
+                percent: 80,
+                status: BatteryStatus::Discharging,
+                plugged: false,
+                seconds: None,
+            });
+            let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+            let item = &view.items["power"][0];
+            assert_eq!(item.text, "80%");
+            assert!(matches!(
+                item.icon.as_ref(),
+                Some(Icon::Name(name)) if name == icon
+            ));
+            assert_eq!(item.background, Some(bg));
+            let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
+                panic!("profile buttons");
+            };
+            let button = buttons
+                .iter()
+                .find(|button| button.id == format!("profile-{profile}"))
+                .unwrap();
+            assert!(matches!(
+                button.icon.as_ref(),
+                Some(Icon::Name(name)) if name == icon
+            ));
+            assert_eq!(button.background, Some(bg));
+        }
+
+        // Custom profile colors are honored in both the bar and the panel.
+        let mut state = base_state();
+        state.profiles = ProfileState {
+            available: vec!["balanced".to_string()],
+            active: Some("balanced".to_string()),
+        };
+        state.battery = Some(BatteryReading {
+            percent: 80,
+            status: BatteryStatus::Discharging,
+            plugged: false,
+            seconds: None,
+        });
+        let mut config = Config::default();
+        config
+            .colors
+            .insert("profile.balanced".to_string(), 0x334455);
+        state.config = Arc::new(config);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].background, Some(0x334455));
+        let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
+            panic!("profile buttons");
+        };
+        assert_eq!(
+            buttons
+                .iter()
+                .find(|button| button.id == "profile-balanced")
+                .unwrap()
+                .background,
+            Some(0x334455)
+        );
+
+        // Explicit custom text glyph overrides are preserved on the bar.
+        let mut config = Config::default();
+        config
+            .icons
+            .insert("profile.balanced".to_string(), "P".to_string());
+        state.config = Arc::new(config);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].text, "80% P");
+        assert!(view.items["power"][0].icon.is_none());
+        let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
+            panic!("profile buttons");
+        };
+        assert!(matches!(
+            buttons
+                .iter()
+                .find(|button| button.id == "profile-balanced")
+                .unwrap()
+                .icon
+                .as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
+
+        let mut config = Config::default();
+        config.icons.insert("profile".to_string(), "G".to_string());
+        state.config = Arc::new(config);
+        state.profiles.active = None;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].text, "80% G");
+        assert!(view.items["power"][0].icon.is_none());
     }
 
     #[test]
@@ -3316,8 +3461,8 @@ mod tests {
     fn warning_background_uses_dark_default_across_profiles_and_boundaries() {
         for profile in ["power-saver", "performance", "balanced"] {
             let normal_bg: u32 = match profile {
-                "power-saver" => 0x25a35a,
-                "performance" => 0xc43030,
+                "power-saver" => 0x14613f,
+                "performance" => 0x922b32,
                 _ => 0x216694,
             };
             let mut state = base_state();
@@ -3410,8 +3555,31 @@ mod tests {
             &command,
             &Command::new(Service::System, "brightness", "set")
         ));
-        assert_eq!(view.items["brightness"][0].text, "50 \u{f0c9f}");
+        assert_eq!(view.items["brightness"][0].text, "50");
+        assert!(matches!(
+            view.items["brightness"][0].icon.as_ref(),
+            Some(Icon::Name(name)) if name == "display-brightness-symbolic"
+        ));
         assert_eq!(view.items["brightness"][0].detail, "50%");
+        assert!(matches!(view.items["brightness"][0].up, Action::Send(_)));
+        assert!(matches!(view.items["brightness"][0].down, Action::Send(_)));
+
+        // Custom text glyph override is preserved instead of the default icon.
+        let mut config = Config::default();
+        config
+            .icons
+            .insert("brightness".to_string(), "S".to_string());
+        let mut state = base_state();
+        state.backlight = Some(BacklightDevice {
+            device: "intel_backlight".to_string(),
+            path: PathBuf::from("/tmp/test-backlight"),
+            max: 100,
+            percent: 50,
+        });
+        state.config = Arc::new(config);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["brightness"][0].text, "50 S");
+        assert!(view.items["brightness"][0].icon.is_none());
         assert!(matches!(view.items["brightness"][0].up, Action::Send(_)));
         assert!(matches!(view.items["brightness"][0].down, Action::Send(_)));
     }
@@ -3773,7 +3941,7 @@ mod tests {
         wait_view(&mut updates, "power saver active", |v| {
             v.panels
                 .get("power")
-                .is_some_and(|p| p.rows.iter().any(|r| matches!(r, Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-power-saver" && b.background == Some(0x25a35a)))))
+                .is_some_and(|p| p.rows.iter().any(|r| matches!(r, Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-power-saver" && b.background == Some(0x14613f)))))
         })
         .await;
         assert_eq!(
@@ -3789,7 +3957,7 @@ mod tests {
             v.panels.get("power").is_some_and(|p| {
                 p.rows.iter().any(|r| matches!(
                     r,
-                    Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-performance" && b.background == Some(0xc43030))
+                    Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-performance" && b.background == Some(0x922b32))
                 ))
             })
         })
@@ -3903,7 +4071,10 @@ mod tests {
             }) && v
                 .items
                 .get("power")
-                .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+                .is_some_and(|items| matches!(
+                    items[0].icon.as_ref(),
+                    Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+                ))
         })
         .await;
 
@@ -4062,9 +4233,7 @@ mod tests {
             v.items
                 .get("clock")
                 .is_some_and(|i| i[0].text.contains('-'))
-                && v.items
-                    .get("power")
-                    .is_some_and(|i| i[0].text.starts_with("1:30 "))
+                && v.items.get("power").is_some_and(|i| i[0].text == "1:30")
         })
         .await;
 
@@ -4089,7 +4258,7 @@ mod tests {
         assert_eq!(view.items["power"][0].background, Some(0x778899));
         // Toggle states and battery/profile data remain intact across reload.
         assert!(view.items["clock"][0].text.contains('-'));
-        assert!(view.items["power"][0].text.starts_with("1:30 "));
+        assert_eq!(view.items["power"][0].text, "1:30");
         assert!(view.panels["calendar"].rows == vec![Row::Calendar]);
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -4272,9 +4441,12 @@ mod tests {
                 && v.items
                     .get("power")
                     .is_some_and(|items| items[0].text.starts_with("80%"))
-                && v.items
-                    .get("power")
-                    .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+                && v.items.get("power").is_some_and(|items| {
+                    matches!(
+                        items[0].icon.as_ref(),
+                        Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+                    )
+                })
         })
         .await;
         assert!(panel_heading_contains(
@@ -4461,9 +4633,12 @@ mod tests {
             v.items
                 .get("power")
                 .is_some_and(|items| items[0].text.starts_with("80%"))
-                && v.items
-                    .get("power")
-                    .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+                && v.items.get("power").is_some_and(|items| {
+                    matches!(
+                        items[0].icon.as_ref(),
+                        Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+                    )
+                })
         })
         .await;
         fs::write(

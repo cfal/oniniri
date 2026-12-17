@@ -2116,6 +2116,7 @@ impl Coordinator {
             let up = Action::Send(Command::new(Service::Tray, "scroll", item_id.clone()).value(1));
             let down =
                 Action::Send(Command::new(Service::Tray, "scroll", item_id.clone()).value(-1));
+            let offers_menu_action = matches!(&right, Action::Open(_, _));
             items.push(Item {
                 id: item_id.clone(),
                 text: item_text.clone(),
@@ -2130,6 +2131,15 @@ impl Coordinator {
             });
             if root_panel.is_some() {
                 build_menu_panels(rec, &item_text, &mut panels);
+            }
+            if view.network_applet_id.is_none()
+                && is_network_applet_item(rec)
+                && offers_menu_action
+                && root_panel
+                    .as_ref()
+                    .is_some_and(|panel_id| panels.contains_key(panel_id))
+            {
+                view.network_applet_id = Some(item_id);
             }
         }
         if !items.is_empty() {
@@ -2152,6 +2162,15 @@ async fn emit_registered_items_changed(conn: &Connection) {
             iface_ref.signal_emitter(),
         )
         .await;
+    }
+}
+
+/// NetworkManager's applet identity for reuse by the signal button. Match only
+/// its exact SNI Id; fall back to its exact object path when Id is missing/empty.
+fn is_network_applet_item(rec: &ItemRecord) -> bool {
+    match rec.props.id.as_deref() {
+        Some(id) if !id.trim().is_empty() => id == "nm-applet",
+        _ => rec.path == "/org/ayatana/NotificationItem/nm_applet",
     }
 }
 
@@ -4451,6 +4470,7 @@ mod tests {
         sustained_input_scenario().await;
         blueman_visibility_scenario().await;
         nm_applet_menu_scenario().await;
+        network_applet_identity_scenario().await;
     }
 
     async fn dbus_get_name_owner(conn: &Connection, name: &str) -> Option<String> {
@@ -6903,12 +6923,14 @@ mod tests {
             .into_iter()
             .find(|i| i.text == "nm-applet")
             .unwrap();
+        assert_eq!(view.network_applet_id.as_deref(), Some(item.id.as_str()));
         assert!(matches!(&item.left, Action::Send(cmd) if cmd.verb == "activate"));
         let (root_panel, open_cmd) = match &item.right {
             Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
             _ => panic!("nm-applet right click must open the local menu"),
         };
         assert!(root_panel.starts_with("tray-menu-"));
+        assert!(view.panels.contains_key(&root_panel));
         let view = harness
             .wait_view(|v| {
                 v.panels.get(&root_panel).is_some_and(|panel| {
@@ -6918,6 +6940,12 @@ mod tests {
                 })
             })
             .await;
+        assert_eq!(view.network_applet_id.as_deref(), Some(item.id.as_str()));
+        assert!(
+            view.panels
+                .get(&root_panel)
+                .is_some_and(|panel| panel.title == "nm-applet")
+        );
         let root = &view.panels[&root_panel];
         assert_eq!(root.title, "nm-applet");
         for row in &root.rows {
@@ -7061,6 +7089,68 @@ mod tests {
         let _ = fake;
     }
 
+    async fn network_applet_identity_scenario() {
+        let mut harness = Harness::start();
+        let client = Connection::session().await.unwrap();
+
+        // Exact ID nm-applet without a menu must not expose network_applet_id.
+        let _no_menu = build_fake_connection(
+            "org.example.NmNoMenu",
+            FakeSni {
+                state: fake_sni_state("nm-applet", "No Menu NM", None),
+                calls: Arc::new(Mutex::new(FakeCalls::default())),
+                hang_activate: false,
+            },
+            None,
+        )
+        .await;
+        // Near miss with a menu and matching title must not be selected.
+        let _near = build_fake_connection(
+            "org.example.NmNearMiss",
+            FakeSni {
+                state: fake_sni_state("nm-applet-other", "nm-applet", Some("/MenuBar")),
+                calls: Arc::new(Mutex::new(FakeCalls::default())),
+                hang_activate: false,
+            },
+            Some(FakeMenu {
+                state: Arc::new(Mutex::new(FakeMenuState::default())),
+                calls: Arc::new(Mutex::new(FakeCalls::default())),
+                hang_about_submenu: false,
+                hang_submenu_layout: false,
+                layout_delay_ms: 0,
+                two_level: false,
+            }),
+        )
+        .await;
+        register_item(&client, "org.example.NmNoMenu").await;
+        register_item(&client, "org.example.NmNearMiss").await;
+        let view = harness
+            .wait_view(|v| {
+                let items = tray_items(v);
+                items.iter().any(|i| i.text == "No Menu NM")
+                    && items.iter().any(|i| i.text == "nm-applet")
+            })
+            .await;
+        assert!(view.network_applet_id.is_none());
+        let no_menu = tray_items(&view)
+            .into_iter()
+            .find(|i| i.text == "No Menu NM")
+            .unwrap();
+        assert!(matches!(&no_menu.left, Action::Send(cmd) if cmd.verb == "activate"));
+        assert!(matches!(&no_menu.right, Action::Send(cmd) if cmd.verb == "context"));
+        let near = tray_items(&view)
+            .into_iter()
+            .find(|i| i.text == "nm-applet")
+            .unwrap();
+        let near_panel = match &near.right {
+            Action::Open(panel, _) => panel.clone(),
+            _ => panic!("near-miss item should retain its menu action"),
+        };
+        assert!(view.panels.contains_key(&near_panel));
+
+        harness.shutdown().await;
+    }
+
     async fn blueman_visibility_scenario() {
         let mut harness = Harness::start();
         let client = Connection::session().await.unwrap();
@@ -7169,6 +7259,80 @@ mod tests {
             );
         }
         harness.shutdown().await;
+    }
+
+    #[test]
+    fn network_applet_identity_matches_only_exact_id_or_missing_id_path() {
+        let make = |id: Option<&str>, path: &str, title: &str| {
+            let mut rec = ItemRecord::new(
+                1,
+                format!("owner{path}"),
+                ":1.1".into(),
+                ":1.1".into(),
+                None,
+                path.into(),
+                format!(":1.1{path}"),
+            );
+            rec.props.id = id.map(str::to_string);
+            rec.props.title = Some(title.to_string());
+            rec
+        };
+        assert!(is_network_applet_item(&make(
+            Some("nm-applet"),
+            "/StatusNotifierItem",
+            "anything"
+        )));
+        assert!(is_network_applet_item(&make(
+            Some("nm-applet"),
+            "/org/ayatana/NotificationItem/nm_applet",
+            "anything"
+        )));
+        assert!(is_network_applet_item(&make(
+            None,
+            "/org/ayatana/NotificationItem/nm_applet",
+            "anything"
+        )));
+        assert!(is_network_applet_item(&make(
+            Some(""),
+            "/org/ayatana/NotificationItem/nm_applet",
+            "anything"
+        )));
+        for near_miss in [
+            make(None, "/StatusNotifierItem", "nm-applet"),
+            make(
+                Some("nm-applet-other"),
+                "/org/ayatana/NotificationItem/nm_applet",
+                "nm-applet",
+            ),
+            make(
+                Some("org.nm-applet"),
+                "/org/ayatana/NotificationItem/nm_applet",
+                "nm-applet",
+            ),
+            make(
+                Some("NM-applet"),
+                "/org/ayatana/NotificationItem/nm_applet",
+                "nm-applet",
+            ),
+            make(
+                Some(" nm-applet "),
+                "/org/ayatana/NotificationItem/nm_applet",
+                "nm-applet",
+            ),
+            make(
+                None,
+                "/org/ayatana/NotificationItem/nm_applet2",
+                "nm-applet",
+            ),
+            make(Some("network-manager"), "/StatusNotifierItem", "nm-applet"),
+        ] {
+            assert!(
+                !is_network_applet_item(&near_miss),
+                "near miss {:?} {:?} selected as nm-applet",
+                near_miss.props.id,
+                near_miss.path
+            );
+        }
     }
 
     #[test]

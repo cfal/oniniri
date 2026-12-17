@@ -33,7 +33,7 @@ Keep our titled, equal-width buttons and module-specific panels. Skip executable
 ## The bar at a glance
 
 ```text
-[ Editor ][ Browser ][ Files ][ Terminal ]  eye · sound · signal · BT · moon · tray · power · clock · speed
+[ Editor ][ Browser ][ Files ][ Terminal ]  sound · signal · BT · sun · tray · power · clock · speed
 <──────────── flexible width ────────────>  <──────────────────── measured right-hand modules ────────────────────────────────>
 ```
 
@@ -76,15 +76,16 @@ A module supplies a compact indicator, tooltip, actions and optional panel. All 
 
 | Module | Bar and interactions to preserve |
 | --- | --- |
-| Eye | Toggle a Wayland idle inhibitor bound to the surface. Release it when disabled or the surface is destroyed. Leave locking before suspend to swayidle. |
 | Sound | Output level and icon only. Left opens input/output device selection, levels and independent mute controls. Scroll adjusts output, right toggles output mute, middle raises GNOME Sound Settings or opens it. Preserve Bluetooth profile changes and show unavailable inputs honestly. |
-| Network | Signal number followed by Wi-Fi or cell icon. Hover shows full SSID and band or carrier and radio technology. Show wired or disconnected states. Left opens Wi-Fi, right opens mobile broadband with saved profiles. Keep nm-applet available through the tray. |
+| Network | Signal number followed by Wi-Fi or cell icon. Hover shows full SSID and band or carrier and radio technology. Show wired or disconnected states. Left opens Wi-Fi. Middle opens mobile broadband with saved profiles. Right opens the existing nm-applet menu when available and otherwise opens mobile broadband. Hide the duplicate tray icon while the menu is accessible here. |
 | Bluetooth | State and connection count. Left opens known devices, connected first, then paired, then other known devices. Right opens all Quick Settings. Keep Blueman for pairing until the replacement is proven. |
-| Brightness | Moon and level. Wide −/+ controls with hover feedback adjust 20 percentage points, clamped to 1–100. Scroll makes smaller changes. Only explicit input may write a level. A zero reading on screen-off, resume or a UI refresh must never write back. |
+| Brightness | Level and sun icon. Wide −/+ controls with hover feedback adjust 20 percentage points, clamped to 1–100. Scroll makes smaller changes. Only explicit input may write a level. A zero reading on screen-off, resume or a UI refresh must never write back. |
 | Tray | Keep application activation, menu, secondary-click and scroll behavior. Applets remain independent of Oniniri's device panels. |
-| Power | Show the battery percentage, profile icon and a green dot only while charging. Click for battery details, power profiles, refresh rates supported by this display at its current resolution and confirmed session actions. End with aggregate usage, temperature, load averages and per-core meters. Sample CPU only while Power is open. Right-click cycles profiles backwards. Middle-click toggles remaining time. |
-| Clock | Black background, 12-hour time with AM/PM. Left opens a navigable month calendar with Today, right toggles the date. Hover shows the full date. |
+| Power | Show the battery percentage, profile icon and a green dot only while charging. Click for battery details, power profiles, idle inhibition, refresh rates supported by this display at its current resolution and confirmed session actions. End with aggregate usage, temperature, load averages and per-core meters. Sample CPU only while Power is open. Right-click cycles profiles backwards. Middle-click toggles remaining time. |
+| Clock | Black background, 12-hour time with AM/PM and no leading zero on hours. Left opens a navigable month calendar with Today, right toggles the date. Hover shows the full date. |
 | Speed | Far right. Two compact 10 px lines, download above upload, five-second samples, individual interfaces on hover. Use elapsed time and reset baselines on resume, counter reset or interface replacement. |
+
+Power controls a Wayland idle inhibitor bound to each bar surface. Dismissing the panel leaves inhibition in effect. Release it when disabled, when Power is removed or when the surface closes. Leave locking before suspend to swayidle.
 
 Keep the percent sign on the battery level. Omit it for compact signal, sound and brightness readings. Preserve the current interface list in the local profile.
 
@@ -93,7 +94,7 @@ Keep the percent sign on the battery level. Omit it for compact signal, sound an
 [bar]
 height = 30
 button_min_width = 80
-right = ["idle", "sound", "network", "bluetooth", "brightness",
+right = ["sound", "network", "bluetooth", "brightness",
          "tray", "power", "clock", "speed"]
 
 [speed]

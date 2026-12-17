@@ -12,6 +12,8 @@ pub const BLUETOOTH_ICON_PX: f32 = 13.0;
 pub const MODULE_PADDING_X: f32 = 7.0;
 pub const INDICATOR_DOT_PX: f32 = 7.0;
 pub const INDICATOR_GAP_PX: f32 = 4.0;
+/// Gap between numeric text and an inline power/brightness icon.
+pub const INLINE_ICON_GAP_PX: f32 = 4.0;
 pub const SPEED_FONT_PX: f32 = 10.0;
 pub const SPEED_LINE_HEIGHT_PX: f32 = 12.0;
 /// Fixed text column for both network-speed lines. Five tabular columns at
@@ -343,6 +345,7 @@ mod tests {
         assert_eq!(BLUETOOTH_ICON_PX, 13.0);
         assert_eq!(INDICATOR_DOT_PX, 7.0);
         assert_eq!(INDICATOR_GAP_PX, 4.0);
+        assert_eq!(INLINE_ICON_GAP_PX, 4.0);
     }
 
     #[test]

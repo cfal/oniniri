@@ -164,7 +164,7 @@ fn enabled(key: Service, settings: &Settings) -> bool {
     use Service::*;
     if key == Desktop
         || MODULES.iter().any(|(id, owner)| {
-            *owner == Some(key) && settings.config.bar.right.iter().any(|module| module == id)
+            *owner == key && settings.config.bar.right.iter().any(|module| module == id)
         })
     {
         return true;

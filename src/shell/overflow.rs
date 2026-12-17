@@ -2,8 +2,8 @@
 
 use crate::model::{Config, Indicator, Item, Panel, Row, Screen, Snapshot};
 use crate::shell::layout::{
-    BAR_FONT_PX, INDICATOR_DOT_PX, INDICATOR_GAP_PX, MODULE_PADDING_X, OVERFLOW_KEY,
-    SPEED_MODULE_WIDTH, module_icon_width,
+    BAR_FONT_PX, INDICATOR_DOT_PX, INDICATOR_GAP_PX, INLINE_ICON_GAP_PX, MODULE_PADDING_X,
+    OVERFLOW_KEY, SPEED_MODULE_WIDTH, module_icon_width,
 };
 
 const EPS: f32 = 0.01;
@@ -60,6 +60,19 @@ pub fn indicator_extra_width(item: &Item) -> f32 {
     }
 }
 
+/// Gap between numeric text and an inline power/brightness icon. Other
+/// modules keep their existing tight text/icon layout.
+pub fn inline_icon_gap(module: &str, item: &Item) -> f32 {
+    if matches!(module, "power" | "brightness")
+        && item.icon.is_some()
+        && bar_item_shows_text(module, item)
+    {
+        INLINE_ICON_GAP_PX
+    } else {
+        0.0
+    }
+}
+
 /// Lower rank collapses earlier when space is tight. Clock is protected separately.
 pub fn collapse_rank(module: &str) -> u8 {
     match module {
@@ -70,7 +83,6 @@ pub fn collapse_rank(module: &str) -> u8 {
         "network" => 7,
         "tray" => 8,
         "sound" => 9,
-        "idle" => 10,
         _ => 6,
     }
 }
@@ -98,15 +110,10 @@ fn item_width(
         content += text_width;
     }
     if item.icon.is_some() {
-        content += module_icon_width(module);
+        content += inline_icon_gap(module, item) + module_icon_width(module);
     }
     content += indicator_extra_width(item);
     content + MODULE_PADDING_X * 2.0
-}
-
-pub fn idle_button_width(enabled: bool, measure: &mut dyn FnMut(&str, f32) -> f32) -> f32 {
-    let glyph = if enabled { "\u{f06e}" } else { "\u{f070}" };
-    MODULE_PADDING_X * 2.0 + measure(glyph, BAR_FONT_PX).max(BAR_FONT_PX * 0.5)
 }
 
 pub fn overflow_button_width(measure: &mut dyn FnMut(&str, f32) -> f32) -> f32 {
@@ -118,14 +125,13 @@ pub fn right_entries(
     snapshot: &Snapshot,
     config: &Config,
     _screen: &Screen,
-    idle_enabled: bool,
     measure: &mut dyn FnMut(&str, f32) -> f32,
 ) -> Vec<ModuleEntry> {
     let mut entries = Vec::new();
     for name in &config.bar.right {
         let width = match name.as_str() {
-            "workspace" => continue,
-            "idle" => idle_button_width(idle_enabled, measure),
+            // Legacy idle bar module is retired; never allocate bar width.
+            "workspace" | "idle" => continue,
             "speed" => {
                 let visible = snapshot
                     .items("speed")
@@ -137,8 +143,7 @@ pub fn right_entries(
                 visible as f32 * SPEED_MODULE_WIDTH
             }
             other => snapshot
-                .items(other)
-                .iter()
+                .visible_items(other)
                 .filter(|item| item_is_visible(item))
                 .map(|item| item_width(other, item, BAR_FONT_PX, measure))
                 .sum(),
@@ -242,29 +247,19 @@ pub fn items_for_module(snapshot: &Snapshot, _screen: &Screen, module: &str) -> 
     match module {
         "idle" => Vec::new(),
         other => snapshot
-            .items(other)
-            .iter()
-            .filter(|item| item_is_visible(item))
-            .cloned()
+            .bar_items(other)
+            .into_iter()
+            .filter(item_is_visible)
             .collect(),
     }
 }
 
 /// Build the popup shown from the overflow trigger. Collapsed module items keep
 /// their original actions so navigation, toggles, tray menus and scrolling work.
-pub fn overflow_panel(
-    collapsed: &[String],
-    snapshot: &Snapshot,
-    screen: &Screen,
-    idle_item: Option<Item>,
-) -> Panel {
+pub fn overflow_panel(collapsed: &[String], snapshot: &Snapshot, screen: &Screen) -> Panel {
     let mut rows = Vec::new();
     for module in collapsed {
-        let mut items = if module == "idle" {
-            idle_item.clone().into_iter().collect()
-        } else {
-            items_for_module(snapshot, screen, module)
-        };
+        let mut items = items_for_module(snapshot, screen, module);
         for item in &mut items {
             if item.text.is_empty() {
                 item.text = item
@@ -338,14 +333,13 @@ mod tests {
     fn clock_is_never_collapsed_even_at_extreme_widths() {
         let entries = vec![
             entry("clock", 50.0),
-            entry("idle", 28.0),
             entry("sound", 40.0),
             entry("tray", 64.0),
         ];
-        let plan = plan_overflow(&entries, 0.0, 28.0, 120.0, 120.0);
+        let plan = plan_overflow(&entries, 0.0, 28.0, 120.0, 60.0);
         assert!(plan.overflow);
         assert_eq!(plan.visible, vec!["clock"]);
-        assert_eq!(plan.collapsed, vec!["idle", "sound", "tray"]);
+        assert_eq!(plan.collapsed, vec!["sound", "tray"]);
     }
 
     #[test]
@@ -376,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn right_entries_measure_modules_trays_power_and_idle() {
+    fn right_entries_measure_modules_trays_and_power() {
         let mut snapshot = Snapshot::default();
         let mut view = View::default();
         view.items.insert(
@@ -420,6 +414,14 @@ mod tests {
                 ..Default::default()
             }],
         );
+        view.items.insert(
+            "idle".into(),
+            vec![Item {
+                id: "idle".into(),
+                text: "eye".into(),
+                ..Default::default()
+            }],
+        );
         snapshot.views.insert(Service::Network, Arc::new(view));
 
         let config = Config {
@@ -441,21 +443,83 @@ mod tests {
             fonts.push((text.to_string(), font));
             text.chars().count() as f32 * 7.0
         };
-        let entries = right_entries(&snapshot, &config, &Screen::default(), true, &mut measure);
+        let entries = right_entries(&snapshot, &config, &Screen::default(), &mut measure);
         let names: Vec<&str> = entries.iter().map(|e| e.module.as_str()).collect();
-        assert_eq!(names, vec!["idle", "sound", "tray", "speed", "power"]);
+        // Retired idle module never gets a bar entry or width.
+        assert_eq!(names, vec!["sound", "tray", "speed", "power"]);
         // Sound: 2 chars text + 16px icon + 14px padding.
-        assert_eq!(entries[1].width, 2.0 * 7.0 + 16.0 + 14.0);
+        assert_eq!(entries[0].width, 2.0 * 7.0 + 16.0 + 14.0);
         // Tray: two text items.
-        assert_eq!(entries[2].width, 2.0 * (7.0 + 14.0));
+        assert_eq!(entries[1].width, 2.0 * (7.0 + 14.0));
         // Speed uses a fixed module width and never measures its changing text.
-        assert_eq!(entries[3].width, SPEED_MODULE_WIDTH);
+        assert_eq!(entries[2].width, SPEED_MODULE_WIDTH);
         assert!(!fonts.iter().any(|(text, _)| text == "1K" || text == "2K"));
         // Power: 3 chars text + 14px padding + 4px gap + 7px indicator dot.
         assert_eq!(
-            entries[4].width,
+            entries[3].width,
             3.0 * 7.0 + 14.0 + INDICATOR_GAP_PX + INDICATOR_DOT_PX
         );
+    }
+
+    #[test]
+    fn inline_icon_gap_applies_only_after_power_and_brightness_numeric_text() {
+        let icon = Some(crate::model::Icon::Name("profile-balanced-symbolic".into()));
+        let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
+        for module in ["power", "brightness"] {
+            let item = Item {
+                id: module.into(),
+                text: "80%".into(),
+                icon: icon.clone(),
+                ..Default::default()
+            };
+            assert_eq!(inline_icon_gap(module, &item), INLINE_ICON_GAP_PX);
+            assert_eq!(
+                item_width(module, &item, BAR_FONT_PX, &mut measure),
+                3.0 * 7.0 + INLINE_ICON_GAP_PX + crate::shell::layout::ICON_PX + 14.0
+            );
+
+            let mut with_dot = item.clone();
+            with_dot.indicator = Some(Indicator::On);
+            assert_eq!(
+                item_width(module, &with_dot, BAR_FONT_PX, &mut measure),
+                3.0 * 7.0
+                    + INLINE_ICON_GAP_PX
+                    + crate::shell::layout::ICON_PX
+                    + 14.0
+                    + INDICATOR_GAP_PX
+                    + INDICATOR_DOT_PX
+            );
+        }
+
+        let network = Item {
+            id: "network".into(),
+            text: "80%".into(),
+            icon,
+            ..Default::default()
+        };
+        assert_eq!(inline_icon_gap("network", &network), 0.0);
+        assert_eq!(
+            item_width("network", &network, BAR_FONT_PX, &mut measure),
+            3.0 * 7.0 + crate::shell::layout::ICON_PX + 14.0
+        );
+    }
+
+    #[test]
+    fn legacy_idle_is_absent_from_overflow_panel_items() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.items.insert(
+            "idle".into(),
+            vec![Item {
+                id: "idle".into(),
+                text: "Idle inhibitor off".into(),
+                left: Action::Inhibit,
+                ..Default::default()
+            }],
+        );
+        snapshot.views.insert(Service::System, Arc::new(view));
+        let panel = overflow_panel(&["idle".to_string()], &snapshot, &Screen::default());
+        assert!(matches!(&panel.rows[0], Row::Text(text) if text.contains("No hidden")));
     }
 
     #[test]
@@ -553,8 +617,7 @@ mod tests {
                 measured.push((text.to_string(), font));
                 text.chars().count() as f32 * 7.0
             };
-            let entries =
-                right_entries(&snapshot, &config, &Screen::default(), false, &mut measure);
+            let entries = right_entries(&snapshot, &config, &Screen::default(), &mut measure);
             assert_eq!(
                 entries
                     .iter()
@@ -608,34 +671,23 @@ mod tests {
         );
         snapshot.views.insert(Service::Audio, Arc::new(view));
         let screen = Screen::default();
-        let idle = Item {
-            id: "idle".into(),
-            text: "Idle inhibitor off".into(),
-            left: Action::Inhibit,
-            ..Default::default()
-        };
         let panel = overflow_panel(
-            &["idle".to_string(), "sound".to_string(), "tray".to_string()],
+            &["sound".to_string(), "tray".to_string()],
             &snapshot,
             &screen,
-            Some(idle),
         );
-        assert!(panel.title.contains('3'));
-        assert_eq!(panel.rows.len(), 3);
-        let Row::Buttons(sound_row) = &panel.rows[1] else {
+        assert!(panel.title.contains('2'));
+        assert_eq!(panel.rows.len(), 2);
+        let Row::Buttons(sound_row) = &panel.rows[0] else {
             panic!("sound row");
         };
         assert!(matches!(&sound_row[0].left, Action::Panel(key) if key == "audio"));
         assert!(matches!(sound_row[0].right, Action::Send(_)));
-        let Row::Buttons(tray_row) = &panel.rows[2] else {
+        let Row::Buttons(tray_row) = &panel.rows[1] else {
             panic!("tray row");
         };
         assert_eq!(tray_row[0].text, "Applet");
         assert!(matches!(tray_row[0].left, Action::Open(_, _)));
-        let Row::Buttons(idle_row) = &panel.rows[0] else {
-            panic!("idle row");
-        };
-        assert!(matches!(idle_row[0].left, Action::Inhibit));
     }
 
     #[test]
@@ -738,7 +790,6 @@ mod tests {
             &snapshot,
             &config,
             &Screen::default(),
-            false,
             &mut |text: &str, _font: f32| text.chars().count() as f32 * 7.0,
         );
         assert_eq!(entries[0].module, "tray");
@@ -799,7 +850,7 @@ mod tests {
         );
         snapshot.views.insert(Service::Tray, Arc::new(view));
 
-        let panel = overflow_panel(&["tray".to_string()], &snapshot, &Screen::default(), None);
+        let panel = overflow_panel(&["tray".to_string()], &snapshot, &Screen::default());
         let Row::Buttons(row) = &panel.rows[0] else {
             panic!("tray overflow row");
         };
@@ -824,7 +875,7 @@ mod tests {
 
     #[test]
     fn empty_overflow_panel_is_readable() {
-        let panel = overflow_panel(&[], &Snapshot::default(), &Screen::default(), None);
+        let panel = overflow_panel(&[], &Snapshot::default(), &Screen::default());
         assert!(matches!(&panel.rows[0], Row::Text(text) if text.contains("No hidden")));
     }
 }
