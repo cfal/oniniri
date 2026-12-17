@@ -109,9 +109,12 @@ click() {
 popup_painted() {
     grim -s 1 -g "$1,$2 2x2" -t ppm - | python3 -c '
 import sys
-pixels = sys.stdin.buffer.read().split(b"\n", 3)[-1]
-sys.exit(len(pixels)!=12 or not (pixels[0] < pixels[1] < pixels[2]))
-'
+parts = sys.stdin.buffer.read().split(b"\n", 3)
+if len(parts) != 4 or parts[:3] != [b"P6", b"2 2", b"255"] or len(parts[3]) != 12:
+    sys.exit(1)
+r, g, b = parts[3][:3]
+sys.exit(("present" if r < g < b else "absent") != sys.argv[1])
+' "${3:-present}"
 }
 # The amber focus line must move to the correct third of the bar.
 active() {
@@ -228,7 +231,7 @@ wait_for popup_painted 1420 58
 click 1732 left 65  # Quick Settings
 wait_for popup_painted 1420 270
 click 1510 left 190 # Bluetooth
-panel_shrunk() { popup_painted 1420 58 && ! popup_painted 1420 270; }
+panel_shrunk() { popup_painted 1420 58 && popup_painted 1420 270 absent; }
 wait_for panel_shrunk
 click 1690 left 116
 wait_for test -s "$HOME/blueman-launched"
@@ -244,7 +247,7 @@ wait_for popup_painted 1420 58
 click 1732 left 65
 wait_for popup_painted 1420 270
 wtype -k Escape
-popup_gone() { ! popup_painted 1420 58 && ! popup_painted 1420 270; }
+popup_gone() { popup_painted 1420 58 absent && popup_painted 1420 270 absent; }
 wait_for popup_gone
 echo 'Quick Settings retained keyboard focus after growing'
 "$app" ctl quit
