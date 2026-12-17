@@ -340,6 +340,7 @@ impl Snapshot {
 /// The UI listens on 'events' once for all surfaces.
 #[derive(Clone)]
 pub struct Frontend {
+    pub fixed_popup_layer: bool,
     pub state: watch::Receiver<Arc<Snapshot>>,
     pub events: async_channel::Receiver<UiEvent>,
     pub commands: watch::Receiver<BTreeMap<Service, mpsc::Sender<Command>>>,

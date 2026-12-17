@@ -27,6 +27,8 @@ pub struct LogoutCommand {
 pub struct Backend {
     pub run: fn(Context) -> BoxFuture<'static, ()>,
     pub logout: LogoutCommand,
+    /// Resizing a keyboard-interactive layer revokes its focus on this compositor.
+    pub fixed_popup_layer: bool,
 }
 
 /// Probe without connecting. The runtime claims the application socket before

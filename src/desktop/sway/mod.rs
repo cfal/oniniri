@@ -19,6 +19,7 @@ use tokio::time::{self, Instant};
 use tree::Layout;
 
 pub(super) const BACKEND: Backend = Backend {
+    fixed_popup_layer: true,
     run: |ctx| Box::pin(run(ctx)),
     logout: LogoutCommand {
         program: "swaymsg",

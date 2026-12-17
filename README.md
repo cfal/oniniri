@@ -119,7 +119,7 @@ tests/nested.sh target/debug/oniniri
 tests/sway.sh target/debug/oniniri
 ```
 
-The Sway test starts a headless compositor with a private home directory and bus. It uses foot, swaymsg, dbus-run-session, jq, wtype, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
+The Sway test starts a headless compositor with a private home directory and bus. It uses Kitty, swaymsg, dbus-run-session, jq, wtype, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
 
 The nested Niri test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
 

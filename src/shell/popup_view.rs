@@ -15,6 +15,7 @@ pub(super) struct PopupSurface {
     popup: gpui::Entity<crate::panels::Popup>,
     focus: FocusHandle,
     shell: WeakEntity<Shell>,
+    panel_size: Option<gpui::Size<gpui::Pixels>>,
     seen_active: bool,
     subscriptions: Option<[Subscription; 2]>,
 }
@@ -33,8 +34,26 @@ impl PopupSurface {
             popup,
             focus: cx.focus_handle(),
             shell,
+            panel_size: None,
             seen_active: false,
             subscriptions: None,
+        }
+    }
+
+    // The transparent area under a short panel must pass clicks through.
+    pub(super) fn limit_to_panel(&mut self, size: gpui::Size<gpui::Pixels>, window: &Window) {
+        self.panel_size = Some(size);
+        window.set_input_region(Some(&[gpui::Bounds::new(
+            gpui::point(px(0.), px(0.)),
+            size,
+        )]));
+    }
+
+    pub(super) fn resize_panel(&mut self, size: gpui::Size<gpui::Pixels>, window: &mut Window) {
+        if self.panel_size.is_some() {
+            self.limit_to_panel(size, window);
+        } else {
+            window.resize(size);
         }
     }
 
@@ -79,6 +98,7 @@ impl Render for PopupSurface {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .size_full()
+            .when_some(self.panel_size, |root, size| root.h(size.height))
             .id("popup-root")
             .track_focus(&self.focus)
             .capture_key_down(cx.listener(|_this, event: &KeyDownEvent, _window, cx| {

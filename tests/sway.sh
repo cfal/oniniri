@@ -2,7 +2,7 @@
 # Isolated native Sway session with private home, sockets and bus.
 app=$(realpath "${1:-target/debug/oniniri}")
 test -x "$app" || exit 1
-for cmd in sway swaymsg foot grim jq wtype dbus-run-session python3; do
+for cmd in sway swaymsg kitty grim jq wtype dbus-run-session python3; do
     command -v "$cmd" >/dev/null || { echo "Missing test dependency $cmd" >&2; exit 1; }
 done
 set -euo pipefail
@@ -71,11 +71,15 @@ has_keyboard() { swaymsg -rt get_seats | jq -e 'any(.[]; .capabilities >= 3)' >/
 wait_for has_keyboard
 tree() { swaymsg -rt get_tree | jq -e "$1" >/dev/null; }
 open() {
-    foot -a "$1" -T "$1" sleep 90 >"$1.log" 2>&1 &
+    kitty --config NONE --class "$1" --title "$1" -o linux_display_server=wayland -o confirm_os_window_close=0 sleep 90 >"$1.log" 2>&1 &
     wait_for tree "any(..|objects;.app_id?==\"$1\" and .focused)"
 }
 winid() { swaymsg -rt get_tree|jq -r --arg a "$1" '..|objects|select(.app_id?==$a)|.id'; }
 printf '[bar]\nright = []\n' >config/oniniri/config.toml
+mkdir -p bin
+printf '#!/bin/sh\necho opened >> "$HOME/blueman-launched"\n' >bin/blueman-manager
+chmod +x bin/blueman-manager
+export PATH="$PWD/bin:$PATH"
 "$app" --no-tray >app.log 2>&1 &
 bar=$!
 open A
@@ -208,6 +212,27 @@ click 1050
 wait_for focus "$h"
 tree "any(..|objects; .id?==$h and .rect.width==1440 and .rect.height==435)"
 echo 'A vertical-only split restores focus without a width change'
+# A fractional-scale output must have a clickable module at the far right.
+# Navigate to a taller panel and back. Sway revokes keyboard focus on a
+# layer-shell resize, which used to dismiss the popup on the first click.
+swaymsg -q 'output HEADLESS-1 mode 2880x1800 scale 1.6'
+wait_for tree "any(..|objects; .id?==$h and .rect.width==1800)"
+printf '[bar]\nright = ["bluetooth"]\n' >config/oniniri/config.toml
+sleep .6
+click 1784
+wait_for popup_painted 1420 58
+click 1732 left 65  # Quick Settings
+wait_for popup_painted 1420 270
+click 1510 left 190 # Bluetooth
+panel_shrunk() { popup_painted 1420 58 && ! popup_painted 1420 270; }
+wait_for panel_shrunk
+click 1690 left 116
+wait_for test -s "$HOME/blueman-launched"
+test "$(cat "$HOME/blueman-launched")" = opened
+# The former lower half of Quick Settings must pass clicks to the top tile.
+click 1590 left 300
+wait_for focus "$(winid G)"
+echo 'Fractional bar, popup navigation and click-through after shrinking passed'
 "$app" ctl quit
 wait "$bar"
 wait_for tree "any(..|objects; .id?==$a and .rect.y==0)"

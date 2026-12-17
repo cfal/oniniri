@@ -166,8 +166,8 @@ impl BarSurface {
                 self.bar_height = new_height;
                 let height = new_height.max(1) as f32;
                 window.set_exclusive_zone(px(height));
-                let width = f32::from(window.viewport_size().width).max(1.0);
-                window.resize(gpui::size(px(width), px(height)));
+                // Keep the bar stretched across the output after a height change.
+                window.resize(gpui::size(px(0.), px(height)));
             }
         }
 

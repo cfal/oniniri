@@ -16,6 +16,7 @@ use tokio::sync::mpsc;
 const EVENT_QUEUE: usize = 256;
 
 pub(super) const BACKEND: Backend = Backend {
+    fixed_popup_layer: false,
     run: |ctx| Box::pin(run_with_source(ctx, SocketSource::Env)),
     logout: LogoutCommand {
         program: "niri",

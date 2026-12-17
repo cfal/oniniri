@@ -1083,13 +1083,20 @@ impl Shell {
         let Some(display_id) = self.bars.get(&output).map(|slot| slot.display_id) else {
             return;
         };
-        let options = popup_window_options(display_id, rect);
+        let fixed = self.frontend.fixed_popup_layer;
+        let options = popup_window_options(display_id, rect, fixed);
         let dispatch = self.dispatch.clone();
         let icons = self.icons.clone();
         let shell = cx.weak_entity();
         let build_key = session.key.clone();
-        let task = cx.open_window(options, move |_, cx| {
-            cx.new(|cx| PopupSurface::new(build_key, panel, dispatch, icons, shell, cx))
+        let task = cx.open_window(options, move |window, cx| {
+            cx.new(|cx| {
+                let mut surface = PopupSurface::new(build_key, panel, dispatch, icons, shell, cx);
+                if fixed {
+                    surface.limit_to_panel(size(px(rect.width), px(rect.height)), window);
+                }
+                surface
+            })
         });
         self.popup_window = Some(PopupWindow {
             window: None,
@@ -1204,12 +1211,11 @@ impl Shell {
         }
         let resized = (pw.rect.height - rect.height).abs() > 0.01;
         pw.rect = rect;
-        let width = pw.rect.width;
-        let height = pw.rect.height;
+        let panel_size = size(px(rect.width), px(rect.height));
         let result = handle.update(cx, |surface, window, cx| {
             surface.sync(key.clone(), panel.clone(), cx);
             if resized {
-                window.resize(size(px(width), px(height)));
+                surface.resize_panel(panel_size, window);
             }
         });
         if result.is_err() {
@@ -1220,7 +1226,7 @@ impl Shell {
                 let _ = handle.update(cx, |surface, window, cx| {
                     surface.sync(key, panel, cx);
                     if resized {
-                        window.resize(size(px(width), px(height)));
+                        surface.resize_panel(panel_size, window);
                     }
                 });
             });
@@ -1612,7 +1618,9 @@ fn bar_window_options(display: &DisplayInfo, height: u32) -> WindowOptions {
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(display.x), px(display.y)),
-            size(px(display.width.max(1.0)), px(height as f32)),
+            // With both horizontal edges anchored, zero requests the full
+            // logical width from the compositor, including fractional scale.
+            size(px(0.), px(height as f32)),
         ))),
         display_id: Some(DisplayId::new(display.id)),
         window_background: WindowBackgroundAppearance::Transparent,
@@ -1624,7 +1632,14 @@ fn bar_window_options(display: &DisplayInfo, height: u32) -> WindowOptions {
     }
 }
 
-fn popup_window_options(display_id: DisplayId, rect: PopupRect) -> WindowOptions {
+fn popup_window_options(display_id: DisplayId, rect: PopupRect, fixed: bool) -> WindowOptions {
+    // Sway clears focus on an on-demand layer whenever it is resized.
+    // Anchor it to the bottom too, and size the interactive content inside it.
+    let (anchor, height) = if fixed {
+        (Anchor::TOP | Anchor::LEFT | Anchor::BOTTOM, 0.0)
+    } else {
+        (Anchor::TOP | Anchor::LEFT, rect.height.max(1.0))
+    };
     WindowOptions {
         titlebar: None,
         focus: true,
@@ -1632,7 +1647,7 @@ fn popup_window_options(display_id: DisplayId, rect: PopupRect) -> WindowOptions
         kind: WindowKind::LayerShell(LayerShellOptions {
             namespace: layout::POPUP_NAMESPACE.to_string(),
             layer: Layer::Overlay,
-            anchor: Anchor::TOP | Anchor::LEFT,
+            anchor,
             exclusive_zone: Some(px(-1.0)),
             exclusive_edge: None,
             margin: Some((px(rect.top), px(0.0), px(0.0), px(rect.left))),
@@ -1642,7 +1657,7 @@ fn popup_window_options(display_id: DisplayId, rect: PopupRect) -> WindowOptions
             point(px(rect.left), px(rect.top)),
             Size {
                 width: px(rect.width.max(1.0)),
-                height: px(rect.height.max(1.0)),
+                height: px(height),
             },
         ))),
         display_id: Some(display_id),
@@ -1699,7 +1714,7 @@ mod tests {
     #[test]
     fn popup_window_uses_exact_local_margins_and_ignores_bar_exclusion() {
         let rect = layout::popup_rect_for("main", 1800.0, 1125.0, 30.0, 900.0, 380.0, 240.0);
-        let options = popup_window_options(DisplayId::new(7), rect);
+        let options = popup_window_options(DisplayId::new(7), rect, false);
         let WindowKind::LayerShell(layer) = options.kind else {
             panic!("expected layer shell popup");
         };

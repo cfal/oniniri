@@ -69,6 +69,7 @@ pub async fn start(config: Config, desktop: desktop::Backend) -> Result<(Fronten
     tokio::spawn(resumes(wake));
     Ok((
         Frontend {
+            fixed_popup_layer: desktop.fixed_popup_layer,
             state,
             events: event_rx,
             commands,
@@ -375,6 +376,7 @@ mod tests {
     // An adapter with no columns, display modes or optional gestures. Exercise
     // the real hub without a compositor socket, session bus or hardware.
     const TEST_DESKTOP: desktop::Backend = desktop::Backend {
+        fixed_popup_layer: false,
         logout: desktop::LogoutCommand {
             program: "test-session",
             args: &["quit"],
