@@ -10,6 +10,30 @@ use crate::model::{Command, Service};
 /// confirm it before the control reverts to the panel's value.
 pub(crate) const CONFIRM_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Minimum interval between absolute writes emitted while dragging a slider.
+pub(crate) const DRAG_WRITE_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Result of advancing or flushing the active drag's write throttle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SliderDragWrite {
+    /// Nothing new to write and no trailing write pending.
+    None,
+    /// Write this absolute value now.
+    Send { value: i32 },
+    /// Hold the latest drag value until `deadline` unless a later event
+    /// resolves it earlier.
+    Deferred { deadline: Instant },
+}
+
+/// Commit result returned when a drag ends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SliderRelease {
+    pub value: i32,
+    pub deadline: Instant,
+    /// False when the committed value was already written during the drag.
+    pub dispatch: bool,
+}
+
 pub(crate) fn normalize_range(min: i32, max: i32) -> (i32, i32) {
     if max < min { (max, min) } else { (min, max) }
 }
@@ -126,6 +150,12 @@ pub(crate) struct SliderModel {
     pub pending_value: Option<i32>,
     pub pending_deadline: Option<Instant>,
     pub last_row_value: i32,
+    drag_epoch: u64,
+    drag_last_sent: Option<i32>,
+    drag_last_sent_at: Option<Instant>,
+    drag_trailing_due: Option<Instant>,
+    drag_known_values: Vec<i32>,
+    pending_stale_echoes: Vec<i32>,
 }
 
 impl SliderModel {
@@ -137,12 +167,40 @@ impl SliderModel {
             pending_value: None,
             pending_deadline: None,
             last_row_value: row_value,
+            drag_epoch: 0,
+            drag_last_sent: None,
+            drag_last_sent_at: None,
+            drag_trailing_due: None,
+            drag_known_values: Vec::new(),
+            pending_stale_echoes: Vec::new(),
         }
     }
 
     fn clear_pending(&mut self) {
         self.pending_value = None;
         self.pending_deadline = None;
+        self.pending_stale_echoes.clear();
+    }
+
+    fn clear_drag_writes(&mut self) {
+        self.drag_last_sent = None;
+        self.drag_last_sent_at = None;
+        self.drag_trailing_due = None;
+        self.drag_known_values.clear();
+    }
+
+    fn record_drag_value(&mut self, value: i32) {
+        if !self.drag_known_values.contains(&value) {
+            self.drag_known_values.push(value);
+        }
+    }
+
+    pub fn drag_epoch(&self) -> u64 {
+        self.drag_epoch
+    }
+
+    pub fn trailing_deadline(&self) -> Option<Instant> {
+        self.drag_trailing_due
     }
 
     fn pending_expired_at(&self, now: Instant) -> bool {
@@ -159,11 +217,24 @@ impl SliderModel {
     /// authoritative value only until its confirmation deadline; it yields
     /// immediately as soon as the authoritative value changes or catches up.
     pub fn sync_value_at(&mut self, row_value: i32, now: Instant) {
-        if row_value != self.last_row_value {
+        let row_changed = row_value != self.last_row_value;
+        if row_changed {
             self.last_row_value = row_value;
+        }
+        if self.pending_expired_at(now) {
             self.clear_pending();
-        } else if self.pending_value == Some(row_value) || self.pending_expired_at(now) {
-            self.clear_pending();
+            return;
+        }
+        if let Some(pending) = self.pending_value {
+            if row_value == pending {
+                // An unchanged refresh equal to the pending value must not drop
+                // the stale-echo guard while earlier writes are still in flight.
+                if row_changed || self.pending_stale_echoes.is_empty() {
+                    self.clear_pending();
+                }
+            } else if row_changed && !self.pending_stale_echoes.contains(&row_value) {
+                self.clear_pending();
+            }
         }
     }
 
@@ -188,35 +259,150 @@ impl SliderModel {
         self.display_value_at(row_value, min, max, Instant::now())
     }
 
-    pub fn begin_drag(&mut self, value: i32) {
+    pub fn begin_drag_at(&mut self, value: i32, now: Instant) -> SliderDragWrite {
+        let baseline = self.display_value_at(
+            self.last_row_value,
+            self.identity.min,
+            self.identity.max,
+            now,
+        );
+        let value = clamp_value(value, self.identity.min, self.identity.max);
         self.dragging = true;
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
         self.drag_value = Some(value);
         self.clear_pending();
+        self.drag_last_sent = Some(baseline);
+        self.drag_last_sent_at = None;
+        self.drag_trailing_due = None;
+        self.drag_known_values.clear();
+        self.record_drag_value(baseline);
+        if value == baseline {
+            return SliderDragWrite::None;
+        }
+        self.drag_last_sent = Some(value);
+        self.drag_last_sent_at = Some(now);
+        self.record_drag_value(value);
+        SliderDragWrite::Send { value }
     }
 
-    pub fn drag_to(&mut self, value: i32) {
-        if self.dragging {
-            self.drag_value = Some(value);
+    #[cfg(test)]
+    pub fn begin_drag(&mut self, value: i32) {
+        self.begin_drag_at(value, Instant::now());
+    }
+
+    pub fn drag_to_at(&mut self, value: i32, now: Instant) -> SliderDragWrite {
+        if !self.dragging {
+            return SliderDragWrite::None;
         }
+        let value = clamp_value(value, self.identity.min, self.identity.max);
+        if self.drag_value == Some(value) {
+            return match self.drag_trailing_due {
+                Some(deadline) => SliderDragWrite::Deferred { deadline },
+                None => SliderDragWrite::None,
+            };
+        }
+        self.drag_value = Some(value);
+        if self.drag_last_sent == Some(value) {
+            self.drag_trailing_due = None;
+            return SliderDragWrite::None;
+        }
+        let can_send_now = match self.drag_last_sent_at {
+            None => true,
+            Some(sent_at) => now >= sent_at + DRAG_WRITE_INTERVAL,
+        };
+        if can_send_now {
+            self.drag_last_sent = Some(value);
+            self.drag_last_sent_at = Some(now);
+            self.drag_trailing_due = None;
+            self.record_drag_value(value);
+            return SliderDragWrite::Send { value };
+        }
+        let sent_at = self.drag_last_sent_at.unwrap_or(now);
+        let deadline = sent_at + DRAG_WRITE_INTERVAL;
+        self.drag_trailing_due = Some(deadline);
+        SliderDragWrite::Deferred { deadline }
+    }
+
+    #[cfg(test)]
+    pub fn drag_to(&mut self, value: i32) -> SliderDragWrite {
+        self.drag_to_at(value, Instant::now())
+    }
+
+    /// Flush the single trailing write scheduled for an active drag once its
+    /// deadline has elapsed. Returns `None` if the drag ended or its value no
+    /// longer differs from the last written value.
+    pub fn flush_trailing_at(&mut self, now: Instant) -> SliderDragWrite {
+        if !self.dragging {
+            self.drag_trailing_due = None;
+            return SliderDragWrite::None;
+        }
+        let Some(deadline) = self.drag_trailing_due else {
+            return SliderDragWrite::None;
+        };
+        if now < deadline {
+            return SliderDragWrite::Deferred { deadline };
+        }
+        self.drag_trailing_due = None;
+        let Some(raw_value) = self.drag_value else {
+            return SliderDragWrite::None;
+        };
+        let value = clamp_value(raw_value, self.identity.min, self.identity.max);
+        if self.drag_last_sent == Some(value) {
+            return SliderDragWrite::None;
+        }
+        self.drag_last_sent = Some(value);
+        self.drag_last_sent_at = Some(now);
+        self.record_drag_value(value);
+        SliderDragWrite::Send { value }
     }
 
     pub fn cancel_drag(&mut self) {
         self.dragging = false;
         self.drag_value = None;
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
+        self.clear_drag_writes();
+    }
+
+    pub fn finish_drag_at_value(&mut self, value: i32, now: Instant) -> Option<SliderRelease> {
+        if !self.dragging {
+            return None;
+        }
+        let value = clamp_value(value, self.identity.min, self.identity.max);
+        self.dragging = false;
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
+        self.drag_value = None;
+        self.drag_trailing_due = None;
+        let dispatch = self.drag_last_sent != Some(value);
+        if dispatch {
+            self.record_drag_value(value);
+        }
+        let stale_echoes: Vec<i32> = self
+            .drag_known_values
+            .iter()
+            .copied()
+            .filter(|known| *known != value)
+            .collect();
+        self.clear_drag_writes();
+        let deadline = now + CONFIRM_TIMEOUT;
+        self.pending_value = Some(value);
+        self.pending_deadline = Some(deadline);
+        self.pending_stale_echoes = stale_echoes;
+        Some(SliderRelease {
+            value,
+            deadline,
+            dispatch,
+        })
     }
 
     /// Finish a drag and return the committed value, if a drag was active.
+    #[cfg(test)]
     pub fn finish_drag_at(&mut self, now: Instant) -> Option<i32> {
         if !self.dragging {
             return None;
         }
-        self.dragging = false;
-        let value = self.drag_value.take();
-        if let Some(value) = value {
-            self.pending_value = Some(value);
-            self.pending_deadline = Some(now + CONFIRM_TIMEOUT);
-        }
-        value
+        let value = self.drag_value.unwrap_or(self.last_row_value);
+        self.finish_drag_at_value(value, now)
+            .map(|release| release.value)
     }
 
     #[cfg(test)]
@@ -229,6 +415,7 @@ impl SliderModel {
     pub fn set_pending_at(&mut self, value: i32, now: Instant) {
         self.pending_value = Some(value);
         self.pending_deadline = Some(now + CONFIRM_TIMEOUT);
+        self.pending_stale_echoes.clear();
     }
 
     #[cfg(test)]
@@ -254,6 +441,8 @@ impl SliderModel {
     pub fn reset(&mut self) {
         self.dragging = false;
         self.drag_value = None;
+        self.drag_epoch = self.drag_epoch.wrapping_add(1);
+        self.clear_drag_writes();
         self.clear_pending();
     }
 }
@@ -303,18 +492,28 @@ mod tests {
     #[test]
     fn command_copy_sets_only_value() {
         let base = Command {
-            epoch: 0,
+            epoch: 7,
             service: Service::Audio,
             verb: "set-volume".into(),
             target: "sink".into(),
             value: 10,
-            input: String::new(),
+            input: "alsa_output.speaker".into(),
         };
         let next = command_with_value(&base, 42);
         assert_eq!(next.value, 42);
+        assert_eq!(next.epoch, 7);
+        assert_eq!(next.service, Service::Audio);
         assert_eq!(next.verb, "set-volume");
         assert_eq!(next.target, "sink");
+        assert_eq!(next.input, "alsa_output.speaker");
         assert_eq!(base.value, 10);
+
+        let brightness = Command::new(Service::System, "brightness", "set").value(30);
+        let next = command_with_value(&brightness, 65);
+        assert_eq!(next.service, Service::System);
+        assert_eq!(next.verb, "brightness");
+        assert_eq!(next.target, "set");
+        assert_eq!(next.value, 65);
     }
 
     #[test]
@@ -489,5 +688,352 @@ mod tests {
         assert!(!model.dragging);
         assert_eq!(model.finish_drag(), None);
         assert_eq!(model.display_value(20, 0, 100), 20);
+    }
+
+    fn audio_slider(row: i32) -> SliderModel {
+        SliderModel::new(SliderIdentity::from_row("Volume", &command(), 0, 100), row)
+    }
+
+    #[test]
+    fn drag_writes_are_leading_throttled_and_trailing_flushed() {
+        assert!(DRAG_WRITE_INTERVAL >= Duration::from_millis(40));
+        assert!(DRAG_WRITE_INTERVAL <= Duration::from_millis(60));
+        let t0 = Instant::now();
+        let mut model = audio_slider(50);
+        assert_eq!(model.trailing_deadline(), None);
+
+        model.begin_drag_at(50, t0);
+        // Unchanged integer values are deduplicated, including the baseline.
+        assert_eq!(model.drag_to_at(50, t0), SliderDragWrite::None);
+        assert_eq!(model.trailing_deadline(), None);
+
+        // The first changed value writes immediately.
+        assert_eq!(
+            model.drag_to_at(55, t0),
+            SliderDragWrite::Send { value: 55 }
+        );
+        assert_eq!(model.trailing_deadline(), None);
+
+        // Motion within the interval updates the knob and keeps one trailing
+        // deadline anchored to the last write.
+        let due = t0 + DRAG_WRITE_INTERVAL;
+        assert_eq!(
+            model.drag_to_at(60, t0 + Duration::from_millis(10)),
+            SliderDragWrite::Deferred { deadline: due }
+        );
+        assert_eq!(model.trailing_deadline(), Some(due));
+        assert_eq!(
+            model.drag_to_at(70, t0 + Duration::from_millis(30)),
+            SliderDragWrite::Deferred { deadline: due }
+        );
+        assert_eq!(model.trailing_deadline(), Some(due));
+        // Repeating the current integer while deferred still targets the same
+        // single trailing write.
+        assert_eq!(
+            model.drag_to_at(70, t0 + Duration::from_millis(40)),
+            SliderDragWrite::Deferred { deadline: due }
+        );
+        assert_eq!(model.display_value(50, 0, 100), 70);
+
+        // Pausing mid-drag flushes the latest value at the bounded deadline.
+        assert_eq!(
+            model.flush_trailing_at(due),
+            SliderDragWrite::Send { value: 70 }
+        );
+        assert_eq!(model.trailing_deadline(), None);
+        // Flushing again or repeating the same integer emits nothing.
+        assert_eq!(model.flush_trailing_at(due), SliderDragWrite::None);
+        assert_eq!(model.drag_to_at(70, due), SliderDragWrite::None);
+
+        // After the interval the next change is immediate again.
+        assert_eq!(
+            model.drag_to_at(80, t0 + Duration::from_millis(100)),
+            SliderDragWrite::Send { value: 80 }
+        );
+        // A deferred change released inside the throttle window is still
+        // delivered on release using the release value.
+        assert_eq!(
+            model.drag_to_at(90, t0 + Duration::from_millis(110)),
+            SliderDragWrite::Deferred {
+                deadline: t0 + Duration::from_millis(150)
+            }
+        );
+        let release_at = t0 + Duration::from_millis(115);
+        let release = model
+            .finish_drag_at_value(90, release_at)
+            .expect("active drag");
+        assert_eq!(release.value, 90);
+        assert!(release.dispatch);
+        assert_eq!(release.deadline, release_at + CONFIRM_TIMEOUT);
+        assert_eq!(model.trailing_deadline(), None);
+        // Stale trailing wakeups after release do nothing.
+        assert_eq!(
+            model.flush_trailing_at(t0 + Duration::from_secs(1)),
+            SliderDragWrite::None
+        );
+    }
+
+    #[test]
+    fn press_on_new_value_writes_immediately_and_dedupes_motion_and_release() {
+        let t0 = Instant::now();
+        let mut model = audio_slider(50);
+        // Pressing the track at a different value writes before any motion.
+        assert_eq!(
+            model.begin_drag_at(70, t0),
+            SliderDragWrite::Send { value: 70 }
+        );
+        assert_eq!(model.display_value(50, 0, 100), 70);
+        assert_eq!(model.trailing_deadline(), None);
+        // Repeated motion events resolving to the same integer do nothing.
+        assert_eq!(
+            model.drag_to_at(70, t0 + Duration::from_millis(10)),
+            SliderDragWrite::None
+        );
+        assert_eq!(
+            model.drag_to_at(70, t0 + Duration::from_millis(20)),
+            SliderDragWrite::None
+        );
+        // Releasing on the already written value deduplicates the release.
+        let release = model
+            .finish_drag_at_value(70, t0 + Duration::from_millis(30))
+            .expect("active drag");
+        assert_eq!(release.value, 70);
+        assert!(!release.dispatch);
+        assert_eq!(model.pending_value, Some(70));
+        assert_eq!(model.trailing_deadline(), None);
+
+        // Pressing at the current value emits nothing until the value changes.
+        let mut same = audio_slider(50);
+        assert_eq!(same.begin_drag_at(50, t0), SliderDragWrite::None);
+        assert_eq!(
+            same.drag_to_at(50, t0 + Duration::from_millis(10)),
+            SliderDragWrite::None
+        );
+        let release = same
+            .finish_drag_at_value(50, t0 + Duration::from_millis(20))
+            .expect("active drag");
+        assert!(!release.dispatch);
+    }
+
+    #[test]
+    fn drag_release_delivers_latest_and_dedupes_already_sent_value() {
+        let t0 = Instant::now();
+        let deferred_due = t0 + DRAG_WRITE_INTERVAL;
+        let mut model = audio_slider(20);
+        model.begin_drag_at(20, t0);
+        assert_eq!(
+            model.drag_to_at(40, t0),
+            SliderDragWrite::Send { value: 40 }
+        );
+        // Within the throttle window release commits a different value now.
+        assert_eq!(
+            model.drag_to_at(45, t0 + Duration::from_millis(10)),
+            SliderDragWrite::Deferred {
+                deadline: deferred_due
+            }
+        );
+        let release = model
+            .finish_drag_at_value(47, t0 + Duration::from_millis(20))
+            .expect("active drag");
+        assert_eq!(release.value, 47);
+        assert!(release.dispatch);
+        assert_eq!(model.display_value(20, 0, 100), 47);
+        assert_eq!(model.pending_value, Some(47));
+
+        // Releasing at the already written value does not duplicate it.
+        let mut same = audio_slider(20);
+        same.begin_drag_at(20, t0);
+        assert_eq!(same.drag_to_at(40, t0), SliderDragWrite::Send { value: 40 });
+        assert_eq!(
+            same.drag_to_at(45, t0 + Duration::from_millis(10)),
+            SliderDragWrite::Deferred {
+                deadline: deferred_due
+            }
+        );
+        let release = same
+            .finish_drag_at_value(40, t0 + Duration::from_millis(20))
+            .expect("active drag");
+        assert_eq!(release.value, 40);
+        assert!(!release.dispatch);
+        assert_eq!(same.pending_value, Some(40));
+        assert_eq!(same.trailing_deadline(), None);
+
+        // A drag with no value change writes nothing on release either.
+        let mut unchanged = audio_slider(50);
+        unchanged.begin_drag_at(50, t0);
+        assert_eq!(
+            unchanged.drag_to_at(50, t0 + Duration::from_millis(10)),
+            SliderDragWrite::None
+        );
+        let release = unchanged
+            .finish_drag_at_value(50, t0 + Duration::from_millis(20))
+            .expect("active drag");
+        assert_eq!(release.value, 50);
+        assert!(!release.dispatch);
+        assert_eq!(unchanged.trailing_deadline(), None);
+    }
+
+    #[test]
+    fn intermediate_echoes_do_not_move_thumb_backwards_after_release() {
+        let t0 = Instant::now();
+        let mut model = audio_slider(20);
+        model.begin_drag_at(20, t0);
+        assert_eq!(
+            model.drag_to_at(40, t0),
+            SliderDragWrite::Send { value: 40 }
+        );
+        assert_eq!(
+            model.drag_to_at(60, t0 + Duration::from_millis(10)),
+            SliderDragWrite::Deferred {
+                deadline: t0 + DRAG_WRITE_INTERVAL
+            }
+        );
+        assert_eq!(
+            model.flush_trailing_at(t0 + DRAG_WRITE_INTERVAL),
+            SliderDragWrite::Send { value: 60 }
+        );
+        let release = model
+            .finish_drag_at_value(80, t0 + Duration::from_millis(60))
+            .expect("active drag");
+        assert!(release.dispatch);
+        assert_eq!(model.display_value(20, 0, 100), 80);
+
+        // Intermediate echoes from this drag arrive after release. They update
+        // the authoritative baseline for a later timeout but must not pull the
+        // knob backwards away from the committed value.
+        for (offset, echo) in [(70, 40), (80, 60), (90, 20)] {
+            let now = t0 + Duration::from_millis(offset);
+            model.sync_value_at(echo, now);
+            assert_eq!(model.last_row_value, echo);
+            assert_eq!(model.pending_value, Some(80));
+            assert_eq!(model.display_value_at(echo, 0, 100, now), 80);
+        }
+        // The final authoritative value confirms and clears pending state.
+        let confirmed_at = t0 + Duration::from_millis(100);
+        model.sync_value_at(80, confirmed_at);
+        assert_eq!(model.pending_value, None);
+        assert_eq!(model.pending_stale_echoes, Vec::<i32>::new());
+        assert_eq!(model.display_value_at(80, 0, 100, confirmed_at), 80);
+
+        // Releasing back to the current value after writing an intermediate
+        // still guards against that intermediate echo after release, even if an
+        // unchanged refresh reports the final value first.
+        let mut back = audio_slider(50);
+        back.begin_drag_at(50, t0);
+        assert_eq!(back.drag_to_at(40, t0), SliderDragWrite::Send { value: 40 });
+        let release = back
+            .finish_drag_at_value(50, t0 + Duration::from_millis(10))
+            .expect("active drag");
+        assert!(release.dispatch);
+        back.sync_value_at(50, t0 + Duration::from_millis(20));
+        assert_eq!(back.pending_value, Some(50));
+        back.sync_value_at(40, t0 + Duration::from_millis(30));
+        assert_eq!(back.pending_value, Some(50));
+        assert_eq!(
+            back.display_value_at(40, 0, 100, t0 + Duration::from_millis(30)),
+            50
+        );
+        back.sync_value_at(50, t0 + Duration::from_millis(40));
+        assert_eq!(back.pending_value, None);
+        assert_eq!(
+            back.display_value_at(50, 0, 100, t0 + Duration::from_millis(40)),
+            50
+        );
+
+        // Stale echoes cannot keep a pending value alive past its timeout.
+        let mut expired = audio_slider(20);
+        expired.begin_drag_at(20, t0);
+        assert_eq!(
+            expired.drag_to_at(40, t0),
+            SliderDragWrite::Send { value: 40 }
+        );
+        let release_at = t0 + Duration::from_millis(10);
+        expired.finish_drag_at_value(80, release_at);
+        expired.sync_value_at(40, t0 + Duration::from_millis(20));
+        assert_eq!(
+            expired.display_value_at(40, 0, 100, t0 + Duration::from_millis(20)),
+            80
+        );
+        let deadline = release_at + CONFIRM_TIMEOUT;
+        assert_eq!(expired.display_value_at(40, 0, 100, deadline), 40);
+        assert!(expired.expire_pending_at(deadline));
+
+        // Keyboard pending values still yield immediately to an unrelated
+        // authoritative change.
+        let mut keyboard = audio_slider(20);
+        keyboard.set_pending_at(90, t0);
+        keyboard.sync_value_at(40, t0 + Duration::from_millis(10));
+        assert_eq!(keyboard.pending_value, None);
+        assert_eq!(keyboard.display_value(40, 0, 100), 40);
+    }
+
+    #[test]
+    fn passive_updates_and_cancels_never_emit_drag_writes() {
+        let t0 = Instant::now();
+        let mut model = audio_slider(50);
+        // Passive updates only reflect the authoritative value.
+        model.sync_value_at(65, t0);
+        assert_eq!(model.last_row_value, 65);
+        assert_eq!(model.display_value(65, 0, 100), 65);
+        assert!(!model.dragging);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.pending_value, None);
+
+        assert_eq!(model.begin_drag_at(65, t0), SliderDragWrite::None);
+        assert_eq!(
+            model.drag_to_at(40, t0),
+            SliderDragWrite::Send { value: 40 }
+        );
+        assert_eq!(
+            model.drag_to_at(30, t0 + Duration::from_millis(10)),
+            SliderDragWrite::Deferred {
+                deadline: t0 + DRAG_WRITE_INTERVAL
+            }
+        );
+        let epoch = model.drag_epoch();
+        model.cancel_drag();
+        assert!(!model.dragging);
+        assert_ne!(model.drag_epoch(), epoch);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.pending_value, None);
+        // A timer from the cancelled drag cannot flush the discarded value.
+        assert_eq!(
+            model.flush_trailing_at(t0 + Duration::from_secs(1)),
+            SliderDragWrite::None
+        );
+        assert_eq!(model.display_value(65, 0, 100), 65);
+
+        // A new drag gets a fresh epoch and a press on a new value writes
+        // immediately without waiting for motion.
+        let later = t0 + Duration::from_secs(2);
+        assert_eq!(
+            model.begin_drag_at(50, later),
+            SliderDragWrite::Send { value: 50 }
+        );
+        assert_ne!(model.drag_epoch(), epoch);
+        assert_eq!(
+            model.drag_to_at(40, later + Duration::from_millis(10)),
+            SliderDragWrite::Deferred {
+                deadline: later + DRAG_WRITE_INTERVAL
+            }
+        );
+        let release = model
+            .finish_drag_at_value(40, later + Duration::from_millis(20))
+            .expect("active drag");
+        assert!(release.dispatch);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.display_value(65, 0, 100), 40);
+
+        // Hiding/resetting the panel cancels both pending confirmation and any
+        // remaining drag write state without touching the authoritative value.
+        let released_epoch = model.drag_epoch();
+        model.reset();
+        assert_ne!(model.drag_epoch(), released_epoch);
+        assert_eq!(model.pending_value, None);
+        assert_eq!(model.display_value(65, 0, 100), 65);
+        assert_eq!(
+            model.flush_trailing_at(later + Duration::from_secs(1)),
+            SliderDragWrite::None
+        );
     }
 }

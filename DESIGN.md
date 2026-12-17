@@ -85,6 +85,8 @@ A module supplies a compact indicator, tooltip, actions and optional panel. All 
 | Clock | Black background, 12-hour time with AM/PM and no leading zero on hours. Left opens a navigable month calendar with Today, right toggles the date. Hover shows the full date. |
 | Speed | Far right. Two compact 10 px lines, download above upload, five-second samples, individual interfaces on hover. Use elapsed time and reset baselines on resume, counter reset or interface replacement. |
 
+Apply brightness and audio changes during pointer drags. Limit intermediate writes and apply the final value on release. Cancel an active audio drag when its device changes.
+
 Power controls a Wayland idle inhibitor bound to each bar surface. Dismissing the panel leaves inhibition in effect. Release it when disabled, when Power is removed or when the surface closes. Leave locking before suspend to swayidle.
 
 Keep the percent sign on the battery level. Omit it for compact signal, sound and brightness readings. Preserve the current interface list in the local profile.

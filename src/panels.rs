@@ -15,8 +15,8 @@ use chrono::Datelike;
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role,
-    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful, Window, actions, canvas, div,
-    point, prelude::*, px, quad, relative, rgb, size,
+    ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful, Task, Window, actions, canvas,
+    div, point, prelude::*, px, quad, relative, rgb, size,
 };
 
 use crate::model::*;
@@ -34,8 +34,8 @@ use menu::{
 };
 use password::PasswordField;
 use slider::{
-    SliderIdentity, SliderModel, active_drag_matches, command_with_value, fraction_from_value,
-    keyboard_adjust, normalize_range, value_from_x,
+    SliderDragWrite, SliderIdentity, SliderModel, SliderRelease, active_drag_matches,
+    command_with_value, fraction_from_value, keyboard_adjust, normalize_range, value_from_x,
 };
 use tray_menu::{
     TRAY_MENU_PADDING, TRAY_MENU_ROW_HEIGHT, TRAY_MENU_SEPARATOR_HEIGHT,
@@ -776,6 +776,8 @@ struct PasswordRowIdentity {
 struct SliderControl {
     model: SliderModel,
     focus_handle: FocusHandle,
+    trailing_task: Option<(Instant, Task<()>)>,
+    pointer_x: f32,
 }
 
 struct MenuRowFocus {
@@ -940,6 +942,8 @@ impl Popup {
                         SliderControl {
                             model,
                             focus_handle,
+                            trailing_task: None,
+                            pointer_x: 0.0,
                         },
                     );
                 }
@@ -976,6 +980,7 @@ impl Popup {
                     && control.model.identity == active_identity
                 {
                     control.model.cancel_drag();
+                    control.trailing_task = None;
                 }
             }
         }
@@ -1069,6 +1074,7 @@ impl Popup {
     fn reset_non_sensitive(&mut self) {
         for control in self.sliders.values_mut() {
             control.model.reset();
+            control.trailing_task = None;
         }
         self.active_slider = None;
         self.calendar = CalendarState::from_local_now();
@@ -1155,6 +1161,23 @@ impl Popup {
         Some((display, *min, *max))
     }
 
+    fn slider_write_action(
+        &self,
+        ix: usize,
+        identity: &SliderIdentity,
+        value: i32,
+    ) -> Option<Action> {
+        let control = self.sliders.get(&ix)?;
+        if &control.model.identity != identity {
+            return None;
+        }
+        let row = self.panel.rows.get(ix)?;
+        let Row::Slider { command, .. } = row else {
+            return None;
+        };
+        Some(Action::Send(command_with_value(command, value)))
+    }
+
     fn slider_is_active(&self, ix: usize, identity: &SliderIdentity) -> bool {
         active_drag_matches(self.active_slider.as_ref(), ix, identity)
             && self.sliders.get(&ix).is_some_and(|control| {
@@ -1167,6 +1190,8 @@ impl Popup {
         ix: usize,
         identity: &SliderIdentity,
         value: i32,
+        pointer_x: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self
@@ -1181,11 +1206,20 @@ impl Popup {
             && control.model.identity == old_identity
         {
             control.model.cancel_drag();
+            control.trailing_task = None;
         }
+        let mut write = SliderDragWrite::None;
         if let Some(control) = self.sliders.get_mut(&ix) {
-            control.model.begin_drag(value);
+            control.trailing_task = None;
+            control.pointer_x = pointer_x;
+            write = control.model.begin_drag_at(value, Instant::now());
             self.active_slider = Some((ix, identity.clone()));
             cx.notify();
+        }
+        if let SliderDragWrite::Send { value } = write
+            && let Some(action) = self.slider_write_action(ix, identity, value)
+        {
+            self.dispatch_action(action, pointer_x, window, cx);
         }
     }
 
@@ -1194,14 +1228,123 @@ impl Popup {
         ix: usize,
         identity: &SliderIdentity,
         value: i32,
+        pointer_x: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.slider_is_active(ix, identity) {
             return;
         }
-        if let Some(control) = self.sliders.get_mut(&ix) {
-            control.model.drag_to(value);
-            cx.notify();
+        let now = Instant::now();
+        let write = {
+            let Some(control) = self.sliders.get_mut(&ix) else {
+                return;
+            };
+            control.pointer_x = pointer_x;
+            control.model.drag_to_at(value, now)
+        };
+        self.sync_slider_trailing_task(ix, identity, window, cx);
+        if let SliderDragWrite::Send { value } = write
+            && let Some(action) = self.slider_write_action(ix, identity, value)
+        {
+            self.dispatch_action(action, pointer_x, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn sync_slider_trailing_task(
+        &mut self,
+        ix: usize,
+        identity: &SliderIdentity,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (desired, epoch) = {
+            let Some(control) = self.sliders.get_mut(&ix) else {
+                return;
+            };
+            if &control.model.identity != identity {
+                return;
+            }
+            let desired = control.model.trailing_deadline();
+            let same = match (&control.trailing_task, desired) {
+                (Some((stored, _)), Some(desired)) => *stored == desired,
+                (None, None) => true,
+                _ => false,
+            };
+            if same {
+                return;
+            }
+            control.trailing_task = None;
+            (desired, control.model.drag_epoch())
+        };
+        let Some(due) = desired else {
+            return;
+        };
+        let delay = due.saturating_duration_since(Instant::now());
+        let timer = cx.background_executor().timer(delay);
+        let captured_identity = identity.clone();
+        let task = cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.flush_slider_trailing(ix, &captured_identity, epoch, due, window, cx);
+            });
+        });
+        if let Some(control) = self.sliders.get_mut(&ix)
+            && control.model.identity == *identity
+            && control.model.drag_epoch() == epoch
+            && control.model.trailing_deadline() == Some(due)
+        {
+            control.trailing_task = Some((due, task));
+        }
+    }
+
+    fn flush_slider_trailing(
+        &mut self,
+        ix: usize,
+        identity: &SliderIdentity,
+        epoch: u64,
+        due: Instant,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.slider_is_active(ix, identity) {
+            if let Some(control) = self.sliders.get_mut(&ix)
+                && control.model.identity == *identity
+                && control.model.drag_epoch() == epoch
+            {
+                control.trailing_task = None;
+            }
+            return;
+        }
+        let (write, pointer_x) = {
+            let Some(control) = self.sliders.get_mut(&ix) else {
+                return;
+            };
+            if control.model.identity != *identity
+                || control.model.drag_epoch() != epoch
+                || control.model.trailing_deadline() != Some(due)
+            {
+                return;
+            }
+            if matches!(&control.trailing_task, Some((stored, _)) if *stored == due) {
+                control.trailing_task = None;
+            }
+            let write = control.model.flush_trailing_at(Instant::now());
+            let pointer_x = control.pointer_x;
+            (write, pointer_x)
+        };
+        match write {
+            SliderDragWrite::Send { value } => {
+                if let Some(action) = self.slider_write_action(ix, identity, value) {
+                    self.dispatch_action(action, pointer_x, window, cx);
+                }
+                cx.notify();
+            }
+            SliderDragWrite::Deferred { .. } => {
+                self.sync_slider_trailing_task(ix, identity, window, cx);
+            }
+            SliderDragWrite::None => {}
         }
     }
 
@@ -1209,18 +1352,36 @@ impl Popup {
         &mut self,
         ix: usize,
         identity: &SliderIdentity,
+        value: i32,
         now: Instant,
         cx: &mut Context<Self>,
-    ) -> Option<(i32, Instant)> {
+    ) -> Option<SliderRelease> {
         if !self.slider_is_active(ix, identity) {
             return None;
         }
         self.active_slider = None;
         let control = self.sliders.get_mut(&ix)?;
-        let value = control.model.finish_drag_at(now)?;
-        let deadline = control.model.pending_deadline()?;
+        control.trailing_task = None;
+        let release = control.model.finish_drag_at_value(value, now)?;
         cx.notify();
-        Some((value, deadline))
+        Some(release)
+    }
+
+    fn dispatch_slider_release(
+        &mut self,
+        ix: usize,
+        identity: &SliderIdentity,
+        release: SliderRelease,
+        pointer_x: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if release.dispatch
+            && let Some(action) = self.slider_write_action(ix, identity, release.value)
+        {
+            self.dispatch_action(action, pointer_x, window, cx);
+        }
+        self.schedule_slider_expiry(ix, identity.clone(), release.deadline, cx);
     }
 
     fn slider_set_pending(
@@ -2117,7 +2278,6 @@ impl Popup {
 
         let slider_entity = cx.entity();
         let canvas_identity = identity.clone();
-        let canvas_command = command.clone();
         let wrapper_handle = focus_handle.clone();
         let canvas = canvas(
             |bounds: Bounds<gpui::Pixels>, window, _cx| {
@@ -2206,35 +2366,34 @@ impl Popup {
                         {
                             return;
                         }
-                        let value =
-                            value_from_x(f32::from(event.position.x), left, width, min, max);
+                        let x = f32::from(event.position.x);
+                        let value = value_from_x(x, left, width, min, max);
                         window.focus(&handle, cx);
                         entity.update(cx, |this, cx| {
-                            this.slider_begin_drag(row_ix, &identity, value, cx);
+                            this.slider_begin_drag(row_ix, &identity, value, x, window, cx);
                         });
                     });
                 }
                 {
                     let entity = slider_entity.clone();
                     let identity = canvas_identity.clone();
-                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _window, cx| {
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
                         if !phase.bubble() || !event.dragging() {
                             return;
                         }
+                        let x = f32::from(event.position.x);
+                        let value = value_from_x(x, left, width, min, max);
                         entity.update(cx, |this, cx| {
                             if !this.slider_is_active(row_ix, &identity) {
                                 return;
                             }
-                            let value =
-                                value_from_x(f32::from(event.position.x), left, width, min, max);
-                            this.slider_drag_to(row_ix, &identity, value, cx);
+                            this.slider_drag_to(row_ix, &identity, value, x, window, cx);
                         });
                     });
                 }
                 {
                     let entity = slider_entity.clone();
                     let identity = canvas_identity.clone();
-                    let command = canvas_command.clone();
                     window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
                         if !phase.bubble() || event.button != MouseButton::Left {
                             return;
@@ -2243,15 +2402,16 @@ impl Popup {
                             return;
                         }
                         let now = Instant::now();
-                        let entry = entity.update(cx, |this, cx| {
-                            this.slider_finish_drag_at(row_ix, &identity, now, cx)
+                        let x = f32::from(event.position.x);
+                        let value = value_from_x(x, left, width, min, max);
+                        let release = entity.update(cx, |this, cx| {
+                            this.slider_finish_drag_at(row_ix, &identity, value, now, cx)
                         });
-                        if let Some((value, deadline)) = entry {
-                            let command = command_with_value(&command, value);
-                            let x = f32::from(event.position.x);
+                        if let Some(release) = release {
                             entity.update(cx, |this, cx| {
-                                this.dispatch_action(Action::Send(command), x, window, cx);
-                                this.schedule_slider_expiry(row_ix, identity.clone(), deadline, cx);
+                                this.dispatch_slider_release(
+                                    row_ix, &identity, release, x, window, cx,
+                                );
                             });
                         }
                     });

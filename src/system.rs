@@ -200,6 +200,39 @@ fn step_brightness(current: u32, delta: i32) -> u32 {
     next.clamp(1, 100) as u32
 }
 
+/// Only slider writes (absolute percentage "set" commands) are coalescible.
+fn is_absolute_brightness_set(command: &Command) -> bool {
+    command.service == Service::System
+        && matches!(command.verb.as_str(), "brightness" | "backlight")
+        && command.target == "set"
+}
+
+/// Replace `command` with the newest already-queued consecutive absolute
+/// brightness set command. Stop at the first non-matching command and return
+/// it separately so the caller can process it next without reordering. The
+/// scan is synchronous and bounded by the queue length at entry.
+fn coalesce_queued_brightness(
+    mut command: Command,
+    receiver: &mut mpsc::Receiver<Command>,
+) -> (Command, Option<Command>) {
+    if !is_absolute_brightness_set(&command) {
+        return (command, None);
+    }
+    let queued = receiver.len();
+    let mut deferred = None;
+    for _ in 0..queued {
+        match receiver.try_recv() {
+            Ok(next) if is_absolute_brightness_set(&next) => command = next,
+            Ok(next) => {
+                deferred = Some(next);
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+    (command, deferred)
+}
+
 fn brightness_target(command: &Command, current: u32) -> Option<u32> {
     match command.target.as_str() {
         "set" | "absolute" => Some(clamp_brightness_value(command.value)),
@@ -1367,11 +1400,7 @@ fn profile_icon_name(profile: &str) -> Option<&'static str> {
 
 fn profile_text_glyph(cfg: &Config, active: Option<&str>) -> Option<String> {
     match active {
-        Some(profile) => cfg
-            .icons
-            .get(&format!("profile.{profile}"))
-            .or_else(|| cfg.icons.get("profile"))
-            .cloned(),
+        Some(profile) => cfg.icons.get(&format!("profile.{profile}")).cloned(),
         None => cfg.icons.get("profile").cloned(),
     }
 }
@@ -2445,6 +2474,7 @@ async fn run_engine_loop(
 
     let mut watch_settings = true;
     let mut watch_events = true;
+    let mut deferred_command: Option<Command> = None;
 
     loop {
         enum LoopEvent {
@@ -2458,30 +2488,34 @@ async fn run_engine_loop(
             None,
         }
 
-        let event = tokio::select! {
-            changed = ctx.settings.changed(), if watch_settings => {
-                match changed {
-                    Ok(()) => LoopEvent::SettingsChanged,
-                    Err(_) => {
-                        watch_settings = false;
-                        LoopEvent::None
+        let event = if let Some(command) = deferred_command.take() {
+            LoopEvent::Command(Some(command))
+        } else {
+            tokio::select! {
+                changed = ctx.settings.changed(), if watch_settings => {
+                    match changed {
+                        Ok(()) => LoopEvent::SettingsChanged,
+                        Err(_) => {
+                            watch_settings = false;
+                            LoopEvent::None
+                        }
                     }
                 }
-            }
-            command = ctx.commands.recv() => LoopEvent::Command(command),
-            bus_event = event_rx.recv(), if watch_events => {
-                match bus_event {
-                    Some(event) => LoopEvent::Bus(Some(event)),
-                    None => {
-                        watch_events = false;
-                        LoopEvent::None
+                command = ctx.commands.recv() => LoopEvent::Command(command),
+                bus_event = event_rx.recv(), if watch_events => {
+                    match bus_event {
+                        Some(event) => LoopEvent::Bus(Some(event)),
+                        None => {
+                            watch_events = false;
+                            LoopEvent::None
+                        }
                     }
                 }
+                _ = sleep_until(timers.clock) => LoopEvent::ClockTick,
+                _ = sleep_until(timers.cpu) => LoopEvent::CpuTick,
+                _ = sleep_until(timers.brightness) => LoopEvent::BrightnessTick,
+                _ = sleep_until(timers.battery) => LoopEvent::BatteryTick,
             }
-            _ = sleep_until(timers.clock) => LoopEvent::ClockTick,
-            _ = sleep_until(timers.cpu) => LoopEvent::CpuTick,
-            _ = sleep_until(timers.brightness) => LoopEvent::BrightnessTick,
-            _ = sleep_until(timers.battery) => LoopEvent::BatteryTick,
         };
 
         match event {
@@ -2515,6 +2549,8 @@ async fn run_engine_loop(
                     .await;
             }
             LoopEvent::Command(Some(command)) => {
+                let (command, deferred) = coalesce_queued_brightness(command, &mut ctx.commands);
+                deferred_command = deferred;
                 state
                     .handle_command(&command, &env, &bus, &mut timers)
                     .await;
@@ -3220,11 +3256,13 @@ mod tests {
             Some(0x334455)
         );
 
-        // Explicit custom text glyph overrides are preserved on the bar.
+        // Explicit custom text glyph overrides are preserved on the bar;
+        // the specific profile override wins over the generic fallback.
         let mut config = Config::default();
         config
             .icons
             .insert("profile.balanced".to_string(), "P".to_string());
+        config.icons.insert("profile".to_string(), "G".to_string());
         state.config = Arc::new(config);
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].text, "80% P");
@@ -3242,9 +3280,18 @@ mod tests {
             Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
         ));
 
+        // The generic fallback applies only when there is no active profile.
         let mut config = Config::default();
         config.icons.insert("profile".to_string(), "G".to_string());
         state.config = Arc::new(config);
+        state.profiles.active = Some("balanced".to_string());
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].text, "80%");
+        assert!(matches!(
+            view.items["power"][0].icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
+
         state.profiles.active = None;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].text, "80% G");
@@ -3717,6 +3764,31 @@ mod tests {
         (commands_tx, settings_tx, updates_rx, handle)
     }
 
+    fn start_engine_with_queued_commands(
+        env: EngineEnv,
+        queued: Vec<Command>,
+        settings: Settings,
+    ) -> (
+        mpsc::Sender<Command>,
+        watch::Sender<Settings>,
+        watch::Receiver<Arc<View>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (settings_tx, settings_rx) = watch::channel(settings);
+        let (updates_tx, updates_rx) = watch::channel(Arc::new(View::default()));
+        let (commands_tx, commands_rx) = mpsc::channel(64);
+        for command in queued {
+            commands_tx.try_send(command).expect("queue command");
+        }
+        let ctx = Context {
+            settings: settings_rx,
+            updates: updates_tx,
+            commands: commands_rx,
+        };
+        let handle = tokio::spawn(run_engine(ctx, env));
+        (commands_tx, settings_tx, updates_rx, handle)
+    }
+
     async fn wait_view(
         rx: &mut watch::Receiver<Arc<View>>,
         description: &str,
@@ -3856,6 +3928,146 @@ mod tests {
         assert_eq!(writes[1].percent, 70);
         assert_eq!(writes[1].units, 700);
 
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[test]
+    fn brightness_coalescing_boundaries_preserve_order_and_non_set_commands() {
+        let set = |value: i32| Command::new(Service::System, "brightness", "set").value(value);
+
+        // A queued burst of slider sets collapses to the newest command.
+        let (tx, mut rx) = mpsc::channel(16);
+        for value in [10, 20, 30, 40] {
+            tx.try_send(set(value)).unwrap();
+        }
+        let first = rx.try_recv().unwrap();
+        let (coalesced, deferred) = coalesce_queued_brightness(first, &mut rx);
+        assert_eq!(coalesced.value, 40);
+        assert!(deferred.is_none());
+        assert!(rx.try_recv().is_err());
+
+        // A non-matching command stops the burst and is kept for next iteration;
+        // later queued commands remain in order behind it.
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(set(10)).unwrap();
+        tx.try_send(set(20)).unwrap();
+        tx.try_send(Command::new(Service::System, "brightness", "step").value(5))
+            .unwrap();
+        tx.try_send(set(40)).unwrap();
+        let first = rx.try_recv().unwrap();
+        let (coalesced, deferred) = coalesce_queued_brightness(first, &mut rx);
+        assert_eq!(coalesced.value, 20);
+        let deferred = deferred.expect("step deferred");
+        assert_eq!(deferred.target, "step");
+        assert_eq!(deferred.value, 5);
+        assert_eq!(rx.try_recv().unwrap().value, 40);
+        // Deferred relative command is never coalesced even with queued sets.
+        let (tx, mut rx) = mpsc::channel(8);
+        tx.try_send(Command::new(Service::System, "brightness", "step").value(5))
+            .unwrap();
+        tx.try_send(set(99)).unwrap();
+        let first = rx.try_recv().unwrap();
+        let (coalesced, deferred) = coalesce_queued_brightness(first, &mut rx);
+        assert_eq!(coalesced.target, "step");
+        assert!(deferred.is_none());
+        assert_eq!(rx.try_recv().unwrap().value, 99);
+
+        // Other services and non-brightness barriers break the coalescing run.
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(set(10)).unwrap();
+        tx.try_send(Command::new(Service::Audio, "brightness", "set").value(20))
+            .unwrap();
+        tx.try_send(Command::new(Service::System, "clock", "toggle-date"))
+            .unwrap();
+        let first = rx.try_recv().unwrap();
+        let (coalesced, deferred) = coalesce_queued_brightness(first, &mut rx);
+        assert_eq!(coalesced.value, 10);
+        let deferred = deferred.expect("barrier deferred");
+        assert_eq!(deferred.service, Service::Audio);
+        assert_eq!(rx.try_recv().unwrap().verb, "clock");
+
+        // Relative step first does not look ahead or drain queued sets.
+        let (tx, mut rx) = mpsc::channel(16);
+        tx.try_send(Command::new(Service::System, "brightness", "step").value(5))
+            .unwrap();
+        tx.try_send(set(20)).unwrap();
+        let first = rx.try_recv().unwrap();
+        let (coalesced, deferred) = coalesce_queued_brightness(first, &mut rx);
+        assert_eq!(coalesced.target, "step");
+        assert!(deferred.is_none());
+        assert_eq!(rx.try_recv().unwrap().value, 20);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn queued_slider_sets_coalesce_to_newest_brightness_write() {
+        let test = TestEnv::new();
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        let set = |value: i32| Command::new(Service::System, "brightness", "set").value(value);
+        let (commands, _settings, _updates, handle) = start_engine_with_queued_commands(
+            test.env.clone(),
+            vec![set(10), set(20), set(30), set(40)],
+            Settings::default(),
+        );
+        let writes = wait_brightness_writes(&test, 1).await;
+        assert_eq!(writes.len(), 1);
+        assert_eq!(writes[0].percent, 40);
+        assert_eq!(writes[0].units, 40);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(test.brightness_writes.lock().unwrap().len(), 1);
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn brightness_burst_boundary_preserves_step_and_later_set_order() {
+        let test = TestEnv::new();
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        let (commands, _settings, _updates, handle) = start_engine_with_queued_commands(
+            test.env.clone(),
+            vec![
+                Command::new(Service::System, "brightness", "set").value(10),
+                Command::new(Service::System, "brightness", "set").value(20),
+                Command::new(Service::System, "brightness", "step").value(5),
+                Command::new(Service::System, "brightness", "set").value(40),
+            ],
+            Settings::default(),
+        );
+        let writes = wait_brightness_writes(&test, 3).await;
+        assert_eq!(
+            writes.iter().map(|write| write.percent).collect::<Vec<_>>(),
+            vec![20, 55, 40]
+        );
+        assert_eq!(
+            writes.iter().map(|write| write.units).collect::<Vec<_>>(),
+            vec![20, 55, 40]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(test.brightness_writes.lock().unwrap().len(), 3);
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relative_step_first_is_not_coalesced_and_later_set_burst_is() {
+        let test = TestEnv::new();
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        let (commands, _settings, _updates, handle) = start_engine_with_queued_commands(
+            test.env.clone(),
+            vec![
+                Command::new(Service::System, "brightness", "step").value(5),
+                Command::new(Service::System, "brightness", "set").value(10),
+                Command::new(Service::System, "brightness", "set").value(20),
+            ],
+            Settings::default(),
+        );
+        let writes = wait_brightness_writes(&test, 2).await;
+        assert_eq!(
+            writes.iter().map(|write| write.percent).collect::<Vec<_>>(),
+            vec![55, 20]
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(test.brightness_writes.lock().unwrap().len(), 2);
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
