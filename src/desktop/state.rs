@@ -6,11 +6,18 @@ use niri_ipc::{Cast, CastTarget, Event, Workspace};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ClientResize {
+    pub id: u64,
+    pub before: i32,
+    pub after: i32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoKind {
     Split,
     // A fixed-width split needs the original client geometry. Output
     // proportions account for gaps and cannot reconstruct that geometry.
-    SplitRight { client_widths: [(u64, i32); 2] },
+    SplitRight { client_widths: [ClientResize; 2] },
     Move,
 }
 
@@ -294,6 +301,15 @@ impl NiriState {
 
     pub fn undo_record_valid(&self, record: &UndoRecord, windows: &Windows) -> bool {
         if !plan::grouping_preserved(&record.before, &record.after) {
+            return false;
+        }
+        if let UndoKind::SplitRight { client_widths } = record.kind
+            && client_widths.iter().any(|r| {
+                windows
+                    .get(&r.id)
+                    .is_none_or(|w| w.layout.window_size.0 != r.after)
+            })
+        {
             return false;
         }
         let ids: Vec<u64> = record.after.workspaces.keys().copied().collect();

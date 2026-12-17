@@ -11,7 +11,7 @@
 
 use super::ipc::Client;
 use super::plan::{self, LayoutSnap, Outputs, Windows, Workspaces};
-use super::state::{NiriState, UndoKind, UndoRecord};
+use super::state::{ClientResize, NiriState, UndoKind, UndoRecord};
 use crate::model::{Command, Service};
 use niri_ipc::{Action, ConfiguredMode, SizeChange, WorkspaceReferenceArg};
 
@@ -168,6 +168,33 @@ fn share_matches(actual: f64, expected: f64) -> bool {
     (actual - expected).abs() <= plan::WIDTH_TOLERANCE
 }
 
+// Proportions are rounded by the compositor. A fixed request is already
+// an integer in client pixels, so even a nearby old width is not an ACK.
+#[derive(Clone, Copy)]
+enum Width {
+    Client(i32),
+    Share(f64),
+}
+
+impl Width {
+    fn matches(self, windows: &Windows, state: &NiriState, id: u64) -> bool {
+        match self {
+            Self::Client(px) => windows
+                .get(&id)
+                .is_some_and(|w| w.layout.window_size.0 == px),
+            Self::Share(share) => window_width_share(windows, state, id)
+                .is_some_and(|actual| share_matches(actual, share)),
+        }
+    }
+
+    fn change(self) -> SizeChange {
+        match self {
+            Self::Client(px) => SizeChange::SetFixed(px),
+            Self::Share(share) => SizeChange::SetProportion((share * 100.0).clamp(1.0, 100.0)),
+        }
+    }
+}
+
 enum SettleOutcome {
     Verified(Windows),
     Timeout,
@@ -179,7 +206,7 @@ async fn wait_split_widths_settled(
     client: &Client,
     state: &NiriState,
     expected_epoch: u64,
-    target_share: f64,
+    targets: [Width; 2],
     workspace_id: u64,
     expected_columns: &[(usize, Vec<u64>)],
     expected_focus: Option<u64>,
@@ -212,11 +239,9 @@ async fn wait_split_widths_settled(
         ) {
             return SettleOutcome::Conflict;
         }
-        let focused_settled = window_width_share(&windows, state, focused_id)
-            .is_some_and(|share| share_matches(share, target_share));
-        let chosen_settled = window_width_share(&windows, state, chosen_id)
-            .is_some_and(|share| share_matches(share, target_share));
-        if focused_settled && chosen_settled {
+        if targets[0].matches(&windows, state, focused_id)
+            && targets[1].matches(&windows, state, chosen_id)
+        {
             return SettleOutcome::Verified(windows);
         }
         if started.elapsed() >= WIDTH_SETTLE_TIMEOUT {
@@ -232,7 +257,7 @@ async fn wait_undo_widths_settled(
     expected_epoch: u64,
     before: &LayoutSnap,
     expected_focus: Option<u64>,
-    width_restores: &[(u64, f64)],
+    width_restores: &[(u64, Width)],
 ) -> SettleOutcome {
     let started = Instant::now();
     loop {
@@ -249,17 +274,14 @@ async fn wait_undo_widths_settled(
             return SettleOutcome::Conflict;
         }
         let mut all_matched = true;
-        for (window_id, expected_share) in width_restores {
+        for (window_id, target) in width_restores {
             let Some(window) = windows.get(window_id) else {
                 return SettleOutcome::Conflict;
             };
             if plan::tiled_pos(window).is_none() {
                 return SettleOutcome::Conflict;
             }
-            let Some(actual) = window_width_share(&windows, state, *window_id) else {
-                return SettleOutcome::Conflict;
-            };
-            if !share_matches(actual, *expected_share) {
+            if !target.matches(&windows, state, *window_id) {
                 all_matched = false;
                 break;
             }
@@ -975,28 +997,33 @@ async fn execute_split(
     if focused_id == chosen_id {
         return;
     }
-    let Some(initial_focused_share) = window_width_share(&initial, state, focused_id) else {
-        return;
-    };
-    let Some(initial_chosen_share) = window_width_share(&initial, state, chosen_id) else {
-        return;
-    };
     let before = plan::layout_snap(&initial, &state.workspaces, &state.outputs, &[workspace_id]);
-    // A fixed width names the client area. Size both tiles from the original
-    // focused tile, subtracting each client's own Niri decorations.
-    let half_width = initial[&focused_id].layout.tile_size.0 / 2.0;
-    let undo_kind = if kind == SplitKind::Right {
-        UndoKind::SplitRight {
-            client_widths: [focused_id, chosen_id]
-                .map(|id| (id, initial[&id].layout.window_size.0)),
-        }
+    let ids = [focused_id, chosen_id];
+    let (undo_kind, baselines, targets) = if kind == SplitKind::Right {
+        // Niri sets client width. Divide the focused tile, then subtract
+        // each client's own decoration width from its half.
+        let half = initial[&focused_id].layout.tile_size.0 / 2.0;
+        let client_widths = ids.map(|id| {
+            let layout = &initial[&id].layout;
+            let before = layout.window_size.0;
+            let decoration = (layout.tile_size.0 - f64::from(before)).max(0.0);
+            let after = (half - decoration).round().max(1.0) as i32;
+            ClientResize { id, before, after }
+        });
+        (
+            UndoKind::SplitRight { client_widths },
+            client_widths.map(|r| Width::Client(r.before)),
+            client_widths.map(|r| Width::Client(r.after)),
+        )
     } else {
-        UndoKind::Split
-    };
-    let target_share = if kind == SplitKind::Right {
-        initial_focused_share / 2.0
-    } else {
-        0.5
+        let [Some(a), Some(b)] = ids.map(|id| window_width_share(&initial, state, id)) else {
+            return;
+        };
+        (
+            UndoKind::Split,
+            [Width::Share(a), Width::Share(b)],
+            [Width::Share(0.5); 2],
+        )
     };
     let mut current = initial;
     if current
@@ -1178,7 +1205,7 @@ async fn execute_split(
         .await;
         return;
     }
-    for id in [focused_id, chosen_id] {
+    for (index, id) in ids.into_iter().enumerate() {
         latest = match fresh_windows(client).await {
             Ok(windows) => windows,
             Err(_) => return,
@@ -1197,15 +1224,7 @@ async fn execute_split(
         ) {
             return;
         }
-        let initial_share = if id == focused_id {
-            initial_focused_share
-        } else {
-            initial_chosen_share
-        };
-        let Some(current_share) = window_width_share(&latest, state, id) else {
-            return;
-        };
-        if !share_matches(current_share, initial_share) {
+        if !baselines[index].matches(&latest, state, id) {
             if let Some(owned) = owned_focus {
                 let _ = restore_split_owned_focus(
                     client,
@@ -1224,13 +1243,7 @@ async fn execute_split(
             }
             return;
         }
-        let change = if kind == SplitKind::Right {
-            let layout = &latest[&id].layout;
-            let decoration = (layout.tile_size.0 - f64::from(layout.window_size.0)).max(0.0);
-            SizeChange::SetFixed((half_width - decoration).round().max(1.0) as i32)
-        } else {
-            SizeChange::SetProportion(50.0)
-        };
+        let change = targets[index].change();
         if client
             .action(Action::SetWindowWidth {
                 id: Some(id),
@@ -1262,7 +1275,7 @@ async fn execute_split(
         client,
         state,
         state.epoch,
-        target_share,
+        targets,
         workspace_id,
         &expected_columns,
         expected_focus,
@@ -1345,10 +1358,8 @@ async fn execute_split(
     ) {
         return;
     }
-    if !window_width_share(&final_windows, state, focused_id)
-        .is_some_and(|share| share_matches(share, target_share))
-        || !window_width_share(&final_windows, state, chosen_id)
-            .is_some_and(|share| share_matches(share, target_share))
+    if !targets[0].matches(&final_windows, state, focused_id)
+        || !targets[1].matches(&final_windows, state, chosen_id)
     {
         return;
     }
@@ -1873,29 +1884,33 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
         return;
     }
     state.undo = None;
-    let width_restores = match record.kind {
+    let width_restores: Vec<(u64, Width)> = match record.kind {
         UndoKind::Move => Vec::new(),
-        UndoKind::Split | UndoKind::SplitRight { .. } => {
-            let tolerance = if record.kind == UndoKind::Split {
-                plan::WIDTH_TOLERANCE
-            } else {
-                0.0
-            };
-            plan::changed_width_restores(
-                &record.before,
-                &record.after,
-                &record.affected_ids,
-                tolerance,
-            )
+        UndoKind::Split => {
+            plan::changed_width_restores(&record.before, &record.after, &record.affected_ids)
+                .into_iter()
+                .map(|(id, share)| (id, Width::Share(share)))
+                .collect()
         }
+        UndoKind::SplitRight { client_widths } => client_widths
+            .into_iter()
+            .filter(|r| r.before != r.after)
+            .map(|r| (r.id, Width::Client(r.before)))
+            .collect(),
     };
     let initial_focus = plan::focused_window_id(&windows);
-    let mut initial_widths: BTreeMap<u64, f64> = BTreeMap::new();
-    for (window_id, _) in &width_restores {
-        let Some(share) = window_width_share(&windows, state, *window_id) else {
-            return;
+    let mut initial_widths = BTreeMap::new();
+    for &(id, width) in &width_restores {
+        let current = match width {
+            Width::Client(_) => Width::Client(windows[&id].layout.window_size.0),
+            Width::Share(_) => {
+                let Some(share) = window_width_share(&windows, state, id) else {
+                    return;
+                };
+                Width::Share(share)
+            }
         };
-        initial_widths.insert(*window_id, share);
+        initial_widths.insert(id, current);
     }
     let mut latest = windows;
     let mut last_owned_focus: Option<u64> = None;
@@ -1966,7 +1981,7 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
         return;
     }
     let expected_undo_focus = last_owned_focus.or(initial_focus);
-    for (window_id, share) in &width_restores {
+    for (window_id, width) in &width_restores {
         latest = match fresh_windows(client).await {
             Ok(windows) => windows,
             Err(_) => return,
@@ -1983,13 +1998,7 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
         if plan::tiled_pos(window).is_none() {
             return;
         }
-        let Some(current_share) = window_width_share(&latest, state, *window_id) else {
-            return;
-        };
-        let Some(initial_share) = initial_widths.get(window_id).copied() else {
-            return;
-        };
-        if !share_matches(current_share, initial_share) {
+        if !initial_widths[window_id].matches(&latest, state, *window_id) {
             if let Some(owned) = last_owned_focus {
                 let _ =
                     restore_undo_owned_focus(client, owned, record.before.focus, &record.before)
@@ -1997,16 +2006,7 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
             }
             return;
         }
-        let change = match record.kind {
-            UndoKind::SplitRight { client_widths } => {
-                let Some((_, width)) = client_widths.into_iter().find(|(id, _)| id == window_id)
-                else {
-                    return;
-                };
-                SizeChange::SetFixed(width)
-            }
-            _ => SizeChange::SetProportion((*share * 100.0).clamp(1.0, 100.0)),
-        };
+        let change = width.change();
         if client
             .action(Action::SetWindowWidth {
                 id: Some(*window_id),

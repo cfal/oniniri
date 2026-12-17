@@ -1736,6 +1736,42 @@ async fn glyph_split_uses_focused_width_and_places_partner_after_anchor_from_eit
 }
 
 #[tokio::test]
+async fn glyph_split_waits_for_exact_nearby_client_widths_on_split_and_undo() {
+    for partner in [2, 3] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3]]);
+        model.set_focus(Some(1));
+        model.set_width(1, 0.4);
+        // 208 and 200 both fall within the legacy 1% screen tolerance.
+        model.set_width(partner, 0.208);
+        model.delay_width_apply_reads = 2;
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut cmd = desktop_cmd("split-right", &partner.to_string());
+        cmd.input = "1".into();
+        exec::handle_command(&path, &mut state, cmd).await;
+        {
+            let model = shared.lock().unwrap();
+            assert!(model.pending_widths.is_empty());
+            assert_eq!(model.widths[&partner], 0.2);
+            assert_eq!(state.windows[&partner].layout.window_size.0, 200);
+            assert!(state.undo_valid());
+            let mut stale = state.windows.clone();
+            stale.get_mut(&partner).unwrap().layout.window_size.0 = 208;
+            assert!(!state.undo_record_valid(state.undo.as_ref().unwrap(), &stale));
+        }
+        exec::handle_command(&path, &mut state, desktop_cmd("undo", "")).await;
+        let model = shared.lock().unwrap();
+        assert!(model.pending_widths.is_empty());
+        assert_eq!(model.widths[&1], 0.4);
+        assert_eq!(model.widths[&partner], 0.208);
+        assert_eq!(state.windows[&partner].layout.window_size.0, 208);
+        assert_eq!(model.focused, Some(1));
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn rejected_glyph_move_restores_anchor_without_resizing_or_consuming() {
     for verb in ["split-right", "split-below"] {
         let mut model = LayoutModel::new();

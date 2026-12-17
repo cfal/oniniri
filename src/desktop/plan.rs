@@ -231,7 +231,6 @@ pub fn changed_width_restores(
     before: &LayoutSnap,
     after: &LayoutSnap,
     affected_ids: &[u64],
-    tolerance: f64,
 ) -> Vec<(u64, f64)> {
     let affected: BTreeSet<u64> = affected_ids.iter().copied().collect();
     let mut restores = Vec::new();
@@ -254,7 +253,7 @@ pub fn changed_width_restores(
                 continue;
             };
             let changed = match after_col.width {
-                Some(after_share) => (share - after_share).abs() > tolerance,
+                Some(after_share) => (share - after_share).abs() > WIDTH_TOLERANCE,
                 None => true,
             };
             if changed && let Some(id) = before_col.members.first() {
@@ -779,14 +778,14 @@ mod tests {
         windows.get_mut(&1).unwrap().layout.tile_size.0 = 500.0;
         let after = layout_snap(&windows, &workspaces, &outputs, &[10]);
         assert_eq!(
-            changed_width_restores(&before, &after, &[1], WIDTH_TOLERANCE),
+            changed_width_restores(&before, &after, &[1]),
             vec![(1, 1.0)]
         );
         // An unrelated column's concurrent resize is not restored.
         windows.get_mut(&2).unwrap().layout.tile_size.0 = 250.0;
         let after_unrelated = layout_snap(&windows, &workspaces, &outputs, &[10]);
         assert_eq!(
-            changed_width_restores(&before, &after_unrelated, &[1], WIDTH_TOLERANCE),
+            changed_width_restores(&before, &after_unrelated, &[1]),
             vec![(1, 1.0)]
         );
         // Pure order change records no width restores.
@@ -794,7 +793,7 @@ mod tests {
         windows.get_mut(&1).unwrap().layout.pos_in_scrolling_layout = Some((2, 1));
         windows.get_mut(&2).unwrap().layout.pos_in_scrolling_layout = Some((1, 1));
         let snap_b = layout_snap(&windows, &workspaces, &outputs, &[10]);
-        assert!(changed_width_restores(&snap_a, &snap_b, &[1, 2], WIDTH_TOLERANCE).is_empty());
+        assert!(changed_width_restores(&snap_a, &snap_b, &[1, 2]).is_empty());
     }
 
     #[test]
