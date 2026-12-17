@@ -37,7 +37,7 @@ Keep our titled, equal-width buttons and module-specific panels. Skip executable
 <──────────── flexible width ────────────>  <──────────────────── measured right-hand modules ────────────────────────────────>
 ```
 
-Use 30 logical pixels of reserved height, top edge, bottom layer, no keyboard focus. Fullscreen may cover the bar. Test the laptop's 2880 × 1800 panel at 160% (1800 × 1125 logical). Use Noto Sans at 14 px, 16 px window icons, 7 px horizontal padding and zero gaps. Keep the first button flush with the edge, including its background. The active button has a `#171b22` background, white text and a 3 px yellow top edge. Paint the edge over the background so icons and titles stay aligned. Start from the current dark module colors and black clock.
+Use 30 logical pixels of reserved height, top edge, bottom layer, no keyboard focus. Fullscreen may cover the bar. Test the laptop's 2880 × 1800 panel at 160% (1800 × 1125 logical). Use Noto Sans at 14 px, 16 px window icons, 7 px horizontal padding and zero gaps. Keep the first button flush with the edge, including its background. The active button has a `#171b22` background, white text and a 2 px yellow top edge. Paint the edge over the background so icons and titles stay aligned. Start from the current dark module colors and black clock.
 
 Measure the right side first. Split the remainder evenly among window buttons, distributing rounding error across boundaries. Truncate titles and reveal the full title on hover. Below 80 px per button, reserve scroll controls and show a scrollable slice. Keep the hit targets and the painted bounds identical. With extremely little space, collapse low-priority status modules into an overflow menu before hiding the active task or clock.
 

@@ -58,7 +58,7 @@ const ACTIVE_BG: u32 = 0x171b22;
 const HOVER_BG: u32 = 0x1c2430;
 const ACCENT: u32 = 0x63e1a2;
 const FOCUS_STRIPE: u32 = 0xf6c85f;
-const FOCUS_STRIPE_HEIGHT: f32 = 3.0;
+const FOCUS_STRIPE_HEIGHT: f32 = 2.0;
 const TEXT: u32 = 0xf5f7fa;
 const TEXT_DIM: u32 = 0xc8d0db;
 const URGENT_TEXT: u32 = 0xff7b72;
@@ -2058,12 +2058,12 @@ impl Render for Strip {
                     .items_center()
                     .justify_center()
                     .overflow_hidden()
-                    .bg(rgb(ACCENT))
-                    .text_color(rgb(BAR_BG))
+                    .bg(rgb(0x414a56))
+                    .text_color(rgb(TEXT))
                     .font_family(FONT_FAMILY)
                     .text_size(px(16.0))
                     .when(hover_enabled, |glyph| {
-                        glyph.hover(|style| style.bg(rgb(0x7bf0b6)))
+                        glyph.hover(|style| style.bg(rgb(0x545e6b)))
                     })
                     .child("◫"),
             );

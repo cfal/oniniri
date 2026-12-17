@@ -271,13 +271,17 @@ def yellow(x, y):
 active, hover = map(int, sys.argv[1:])
 for i in range(3):
     for x in (600*i + 2, 600*i + 300, 600*i + 597):
-        if yellow(x, 1) != (i == active) or yellow(x, 4):
+        if any(yellow(x, y) != (i == active) for y in (0, 1)) or yellow(x, 2):
             sys.exit(1)
-# The middle and the other inactive button must match again after exit.
+# Hovering a task reveals the gray split button. Hovering the button
+# itself lightens it. Both the fill and the glyph must clear on exit.
 other = 1500 if active == 0 else 300
-fill = pixel(800, 15) != pixel(other, 15)
-glyph = pixel(1180, 15)[1] > 120
-sys.exit(0 if fill == glyph == bool(hover) else 1)
+idle = pixel(other, 15)
+fill = pixel(800, 15) != idle
+expected = [idle, (65, 74, 86), (84, 94, 107)][hover]
+sample = pixel(1180, 5)
+matches = all(abs(a - b) <= 5 for a, b in zip(sample, expected))
+sys.exit(0 if fill == bool(hover) and matches else 1)
 ' "$1" "$2"
 }
 wlrctl pointer move -4000 -4000
@@ -286,8 +290,11 @@ wait_for strip_matches 0 0
 for pass in 1 2; do
     wlrctl pointer move 0 -60
     wait_for strip_matches 0 1
+    wlrctl pointer move 238 0
+    wait_for strip_matches 0 2
     wlrctl pointer move 0 60
     wait_for strip_matches 0 0
+    wlrctl pointer move -238 0
 done
 niri msg action focus-window --id "$browser"
 wait_for strip_matches 2 0
@@ -304,7 +311,7 @@ import sys
 s = sys.stdin.buffer
 assert s.readline().strip() == b"P6"
 assert s.readline().split() == [b"100", b"18"] and s.readline().strip() == b"255"
-row = s.read()[600:900]
+row = s.read()[300:600]
 sys.exit(0 if row[15*3+2] > 190 and row[80*3] > 200 else 1)
 '
 }
