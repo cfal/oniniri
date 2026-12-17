@@ -59,6 +59,7 @@ pub(super) struct Window {
     pub urgent: bool,
     pub fullscreen: bool,
     pub resize: ResizeAxes,
+    pub group: Option<u64>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -147,6 +148,7 @@ impl Node {
         layout: &mut Layout,
         workspace: u64,
         floating: bool,
+        group: Option<u64>,
         mut resize: ResizeAxes,
     ) {
         let floating = floating || self.kind == "floating_con";
@@ -185,18 +187,27 @@ impl Node {
                 } else {
                     resize
                 },
+                group: if floating { None } else { group },
             });
             return;
         }
+        let group = if !floating
+            && matches!(self.layout.as_deref(), Some("tabbed" | "stacked"))
+            && self.nodes.len() > 1
+        {
+            Some(self.id)
+        } else {
+            group
+        };
         if self.nodes.len() > 1 {
             resize.width |= self.layout.as_deref() == Some("splith");
             resize.height |= self.layout.as_deref() == Some("splitv");
         }
         for child in &self.nodes {
-            child.append_windows(layout, workspace, floating, resize);
+            child.append_windows(layout, workspace, floating, group, resize);
         }
         for child in &self.floating_nodes {
-            child.append_windows(layout, workspace, true, resize);
+            child.append_windows(layout, workspace, true, None, resize);
         }
     }
 }
@@ -240,7 +251,7 @@ impl Layout {
                     name: workspace.clone(),
                     rect: ws.rect,
                 });
-                ws.append_windows(&mut layout, ws.id, false, ResizeAxes::default());
+                ws.append_windows(&mut layout, ws.id, false, None, ResizeAxes::default());
             }
         }
         // Focus history selects a leaf when navigating to a workspace. Only
@@ -311,5 +322,56 @@ mod tests {
         assert!(layout.on_screen(layout.window(6).unwrap()));
         assert!(!layout.on_screen(layout.window(10).unwrap()));
         assert!(layout.window(10).unwrap().fullscreen);
+    }
+
+    #[test]
+    fn windows_record_nearest_multi_child_group_container_id() {
+        let rect = json!({"x":0,"y":0,"width":1920,"height":1080});
+        let win = |id: u64| json!({"type":"con","id":id,"rect":rect,"app_id":format!("app{id}")});
+        let tree = json!({"type":"root","id":1,"rect":rect,"nodes":[
+            {"type":"output","id":2,"name":"DP-1","rect":rect,"nodes":[
+                {"type":"workspace","id":4,"name":"dev","rect":rect,"layout":"tabbed","nodes":[
+                    {"type":"con","id":5,"rect":rect,"layout":"splith","nodes":[win(6),win(7)]},
+                    {"type":"con","id":8,"rect":rect,"layout":"stacked","nodes":[
+                        win(9),
+                        {"type":"con","id":10,"rect":rect,"layout":"tabbed","nodes":[win(11),win(12)]},
+                        {"type":"con","id":13,"rect":rect,"layout":"tabbed","nodes":[win(14)]}
+                    ]},
+                    win(15)
+                ],"floating_nodes":[
+                    {"type":"floating_con","id":16,"rect":rect,"layout":"tabbed","nodes":[win(17),win(18)]},
+                    {"type":"floating_con","id":19,"rect":rect,"app_id":"app19"}
+                ]},
+                {"type":"workspace","id":20,"name":"plain","rect":rect,"layout":"splith","nodes":[
+                    win(21),
+                    {"type":"con","id":22,"rect":rect,"layout":"stacked","nodes":[win(23),win(24)]}
+                ]}
+            ]}
+        ]});
+        let outputs = json!([{"name":"DP-1","rect":rect,"active":true,"focused":true,"current_workspace":"dev"}]);
+        let layout = Layout::parse(tree, outputs).unwrap();
+        let groups: Vec<(u64, Option<u64>)> = layout
+            .windows
+            .iter()
+            .map(|window| (window.id, window.group))
+            .collect();
+        assert_eq!(
+            groups,
+            [
+                (6, Some(4)),
+                (7, Some(4)),
+                (9, Some(8)),
+                (11, Some(10)),
+                (12, Some(10)),
+                (14, Some(8)),
+                (15, Some(4)),
+                (17, None),
+                (18, None),
+                (19, None),
+                (21, None),
+                (23, Some(22)),
+                (24, Some(22)),
+            ]
+        );
     }
 }

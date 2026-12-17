@@ -38,6 +38,7 @@ wait_for() {
     return 1
 }
 printf 'output * mode 1440x900\nfocus_follows_mouse no\ndefault_border pixel 0\n' >sway.conf
+printf 'bindsym Mod4+w layout tabbed\nbindsym Mod4+e layout toggle split\n' >>sway.conf
 sway -c "$PWD/sway.conf" >sway.log 2>&1 &
 pid=$!
 export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$PWD/sway-ipc.$UID.$pid.sock
@@ -250,6 +251,32 @@ wtype -k Escape
 popup_gone() { popup_painted 1420 58 absent && popup_painted 1420 270 absent; }
 wait_for popup_gone
 echo 'Quick Settings retained keyboard focus after growing'
+# Two tasks on this workspace. Badges share a background distinct from
+# the title text and icon. Sample both starts, allowing for the chooser.
+group_badges() {
+    grim -s 1 -g '0,0 1800x30' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"1800", b"30"] and s.readline().strip() == b"255"
+pixels = s.read()
+assert len(pixels) == 1800*30*3
+for left, right in [(27,42), (840,940)]:
+    count = sum(all(abs(a-b)<8 for a,b in zip(pixels[i:i+3],(56,72,91)))
+                for y in range(8,22) for x in range(left,right) for i in [3*(1800*y+x)])
+    if (count >= 60) != (sys.argv[1] == "shown"):
+        sys.exit(1)
+' "$1"
+}
+wait_for group_badges hidden
+wtype -M logo -k w -m logo
+wait_for group_badges shown
+click 1100
+wait_for focus "$h"
+wait_for group_badges shown
+wtype -M logo -k e -m logo
+wait_for group_badges hidden
+echo 'Group numbers appeared on both tabs, survived focus and cleared on split'
 "$app" ctl quit
 wait "$bar"
 wait_for tree "any(..|objects; .id?==$a and .rect.y==0)"

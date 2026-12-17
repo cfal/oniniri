@@ -109,6 +109,7 @@ fn task_from_window(window: &Window, focused: Option<u64>) -> Task {
         urgent: window.urgent,
         casting: false,
         floating: window.floating,
+        group: window.group,
     }
 }
 
@@ -973,6 +974,35 @@ mod tests {
         let disabled_layout = self::layout(vec![disabled], vec![], vec![], None);
         let view = build(&disabled_layout, &settings(None, &[]), 5, 3);
         assert!(view.screens[0].rates.is_empty());
+    }
+
+    #[test]
+    fn tasks_preserve_raw_group_ids_without_reordering() {
+        let ws_rect = rect(0, 30, 1920, 1050);
+        let mut outer = window(1, "Outer", 1, ws_rect);
+        outer.group = Some(40);
+        let mut nested = window(2, "Nested", 1, ws_rect);
+        nested.group = Some(50);
+        let mut sibling = window(3, "Sibling", 1, ws_rect);
+        sibling.group = Some(40);
+        let mut floating = window(4, "Float", 1, ws_rect);
+        floating.floating = true;
+        let layout = layout(
+            vec![output("DP-1", rect(0, 0, 1920, 1080), true, Some("1"))],
+            vec![workspace(1, "1", "DP-1", ws_rect)],
+            vec![outer, nested, sibling, floating],
+            Some(1),
+        );
+        let view = build(&layout, &settings(None, &[]), 1, 1);
+        let groups: Vec<_> = view.screens[0]
+            .tasks
+            .iter()
+            .map(|task| (task.id, task.group))
+            .collect();
+        assert_eq!(
+            groups,
+            [(1, Some(40)), (2, Some(50)), (3, Some(40)), (4, None)]
+        );
     }
 
     #[test]

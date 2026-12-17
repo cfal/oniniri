@@ -33,6 +33,7 @@ use gpui::{
     MouseUpEvent, Render, ScrollDelta, ScrollEvent, SharedString, Task as GpuiTask, TextRun,
     Window, canvas, div, px, rgb, rgba,
 };
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -59,6 +60,9 @@ const HOVER_BG: u32 = 0x1c2430;
 const ACCENT: u32 = 0x63e1a2;
 const FOCUS_STRIPE: u32 = 0xf6c85f;
 const FOCUS_STRIPE_HEIGHT: f32 = 2.0;
+const GROUP_BG: u32 = 0x38485b;
+const GROUP_TEXT: u32 = 0xe2eaf5;
+const GROUP_HEIGHT: f32 = 14.0;
 const TEXT: u32 = 0xf5f7fa;
 const TEXT_DIM: u32 = 0xc8d0db;
 const URGENT_TEXT: u32 = 0xff7b72;
@@ -691,8 +695,53 @@ fn wheel_scroll_delta(delta: ScrollDelta) -> f32 {
     -signed
 }
 
+struct GroupBadge {
+    text: SharedString,
+    width: f32,
+}
+
+// Number groups in task order, independent of backend IDs and of which
+// buttons are currently scrolled into view. A lone visible member needs no badge.
+fn group_badges(tasks: &[Task]) -> HashMap<u64, GroupBadge> {
+    let mut counts = HashMap::<u64, usize>::new();
+    for id in tasks.iter().filter_map(|task| task.group) {
+        *counts.entry(id).or_default() += 1;
+    }
+    let mut badges = HashMap::new();
+    for id in tasks.iter().filter_map(|task| task.group) {
+        if counts[&id] > 1 {
+            let next = badges.len() + 1;
+            badges.entry(id).or_insert_with(|| {
+                let text = next.to_string();
+                GroupBadge {
+                    width: 8.0 + 7.0 * text.len() as f32,
+                    text: text.into(),
+                }
+            });
+        }
+    }
+    badges
+}
+
+impl GroupBadge {
+    fn element(&self) -> gpui::Div {
+        div()
+            .flex_none()
+            .w(px(self.width))
+            .h(px(GROUP_HEIGHT))
+            .rounded(px(4.0))
+            .bg(rgb(GROUP_BG))
+            .text_color(rgb(GROUP_TEXT))
+            .text_size(px(11.))
+            .line_height(px(GROUP_HEIGHT))
+            .text_center()
+            .child(self.text.clone())
+    }
+}
+
 struct StripModel {
     screen: Screen,
+    badges: HashMap<u64, GroupBadge>,
     config: Arc<Config>,
     origin_x: f32,
     origin_y: f32,
@@ -720,6 +769,7 @@ impl StripModel {
         let focus_revision = screen.focus_revision;
         let height = config.bar.height as f32;
         Self {
+            badges: group_badges(&screen.tasks),
             screen,
             config,
             origin_x: 0.0,
@@ -882,6 +932,9 @@ impl StripModel {
                 effects.cancel_feedback = true;
             }
             effects.changed = true;
+        }
+        if changed {
+            self.badges = group_badges(&screen.tasks);
         }
         self.screen = screen;
         self.config = config;
@@ -1589,7 +1642,12 @@ impl Strip {
                     return None;
                 }
                 let text_width = measure_text_width(window, &label);
-                let available_text = slot.width - PADDING_X * 2.0 - ICON_SIZE - ICON_GAP;
+                let badge_width = task
+                    .group
+                    .and_then(|id| self.model.badges.get(&id))
+                    .map_or(0.0, |badge| badge.width + ICON_GAP);
+                let available_text =
+                    slot.width - PADDING_X * 2.0 - ICON_SIZE - ICON_GAP - badge_width;
                 (text_width > available_text.max(0.0) + 0.5).then(|| task.title.clone())
             }
             Hit::Workspace => {
@@ -1943,6 +2001,7 @@ impl Render for Strip {
             let urgent = task.urgent && !focused;
             let label = sanitize_label(&task.title);
             let icon_data = Icon::Name(task.app_id.clone());
+            let badge = task.group.and_then(|id| self.model.badges.get(&id));
             let icon_element = (self.icons)(&icon_data, ICON_SIZE, cx);
             let text_color = if focused {
                 TEXT
@@ -2008,6 +2067,7 @@ impl Render for Strip {
                         .justify_center()
                         .child(icon_element),
                 )
+                .when_some(badge, |button, group| button.child(group.element()))
                 .child(
                     div()
                         .flex_1()
@@ -2312,6 +2372,48 @@ mod tests {
         let mut model = StripModel::new(screen(tasks), Arc::new(Config::default()));
         model.set_bounds(0.0, 0.0, width, 30.0);
         model
+    }
+
+    #[test]
+    fn group_numbers_follow_visible_task_order_and_skip_singletons() {
+        let mut tasks: Vec<_> = [None, Some(9), Some(72), Some(3), Some(3), Some(72)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, group)| Task {
+                group,
+                ..task(i as u64 + 1, "Editor", i == 2)
+            })
+            .collect();
+        let mut model = model_with(tasks.clone(), 160.0);
+        assert_eq!(model.badges.len(), 2);
+        assert_eq!(&*model.badges[&72].text, "1");
+        assert_eq!(&*model.badges[&3].text, "2");
+        // Changing focus or scrolling to the other end does not renumber.
+        tasks[2].focused = false;
+        tasks[4].focused = true;
+        model.sync(screen(tasks.clone()), model.config.clone());
+        model.scroll = 240.;
+        assert_eq!(&*model.badges[&3].text, "2");
+        tasks.pop();
+        model.sync(screen(tasks), model.config.clone());
+        assert_eq!(model.badges.len(), 1);
+        assert_eq!(&*model.badges[&3].text, "1");
+    }
+
+    #[test]
+    fn group_badges_fit_double_digits_and_do_not_change_hit_targets() {
+        let plain: Vec<_> = (1..=20).map(|id| task(id, "Title", id == 1)).collect();
+        let mut model = model_with(plain.clone(), 1800.);
+        let before = model.layout();
+        assert!(model.badges.is_empty());
+        let mut grouped = plain;
+        for (index, task) in grouped.iter_mut().enumerate() {
+            task.group = Some((index / 2) as u64);
+        }
+        model.sync(screen(grouped), model.config.clone());
+        assert_eq!(&*model.badges[&9].text, "10");
+        assert!(model.badges[&9].width > model.badges[&0].width);
+        assert_eq!(model.layout().buttons, before.buttons);
     }
 
     fn screen_with_epoch(tasks: Vec<Task>, epoch: u64) -> Screen {

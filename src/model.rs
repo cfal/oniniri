@@ -201,6 +201,9 @@ pub struct Task {
     pub title: String,
     pub app_id: String,
     pub workspace: u64,
+    /// Opaque group identity within this screen's active workspace. The strip
+    /// assigns display numbers after hidden windows have been filtered out.
+    pub group: Option<u64>,
     pub actions: TaskActions,
     pub focused: bool,
     pub urgent: bool,

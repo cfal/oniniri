@@ -201,6 +201,11 @@ fn task_from_window(
         title: truncate(window.title.as_deref().unwrap_or(""), 512),
         app_id: truncate(window.app_id.as_deref().unwrap_or(""), 256),
         workspace: workspace_id,
+        group: if stacked {
+            plan::tiled_pos(window).map(|(column, _)| column as u64)
+        } else {
+            None
+        },
         actions: TaskActions {
             cycle: !window.is_floating,
             maximize: true,
@@ -2296,6 +2301,10 @@ mod tests {
         let view = build_view_for_panel(&state, &hidden, Some("window-3"));
         let tasks = &view.screens[0].tasks;
         assert_eq!(tasks.len(), 2);
+        // The strip can hide a singleton badge without losing the layout
+        // restriction imposed by the hidden sibling.
+        assert_eq!(tasks[0].group, Some(1));
+        assert_eq!(tasks[1].group, None);
         assert!(
             tasks
                 .iter()
@@ -2446,7 +2455,7 @@ mod tests {
             view.screens[0]
                 .tasks
                 .iter()
-                .all(|task| task.actions.split == SplitSupport::Stacked)
+                .all(|task| task.actions.split == SplitSupport::Stacked && task.group == Some(1))
         );
         assert_eq!(view.screens[0].global_focus, Some(1));
         assert!(!view.panels["window-1"].rows.is_empty());

@@ -45,6 +45,10 @@ Oniniri reads `SWAYSOCK` from Sway and `NIRI_SOCKET` from Niri. If both are set 
 
 On Sway, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. Clicking a focused tile cycles through half width, one third and fullscreen when the layout permits. Fullscreen covers the bar. Use Sway's default Super+F to leave fullscreen or run `oniniri ctl cycle-width` to return to half width. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
 
+### Window groups
+
+Buttons with the same small number belong to the same group. Sway reports tabbed and stacked groups. Niri reports columns containing multiple windows. Numbering starts at 1 in button order on each workspace. A group needs at least two visible buttons to get a number. The yellow edge marks the focused window.
+
 ### Using the Niri strip
 
 | Gesture | Result |

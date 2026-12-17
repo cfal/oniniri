@@ -360,6 +360,7 @@ mod tests {
         Window {
             id,
             workspace,
+            group: None,
             title: String::new(),
             app_id: String::new(),
             rect: rect(width, height),
