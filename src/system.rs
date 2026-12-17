@@ -1802,7 +1802,7 @@ fn power_item(state: &EngineState) -> Item {
                     .map(format_remaining)
                     .unwrap_or_else(|| "\u{2014}".to_string())
             } else {
-                format!("{}%", reading.percent)
+                reading.percent.to_string()
             };
             item.text = match &text_glyph {
                 Some(glyph) => format!("{value} {glyph}"),
@@ -3201,8 +3201,8 @@ mod tests {
         });
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         let item = &view.items["power"][0];
-        // Percentage first, then the shared symbolic profile icon (no font glyph).
-        assert_eq!(item.text, "80%");
+        // Numeric percentage first, then the shared symbolic profile icon (no font glyph).
+        assert_eq!(item.text, "80");
         assert!(matches!(
             item.icon.as_ref(),
             Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
@@ -3235,6 +3235,12 @@ mod tests {
             view.items["power"][0].icon.as_ref(),
             Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
         ));
+        state.battery.as_mut().unwrap().seconds = None;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].text, "\u{2014}");
+        assert_eq!(view.items["power"][0].detail, "80% \u{b7} Balanced");
+        assert!(view.items["power"][0].tooltip.contains("Battery 80%"));
+        state.battery.as_mut().unwrap().seconds = Some(5400);
         state.battery_show_time = false;
         state.profiles.active = None;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
@@ -3326,7 +3332,7 @@ mod tests {
         state.battery = Some(pending);
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].indicator, None);
-        assert!(view.items["power"][0].text.starts_with("80%"));
+        assert_eq!(view.items["power"][0].text, "80");
         assert!(view.items["power"][0].tooltip.contains("Not charging"));
         assert!(!view.items["power"][0].tooltip.contains("until full"));
     }
@@ -3363,7 +3369,7 @@ mod tests {
             });
             let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
             let item = &view.items["power"][0];
-            assert_eq!(item.text, "80%");
+            assert_eq!(item.text, "80");
             assert!(matches!(
                 item.icon.as_ref(),
                 Some(Icon::Name(name)) if name == icon
@@ -3423,7 +3429,7 @@ mod tests {
         config.icons.insert("profile".to_string(), "G".to_string());
         state.config = Arc::new(config);
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["power"][0].text, "80% P");
+        assert_eq!(view.items["power"][0].text, "80 P");
         assert!(view.items["power"][0].icon.is_none());
         let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
             panic!("profile buttons");
@@ -3444,7 +3450,7 @@ mod tests {
         state.config = Arc::new(config);
         state.profiles.active = Some("balanced".to_string());
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["power"][0].text, "80%");
+        assert_eq!(view.items["power"][0].text, "80");
         assert!(matches!(
             view.items["power"][0].icon.as_ref(),
             Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
@@ -3452,7 +3458,7 @@ mod tests {
 
         state.profiles.active = None;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["power"][0].text, "80% G");
+        assert_eq!(view.items["power"][0].text, "80 G");
         assert!(view.items["power"][0].icon.is_none());
     }
 
@@ -4660,7 +4666,7 @@ mod tests {
         wait_view(&mut updates, "initial battery", |v| {
             v.items
                 .get("power")
-                .is_some_and(|items| items[0].text.starts_with("80%"))
+                .is_some_and(|items| items[0].text == "80")
         })
         .await;
 
@@ -4688,7 +4694,7 @@ mod tests {
         let view = wait_view(&mut updates, "resumed state", |v| {
             v.items
                 .get("power")
-                .is_some_and(|items| items[0].text.starts_with("55%"))
+                .is_some_and(|items| items[0].text == "55")
                 && v.items
                     .get("brightness")
                     .is_some_and(|items| items[0].text.starts_with("70"))
@@ -4933,7 +4939,7 @@ mod tests {
                 .is_some_and(|items| items[0].text.starts_with("50"))
                 && v.items
                     .get("power")
-                    .is_some_and(|items| items[0].text.starts_with("80%"))
+                    .is_some_and(|items| items[0].text == "80")
                 && v.items.get("power").is_some_and(|items| {
                     matches!(
                         items[0].icon.as_ref(),
@@ -5068,7 +5074,7 @@ mod tests {
         wait_view(&mut updates, "power baseline", |v| {
             v.items
                 .get("power")
-                .is_some_and(|items| items[0].text.starts_with("80%"))
+                .is_some_and(|items| items[0].text == "80")
                 && v.panels.get("power").is_some_and(|p| {
                     panel_has_text(p, "Temperature: 45")
                         && panel_has_text(p, "Load average: 0.42 / 0.31 / 0.25")
@@ -5132,7 +5138,7 @@ mod tests {
         wait_view(&mut updates, "power module active", |v| {
             v.items
                 .get("power")
-                .is_some_and(|items| items[0].text.starts_with("80%"))
+                .is_some_and(|items| items[0].text == "80")
                 && v.items.get("power").is_some_and(|items| {
                     matches!(
                         items[0].icon.as_ref(),

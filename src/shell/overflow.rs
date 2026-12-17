@@ -411,7 +411,7 @@ mod tests {
             "power".into(),
             vec![Item {
                 id: "power".into(),
-                text: "85%".into(),
+                text: "85".into(),
                 indicator: Some(Indicator::On),
                 ..Default::default()
             }],
@@ -459,10 +459,10 @@ mod tests {
         // Speed uses a fixed module width and never measures its changing text.
         assert_eq!(entries[2].width, SPEED_MODULE_WIDTH);
         assert!(!fonts.iter().any(|(text, _)| text == "1K" || text == "2K"));
-        // Power: 3 chars text + 14px padding + 4px gap + 7px indicator dot.
+        // Power uses two digits, padding and the charging indicator.
         assert_eq!(
             entries[3].width,
-            3.0 * 7.0 + 14.0 + INDICATOR_GAP_PX + INDICATOR_DOT_PX
+            2.0 * 7.0 + 14.0 + INDICATOR_GAP_PX + INDICATOR_DOT_PX
         );
     }
 
@@ -554,12 +554,12 @@ mod tests {
     fn power_indicator_dot_is_measured_only_when_on() {
         let base = Item {
             id: "power".into(),
-            text: "85%".into(),
+            text: "85".into(),
             ..Default::default()
         };
         let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
         let without = item_width("power", &base, BAR_FONT_PX, &mut measure);
-        assert_eq!(without, 3.0 * 7.0 + 14.0);
+        assert_eq!(without, 2.0 * 7.0 + 14.0);
 
         for indicator in [Indicator::Off, Indicator::Unknown] {
             let mut item = base.clone();
@@ -584,7 +584,7 @@ mod tests {
     fn power_icon_and_charging_gap_match_bar_measurements() {
         let item = Item {
             id: "power".into(),
-            text: "80%".into(),
+            text: "80".into(),
             icon: Some(crate::model::Icon::Name(
                 "power-profile-balanced-symbolic".into(),
             )),
@@ -593,7 +593,7 @@ mod tests {
         };
         let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
         let width = item_width("power", &item, BAR_FONT_PX, &mut measure);
-        assert_eq!(width, 3.0 * 7.0 + 4.0 + 13.0 + 14.0 + 6.0 + 7.0);
+        assert_eq!(width, 2.0 * 7.0 + 4.0 + 13.0 + 14.0 + 6.0 + 7.0);
         assert_eq!(module_icon_width("power"), 13.0);
         assert_eq!(INDICATOR_GAP_PX, 6.0);
 
