@@ -1,0 +1,35 @@
+[package]
+name = "oniniri"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "A column-aware GPUI bar and control panels for Niri"
+
+[dependencies]
+anyhow = "1"
+async-channel = "2"
+chrono = "0.4"
+futures = "0.3"
+gpui = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+gpui_platform = { version = "=0.3.0", default-features = false, features = ["wayland"] }
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+niri-ipc = "=26.4.0"
+notify = "8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = {version = "1", features = ["full"]}
+toml = "0.9"
+zbus = { version = "5.12", default-features = false, features = ["tokio", "blocking-api"] }
+wayland-client = "0.31"
+raw-window-handle = "0.6"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+lto = "thin"

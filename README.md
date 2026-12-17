@@ -1,0 +1,96 @@
+# Oniniri
+
+Oniniri is a top bar and Quick Settings for Niri. Window buttons follow the column order on each monitor. You can use the bar to pair two windows, rearrange columns, or stack windows without entering Overview. One GPUI application shares device state and a tray host across monitors.
+
+## Build and try it
+
+The target environment is Fedora 45 with Niri 26.04, a Wayland session, Vulkan, and a session D-Bus. The repository pins Rust 1.100.0, GPUI 0.3.0 and the Niri IPC crate. Build with Rustup, a C toolchain, pkg-config and the Wayland and xkbcommon development files. Noto Sans, Font Awesome and a desktop icon theme provide the default typography and symbols.
+
+```sh
+cargo +1.100.0 build --release --locked
+./target/release/oniniri check
+./target/release/oniniri --no-tray
+```
+
+Run the last command from a Niri terminal. **The preview adds a second bar** if Waybar is running. It reserves space until you exit it. The flag keeps the existing tray owner in charge, even across configuration reloads. Device controls still operate real devices. The build and preview leave your login startup, keyboard bindings and desktop configuration files alone.
+
+From a second terminal in this checkout, try the calendar and then close the preview.
+
+```sh
+./target/release/oniniri ctl panel calendar
+./target/release/oniniri ctl quit
+```
+
+### Trial with application icons
+
+Run without `--no-tray` for a replacement session. The tray needs the `org.kde.StatusNotifierWatcher` name on the session bus. If another watcher owns it, Oniniri reports a conflict and leaves the owner running.
+
+If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for the trial. For a temporary handoff, quit the preview, stop the existing Waybar process, verify that the watcher name is free, then run `./target/release/oniniri` in the foreground. Check the network menu, Bluetooth and the tray icons of your running apps. To roll back, quit Oniniri and run `niri msg action spawn -- waybar`. Check the tray again. With the original startup entry intact, a fresh Niri login starts Waybar. Leave autostart alone until real applets, idle lock, suspend, hotplug and power use have been checked.
+
+## Using the strip
+
+| Gesture | Result |
+| --- | --- |
+| Click a window | Focus it. Clicking the focused task cycles maximized, half, third, then maximized. |
+| Hover another tiled window and click its **◫** | Pair it with the focused window at 50/50 and keep the original focus. The target covers the last 24 logical pixels of the button. |
+| Drag to the left or right third of a button | Move the column before or after the destination, including its stacked siblings. |
+| Drag to the middle third | Stack at the destination. Use the window menu to detach a member. |
+| Double-click, middle-click, right-click | Maximize or restore, request close, or open a compact menu of available window actions. Close is at the bottom. |
+| Wheel over overflowing tasks | Scroll without changing focus. Hover a truncated title for the full text. |
+
+The split control works on two single-window tiled columns on the same workspace. Shift+click uses the same command when a modifier event is available. Niri can withhold keyboard modifiers from an unfocused layer. The **◫** control works while the editor retains keyboard focus. Floating windows sit at the end of the list and stay out of column calculations. The dedicated F1 Ghostty and Xwayland Video Bridge are hidden.
+
+If F1 opens before any other window, the first workspace can end up named `terminal`. Normal apps there still get buttons. When Ghostty has focus, the bar keeps the usual workspace's buttons in view if it has any. Use the workspace chooser to reach apps sharing Ghostty's workspace.
+
+Undo applies to the most recent supported layout change while the resulting layout still matches. A multi-step operation can stop partway through if another application closes or focus moves. Niri does not provide atomic layout transactions. Check the current arrangement before retrying.
+
+## Controls
+
+Click a module again or press Escape to dismiss its panel. Right-click Bluetooth for Quick Settings. A green radio indicator means enabled, gray means off, and a question mark means the state is unknown. The connection itself is shown separately.
+
+| Module | Controls |
+| --- | --- |
+| Eye | Toggle idle inhibition. Keep swayidle and its before-sleep lock hook running. |
+| Sound | Open output and microphone controls. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
+| Network | Click for Wi-Fi, right-click for mobile data and saved profiles. Hover for signal details. |
+| Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
+| Processor | Show per-core usage, temperature and load averages. |
+| Brightness | Use − and + for 20-point steps, or scroll for smaller steps. Reads on resume never set a level. |
+| Tray | Use application menus, including the NetworkManager applet. |
+| Power profile, Hz, battery | Open power controls, cycle supported refresh rates at the current resolution, or toggle remaining battery time. Right-click the rate to see display choices. |
+| Clock, throughput | Click the clock for a calendar or right-click for the date. The fixed-width speed display shows download above upload. Hover for individual interface rates. |
+
+Audio uses `pactl` against PipeWire's PulseAudio interface. Networking uses NetworkManager, ModemManager and BlueZ. Power controls use UPower, power profiles and logind. Some actions require your existing authorization agent. For GNOME Sound Settings the bar can use the existing `~/.config/waybar/open-sound-settings.sh` helper. Without it, the bar launches GNOME Settings directly.
+
+## Configuration and commands
+
+Without a configuration file the bar uses its defaults. [Example configuration](examples/config.toml) shows the module order, colors and laptop interface list. Change the interfaces to match `ip link` on another computer. Oniniri watches `$XDG_CONFIG_HOME/oniniri/config.toml`, normally `~/.config/oniniri/config.toml`. A bad edit shows a diagnostic and keeps the last working configuration. Run `oniniri check` to validate a file without starting the UI.
+
+Use the following commands with the compiled binary. An accepted command is queued for the running session. Its result is reflected in the desktop or the panel. The control socket lives under the user runtime directory and accepts a fixed set of operations.
+
+```sh
+./target/release/oniniri ctl split next
+./target/release/oniniri ctl split previous
+./target/release/oniniri ctl split 42     # use a window ID from niri msg windows
+./target/release/oniniri ctl undo
+./target/release/oniniri ctl cycle-width
+./target/release/oniniri ctl overview
+./target/release/oniniri ctl scratchpad
+./target/release/oniniri ctl panel main
+```
+
+Other panel names are `audio`, `wifi`, `mobile`, `bluetooth`, `cpu`, `brightness`, `power` and `calendar`. Existing F1–F5 shortcuts work independently of the bar.
+
+## Tests and limits
+
+```sh
+cargo +1.100.0 fmt --all -- --check
+cargo +1.100.0 test --locked
+cargo +1.100.0 clippy --locked --all-targets -- -D warnings
+cargo +1.100.0 build --locked
+tests/nested.sh target/debug/oniniri
+```
+
+The nested test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
+
+GPUI passes file drags to the bar but filters out link-only drags on Wayland. The strip currently handles one drag on one output at a time. The [design](DESIGN.md) describes later work on group selection, cross-monitor drags, timed display-profile rollback and additional scratchpads. The nested test cannot establish physical battery life, refresh-rate behavior, mobile coverage or actual suspend and lock behavior.

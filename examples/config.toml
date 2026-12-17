@@ -1,0 +1,27 @@
+# Place at ~/.config/oniniri/config.toml. All fields are optional.
+# Use exact application IDs from niri msg windows.
+hidden_apps = []
+
+[bar]
+height = 30
+button_min_width = 80
+right = [
+  "idle", "sound", "network", "bluetooth", "cpu", "brightness",
+  "tray", "profile", "refresh_rate", "battery", "clock", "speed",
+]
+
+[speed]
+# Count physical links once. Omit the VPN tunnel to avoid double counting.
+interval_seconds = 5
+interfaces = [
+  "wlp0s20f3", "ppp0", "wwp0s20f0u5u3i1",
+  "enp0s20f0u1", "enp0s20f0u1u4", "enp0s20f0u1u3u2",
+]
+
+[colors]
+clock = 0x000000
+cpu = 0x214f37
+battery = 0x353a41
+
+[icons]
+# "org.example.Editor" = "accessories-text-editor"

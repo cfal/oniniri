@@ -1,0 +1,401 @@
+#!/usr/bin/env bash
+# Run with the path to a compiled Oniniri binary. No commands are sent to an
+# inherited compositor, system bus, audio server or session bus.
+set -euo pipefail
+app=$(realpath "${1:-target/debug/oniniri}")
+test -x "$app"
+for cmd in niri sway swaymsg dbus-run-session alacritty jq wlrctl wtype busctl grim cksum python3; do
+    command -v "$cmd" >/dev/null || { echo "Missing test dependency $cmd" >&2; exit 1; }
+done
+
+root=$(mktemp -d)
+trap 'if [[ -z ${KEEP_LOGS:-} ]]; then rm -rf "$root"; else echo "Test directory $root"; fi' EXIT
+cd "$root"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR=$root HOME=$root/home XDG_CONFIG_HOME=$root/config
+export XDG_CACHE_HOME=$root/cache XDG_DATA_HOME=$root/data XDG_STATE_HOME=$root/state
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$root/missing PULSE_SERVER=unix:$root/no-pulse
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+export LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=wayland
+mkdir -p "$HOME" config/oniniri
+# Use an empty activation directory. In particular, never start login services.
+/usr/bin/cat >private.conf <<'EOF'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>
+  </policy>
+</busconfig>
+EOF
+/usr/bin/cat >niri.kdl <<'EOF'
+hotkey-overlay { skip-at-startup; }
+layout { gaps 0; }
+animations { off; }
+gestures {
+    hot-corners { off; }
+}
+prefer-no-csd
+EOF
+echo 'output * mode 2880x1800' >sway.conf
+timeout 90 dbus-run-session --config-file="$root/private.conf" -- bash -seu -o pipefail -- "$app" <<'INNER'
+app=$1
+cleanup() {
+    jobs -pr | xargs -r kill 2>/dev/null || true
+    wait || true
+}
+trap cleanup EXIT
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND"; tail -n 8 app.log niri.log 2>/dev/null || true' ERR
+wait_for() {
+    for _ in {1..120}; do
+        if "$@"; then return 0; fi
+        sleep .05
+    done
+    echo "Timed out waiting for $*" >&2
+    return 1
+}
+sway --config "$PWD/sway.conf" >sway.log 2>&1 &
+outer=$!
+wait_for test -S wayland-1
+export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$PWD/sway-ipc.$UID.$outer.sock
+niri -c "$PWD/niri.kdl" >niri.log 2>&1 &
+nested=$!
+wait_for test -S wayland-2
+export WAYLAND_DISPLAY=wayland-2 NIRI_SOCKET=$PWD/niri.wayland-2.$nested.sock
+wait_for test -S "$NIRI_SOCKET"
+sleep .3
+swaymsg 'fullscreen enable' >/dev/null
+niri msg output winit scale 1.6
+windows() { niri msg -j windows | jq -e "$1" >/dev/null; }
+layers() { niri msg -j layers | jq -e "$1" >/dev/null; }
+overview_open() { niri msg -j overview-state | jq -e '.is_open' >/dev/null; }
+# These blank terminals leave no text below the bar. A header and a single
+# loading line fit above y=128. Look for ink in the actual body of the popup
+# and re-check that it is still mapped, including after its first focus event.
+popup_content() {
+    layers 'any(.[]; .namespace=="oniniri-popup")' || return 1
+    grim -s 1 -o winit -t ppm - | python3 -c '
+import sys
+stream = sys.stdin.buffer
+assert stream.readline().strip() == b"P6"
+w, h = map(int, stream.readline().split())
+assert (w, h) == (1800, 1125) and stream.readline().strip() == b"255"
+pixels = stream.read()
+assert len(pixels) == w * h * 3
+lines = (pixels[y*w*3:(y+1)*w*3:3] for y in range(128, 360))
+sys.exit(0 if sum(sum(red > 85 for red in row) > 6 for row in lines) >= 5 else 1)
+' || return 1
+    layers 'any(.[]; .namespace=="oniniri-popup")'
+}
+no_watcher() {
+    local owners
+    owners=$(busctl --user --no-pager list) || return 1
+    [[ "$owners" != *org.kde.StatusNotifierWatcher* ]]
+}
+open_window() {
+    alacritty --class "$1" --title "$1" -e sleep 85 >"$1.log" 2>&1 &
+    wait_for windows "any(.[]; .app_id==\"$1\" and .is_focused)"
+}
+# F1 can name the only empty workspace at login. Normal windows opened
+# there must still be available for the menu and split gestures below.
+niri msg action set-workspace-name terminal
+# A terminal title update while the context menu is open must not reset
+# keyboard selection. Leave the title dynamic for this window.
+WAYLAND_DEBUG=client alacritty --class Editor -e bash -c '
+    printf "\033]2;Editor\007"
+    until test -f "$HOME/rename"; do sleep .1; done
+    printf "\033]2;Renamed\007"
+    exec sleep 85
+' >Editor.log 2>&1 &
+wait_for windows 'any(.[]; .app_id=="Editor" and .title=="Editor" and .is_focused)'
+niri msg -j workspaces | jq -e 'any(.[]; .is_active and .name=="terminal" and .active_window_id!=null) and any(.[]; .name==null and .active_window_id==null)' >/dev/null
+before=$(niri msg -j focused-window | jq '.layout.tile_size[1]')
+# Record launcher invocations without starting a real pairing agent.
+mkdir bin
+printf '#!/bin/sh\necho opened >> "$HOME/blueman-launched"\n' >bin/blueman-manager
+chmod +x bin/blueman-manager
+export PATH="$PWD/bin:$PATH"
+"$app" check
+WAYLAND_DEBUG=client "$app" --no-tray >app.log 2>&1 &
+bar=$!
+wait_for layers 'length==1 and .[0].layer=="Bottom" and .[0].keyboard_interactivity=="None"'
+wait_for windows ".[0].layout.tile_size[1] == ($before - 30)"
+echo 'Bar reserves 30 logical pixels at 160%'
+if "$app" --no-tray >>duplicate.log 2>&1; then exit 1; fi
+no_watcher
+# Leaving the clock should dismiss its tooltip even after a repaint. A
+# quick pass over the clock must also cancel the pending 300 ms timer.
+niri msg action set-column-width 100%
+wait_for windows 'any(.[]; .app_id=="Editor" and (.layout.tile_size[0]-1800|fabs)<3)'
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1735 15
+wait_for layers 'any(.[]; .namespace=="oniniri-tooltip")'
+sleep .25
+tips_opened() { grep -c 'get_layer_surface(.*"oniniri-tooltip"' app.log; }
+shown=$(tips_opened)
+leave_bar() {
+    wlrctl pointer move 0 38
+    wait_for layers 'all(.[]; .namespace!="oniniri-tooltip")'
+    sleep .7
+    layers 'all(.[]; .namespace!="oniniri-tooltip")'
+    [[ $(tips_opened) == "$shown" ]]
+}
+leave_bar
+wlrctl pointer click
+wait_for grep -Eq 'wl_pointer#[0-9]+\.button\(.*272, 1\)' Editor.log
+wlrctl pointer move 0 -38
+sleep .08
+leave_bar
+wlrctl pointer move 0 -38
+wait_for layers 'any(.[]; .namespace=="oniniri-tooltip")'
+# The fixed-width speed module immediately to the right must replace
+# the clock tooltip and dismiss its own tooltip on exit too.
+shown=$(tips_opened)
+wlrctl pointer move 30 0
+new_tip() { [[ $(tips_opened) -gt "$shown" ]]; }
+wait_for new_tip
+wait_for layers 'any(.[]; .namespace=="oniniri-tooltip")'
+shown=$(tips_opened)
+leave_bar
+niri msg action set-column-width 50%
+wait_for windows 'any(.[]; .app_id=="Editor" and (.layout.tile_size[0]-900|fabs)<3)'
+echo 'Clock tooltip stayed dismissed after pointer exit and the window received the click'
+open_window Files
+open_window Browser
+ids=$(niri msg -j windows | jq 'map({key:.app_id,value:.id})|from_entries')
+editor=$(jq .Editor <<<"$ids")
+browser=$(jq .Browser <<<"$ids")
+niri msg action focus-window --id "$editor"
+sleep .2
+"$app" ctl split "$browser"
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and all(.[0:2][]; (.layout.tile_size[0]-900 | fabs)<3)'
+"$app" ctl undo
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[0].is_focused'
+for width in 600 1800 900; do
+    "$app" ctl cycle-width
+    wait_for windows "any(.[]; .is_focused and .id==$editor and (.layout.tile_size[0]-$width | fabs)<3)"
+done
+echo 'Split, undo and width cycle preserved original focus'
+"$app" ctl panel calendar
+wait_for layers 'any(.[]; .namespace=="oniniri-popup" and .layer=="Overlay")'
+wait_for popup_content
+"$app" ctl panel calendar
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1735 13
+sleep .3
+wlrctl pointer click
+wait_for popup_content
+wlrctl pointer click
+sleep .35
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+echo 'Pointer opens and dismisses the clock panel'
+for page in main wifi mobile bluetooth audio power brightness cpu; do
+    "$app" ctl panel "$page"
+    echo "Testing $page"
+    wait_for popup_content
+    wtype -k Escape
+    wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+done
+echo 'All settings pages rendered and dismissed'
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 100 15
+wlrctl pointer click right
+wait_for popup_content
+sleep .4
+popup_content
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+echo 'Window menu closed on Escape'
+niri msg action toggle-overview
+wait_for overview_open
+niri msg action toggle-overview
+niri msg action fullscreen-window
+wait_for windows 'any(.[]; .is_focused and .layout.tile_size[1]==1125)'
+niri msg action fullscreen-window
+wait_for windows "any(.[]; .is_focused and .layout.tile_size[1]==($before - 30))"
+echo 'Overview and fullscreen toggles passed'
+printf '[bar]\nright = ["idle"]\n' >config/oniniri/config.toml
+sleep .65
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1785 15
+wait_for layers 'any(.[]; .namespace=="oniniri-tooltip" and .keyboard_interactivity=="None")'
+wlrctl pointer click
+wait_for grep -q '\.create_inhibitor(' app.log
+wait_for layers 'all(.[]; .namespace!="oniniri-tooltip")'
+inhibitor=$(sed -nE 's/.*\.create_inhibitor\(new id (zwp_idle_inhibitor_v1#[0-9]+),.*/\1/p' app.log | tail -1)
+test -n "$inhibitor"
+sleep .25
+if grep -Fq "$inhibitor.destroy(" app.log; then
+    echo 'Idle inhibitor released before the module was removed' >&2
+    exit 1
+fi
+echo 'Idle inhibitor acquired on click'
+mark=$(wc -l <app.log)
+inhibitor_released() {
+    tail -n +"$((mark+1))" app.log | grep -F "$inhibitor.destroy(" >/dev/null
+}
+printf '[bar]\nheight = 40\nright = ["clock", "tray"]\n' >config/oniniri/config.toml
+wait_for windows ".[0].layout.tile_size[1] == ($before - 40)"
+no_watcher
+wait_for inhibitor_released
+echo 'Removing the eye released the idle inhibitor'
+echo 'invalid' >config/oniniri/config.toml
+sleep .5
+windows ".[0].layout.tile_size[1] == ($before - 40)"
+rm config/oniniri/config.toml
+wait_for windows ".[0].layout.tile_size[1] == ($before - 30)"
+echo 'Calendar toggle and last-good configuration passed'
+# A full-width strip gives deterministic hit targets independent of fonts.
+printf '[bar]\nright = []\n' >config/oniniri/config.toml
+niri msg action set-window-width --id "$editor" 40%
+niri msg action set-window-width --id "$browser" 60%
+original='sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[0].is_focused and ((.[0].layout.tile_size[0]-720|fabs)<3) and ((.[2].layout.tile_size[0]-1080|fabs)<3)'
+wait_for windows "$original"
+sleep .65
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1788 14
+sleep .38
+wlrctl pointer click
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and all(.[0:2][]; (.layout.tile_size[0]-900 | fabs)<3)'
+"$app" ctl undo
+wait_for windows "$original"
+echo 'Pointer split and undo passed'
+# Reverse the anchor. The left-hand partner moves toward Browser, the
+# focused right-hand window stays put, and the unrelated middle column
+# must still be present when the original widths and order are restored.
+niri msg action focus-window --id "$browser"
+wait_for windows "any(.[]; .id==$browser and .is_focused)"
+"$app" ctl split "$editor"
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Files","Editor","Browser"] and .[2].is_focused and all(.[1:3][]; (.layout.tile_size[0]-900 | fabs)<3)'
+"$app" ctl undo
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[2].is_focused and ((.[0].layout.tile_size[0]-720|fabs)<3) and ((.[2].layout.tile_size[0]-1080|fabs)<3)'
+echo 'Reverse split and undo retained right-hand focus'
+# The first enabled entry on Editor's context menu is Focus. Opening
+# the menu alone must not change the active window.
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 120 14
+wlrctl pointer click right
+wait_for popup_content
+sleep .3
+wtype -k Down
+touch "$HOME/rename"
+wait_for windows "any(.[]; .id==$editor and .title==\"Renamed\")"
+sleep .35
+wtype -k Return
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+wait_for windows "any(.[]; .id==$editor and .is_focused)"
+echo 'Window menu selection survived a title change between Down and Enter'
+# Also exercise the dedicated F1 workspace. A task menu takes keyboard
+# focus, but the strip must still show the apps on the ordinary workspace.
+niri msg action unset-workspace-name terminal
+niri msg action set-workspace-name --workspace 2 terminal
+niri msg action focus-workspace terminal
+open_window niri.f1.ghostty
+sleep .35
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 100 15
+wlrctl pointer click right
+wait_for popup_content
+sleep .4
+popup_content
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+wait_for windows 'any(.[]; .app_id=="niri.f1.ghostty" and .is_focused)'
+wlrctl pointer click
+wait_for windows "any(.[]; .id==$editor and .is_focused)"
+echo 'F1 preserved the ordinary task menu and click target across popup focus'
+# Exercise built-in panel tooltips separately from the bar's overlay layer.
+# Sample the band between the first row and the adapter status, under the
+# tooltip but outside the button's own hover highlight.
+printf '[bar]\nright = ["bluetooth"]\n' >config/oniniri/config.toml
+sleep .6
+wlrctl pointer move -4000 -4000
+"$app" ctl panel bluetooth
+wait_for layers 'any(.[]; .namespace=="oniniri-popup")'
+sleep .4
+tip_band() { grim -s 1 -g '1430,142 270x6' -t ppm - | cksum; }
+clear_band=$(tip_band)
+tip_painted() {
+    local current
+    current=$(tip_band) || return 1
+    [[ "$current" != "$clear_band" ]]
+}
+for pass in 1 2; do
+    wlrctl pointer move -4000 -4000
+    wlrctl pointer move 1705 126
+    wait_for tip_painted
+    wlrctl pointer move -450 35
+    sleep .8
+    [[ $(tip_band) == "$clear_band" ]]
+done
+wlrctl pointer move 450 -35
+sleep .1
+wlrctl pointer click
+wait_for test -s "$HOME/blueman-launched"
+test "$(cat "$HOME/blueman-launched")" = opened
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+echo 'Popup tooltips cleared on exit, reappeared on return and Open Blueman launched once'
+# On a 960x600 logical output the window menu cannot fit all actions.
+# Check both horizontal edges of the selected row's green outline, so
+# partially clipped or invisible keyboard selections fail this test.
+printf '[bar]\nright = []\n' >config/oniniri/config.toml
+# Bring the virtual pointer inside the future output bounds before
+# shrinking the display. The Blueman button was at x=1705.
+wlrctl pointer move -4000 -4000
+sleep .1
+niri msg output winit scale 3
+sleep .8
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 440 14
+wlrctl pointer click right
+wait_for layers 'any(.[]; .namespace=="oniniri-popup")'
+sleep .4
+selection_visible() {
+    grim -s 1 -g '440,36 232x564' -t ppm - | python3 -c '
+import sys
+stream = sys.stdin.buffer
+assert stream.readline().strip() == b"P6"
+w, h = map(int, stream.readline().split())
+assert (w, h) == (232, 564) and stream.readline().strip() == b"255"
+rows = []
+for y in range(h):
+    data = stream.read(w * 3)
+    if sum(r < 150 and g > 145 and g > b + 20 for r, g, b in zip(data[::3], data[1::3], data[2::3])) > 100:
+        rows.append(y)
+visible = rows and rows[-1] - rows[0] >= 25
+sys.exit(0 if visible and (rows[0] < 20 if sys.argv[1] == "top" else rows[-1] > h - 20) else 1)
+' "$1"
+}
+wtype -k Up
+wait_for selection_visible bottom
+wtype -k Down
+wait_for selection_visible top
+wtype -M shift -k Tab -m shift
+wait_for selection_visible bottom
+wtype -k Tab
+wait_for selection_visible top
+wtype -k Escape
+wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
+echo 'Window menu keeps keyboard selection visible on a short display'
+"$app" ctl quit
+wait_for layers 'length==0'
+wait "$bar"
+echo 'Graceful shutdown released the layer'
+no_watcher
+printf '[bar]\nright = ["tray","clock"]\n' >config/oniniri/config.toml
+"$app" >tray.log 2>&1 &
+bar=$!
+wait_for layers 'any(.[]; .namespace=="oniniri-bar")'
+has_watcher() {
+    busctl --user get-property org.kde.StatusNotifierWatcher /StatusNotifierWatcher \
+        org.kde.StatusNotifierWatcher IsStatusNotifierHostRegistered 2>/dev/null | grep -q 'b true'
+}
+wait_for has_watcher
+printf '[bar]\nright = ["clock"]\n' >config/oniniri/config.toml
+wait_for no_watcher
+"$app" ctl quit
+wait "$bar"
+echo 'Private tray ownership released on config reload'
+INNER
