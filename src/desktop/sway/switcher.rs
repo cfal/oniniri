@@ -17,7 +17,7 @@ struct Cycle {
 }
 
 impl Switcher {
-    pub(super) fn focused(&mut self, id: u64) {
+    fn focused(&mut self, id: u64) {
         if self.recent.first() == Some(&id) {
             return;
         }

@@ -40,7 +40,6 @@ pub(super) enum Change {
     New(u64),
     Moved(u64),
     Focus,
-    Focused(u64),
     Switch { reverse: bool },
     CancelSwitch,
     Output,
@@ -281,7 +280,6 @@ fn map_event(typ: u32, payload: &[u8]) -> anyhow::Result<Change> {
                 && let Some(id) = value["container"]["id"].as_u64()
             {
                 match change {
-                    "focus" => return Ok(Change::Focused(id)),
                     "new" => return Ok(Change::New(id)),
                     "move" | "close" => return Ok(Change::Moved(id)),
                     _ => {}

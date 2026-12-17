@@ -112,6 +112,9 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                 .await?
                 .or(error);
         }
+        // A single move can transiently focus the vacated tile's sibling.
+        // Count every focus event for gesture invalidation, but only record
+        // the final tree's focus in the switcher history.
         switcher.refresh(&layout, &settings.config);
         let mut view = view::build(&layout, &settings, epoch, revision);
         view.switcher = switcher.preview(&layout, epoch);
@@ -129,12 +132,6 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     match event? {
                         Change::Shutdown => bail!("Sway shut down"),
                         Change::Focus => revision = revision.wrapping_add(1),
-                        Change::Focused(id) => {
-                            revision = revision.wrapping_add(1);
-                            if settings.config.sway.workspace_layouts() {
-                                switcher.focused(id);
-                            }
-                        }
                         Change::Switch { reverse } => {
                             if settings.config.sway.workspace_layouts() {
                                 layout = read_layout(&mut client).await?;
