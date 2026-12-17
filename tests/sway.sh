@@ -309,6 +309,13 @@ wait_for popup_painted 1100 146
 click 1150 left 146
 wait_for focus "$b"
 echo 'Workspace chooser returned to the active leaf on workspace 1'
+# Dismiss a context menu before clicking on any of its rows.
+sleep .25
+click 240 right
+wait_for popup_painted 270 95
+click 990 left 350
+wait_for popup_painted 270 95 absent
+wait_for focus "$b"
 # Viewport-relative width controls operate on the selected task and stay open.
 sleep .25
 click 240 right
@@ -372,6 +379,34 @@ swaymsg -q 'output HEADLESS-1 mode 2880x1800 scale 1.6'
 wait_for tree "any(..|objects; .id?==$h and .rect.width==1800)"
 printf '[bar]\nright = ["bluetooth"]\n' >config/oniniri/config.toml
 sleep .6
+# The first click outside must dismiss even when the underlying tile
+# already had focus. No click inside the panel should be necessary.
+click 1784 right
+wait_for popup_painted 1420 270
+click 1000 left 1000
+wait_for popup_painted 1420 58 absent
+wait_for focus "$h"
+sleep .25
+click 1784 right
+wait_for popup_painted 1420 270
+swaymsg -q 'seat seat0 cursor set 1500 65'
+sleep .15
+click 1100 left 250
+wait_for popup_painted 1420 58 absent
+wait_for focus "$(winid G)"
+# The bar shares the client with the popup. Opening a different panel
+# must keep the new one alive, and selecting a task must dismiss it.
+sleep .25
+click 1784 right
+wait_for popup_painted 1420 270
+click 1784
+wait_for popup_painted 1420 270 absent
+wait_for popup_painted 1420 58
+click 1100
+wait_for popup_painted 1420 58 absent
+wait_for focus "$h"
+echo 'Outside clicks dismissed context menus and Quick Settings without swallowing the click'
+sleep .25
 click 1784
 wait_for popup_painted 1420 58
 click 1732 left 65  # Quick Settings
@@ -384,6 +419,7 @@ wait_for test -s "$HOME/blueman-launched"
 test "$(cat "$HOME/blueman-launched")" = opened
 # The former lower half of Quick Settings must pass clicks to the top tile.
 click 1590 left 300
+wait_for popup_painted 1420 58 absent
 wait_for focus "$(winid G)"
 echo 'Fractional bar, popup navigation and click-through after shrinking passed'
 # Start again and use Escape immediately after growing the panel. A pointer

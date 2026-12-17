@@ -334,6 +334,7 @@ impl Render for BarSurface {
         let fg = default_text(&self.config);
         div()
             .id("bar-root")
+            .capture_any_mouse_down(|_, _, cx| super::bar_pointer_down(cx))
             .size_full()
             .flex()
             .flex_row()

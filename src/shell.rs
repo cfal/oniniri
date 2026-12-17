@@ -112,6 +112,31 @@ pub(crate) fn tooltip_pointer_leave(window: &gpui::Window, cx: &mut gpui::App) {
     });
 }
 
+// Defer until the clicked control has toggled or replaced the old popup.
+fn bar_pointer_down(cx: &mut App) {
+    let Some(handle) = cx.try_global::<ShellHandle>() else {
+        return;
+    };
+    let shell = handle.0.read(cx);
+    let Some(current) = shell.popup.current() else {
+        return;
+    };
+    let generation = current.generation;
+    let weak = handle.0.downgrade();
+    cx.defer(move |cx| {
+        let _ = weak.update(cx, |shell, cx| {
+            if shell
+                .popup
+                .current()
+                .is_some_and(|session| session.generation == generation)
+            {
+                let _ = shell.popup.dismiss();
+                shell.close_popup_window(cx);
+            }
+        });
+    });
+}
+
 struct BarSlot {
     display: DisplayInfo,
     display_id: DisplayId,
@@ -1638,12 +1663,22 @@ fn bar_window_options(display: &DisplayInfo, height: u32) -> WindowOptions {
 }
 
 fn popup_window_options(display_id: DisplayId, rect: PopupRect, fixed: bool) -> WindowOptions {
-    // Sway clears focus on an on-demand layer whenever it is resized.
-    // Anchor it to the bottom too, and size the interactive content inside it.
-    let (anchor, height) = if fixed {
-        (Anchor::TOP | Anchor::LEFT | Anchor::BOTTOM, 0.0)
+    // Sway can drop on-demand focus while arranging the layer, before
+    // the user even clicks. Request keyboard focus on map so the first
+    // outside click produces a blur. Keep the layer fixed during navigation
+    // and limit pointer input to the currently visible panel.
+    let (anchor, height, keyboard_interactivity) = if fixed {
+        (
+            Anchor::TOP | Anchor::LEFT | Anchor::BOTTOM,
+            0.0,
+            KeyboardInteractivity::Exclusive,
+        )
     } else {
-        (Anchor::TOP | Anchor::LEFT, rect.height.max(1.0))
+        (
+            Anchor::TOP | Anchor::LEFT,
+            rect.height.max(1.0),
+            KeyboardInteractivity::OnDemand,
+        )
     };
     WindowOptions {
         titlebar: None,
@@ -1656,7 +1691,7 @@ fn popup_window_options(display_id: DisplayId, rect: PopupRect, fixed: bool) -> 
             exclusive_zone: Some(px(-1.0)),
             exclusive_edge: None,
             margin: Some((px(rect.top), px(0.0), px(0.0), px(rect.left))),
-            keyboard_interactivity: KeyboardInteractivity::OnDemand,
+            keyboard_interactivity,
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(px(rect.left), px(rect.top)),
@@ -1738,6 +1773,21 @@ mod tests {
         let bounds = options.window_bounds.expect("bounds").get_bounds();
         assert_eq!(f32::from(bounds.size.width), 380.0);
         assert_eq!(f32::from(bounds.size.height), 240.0);
+    }
+
+    #[test]
+    fn fixed_popup_takes_focus_on_map_and_keeps_its_bottom_anchor() {
+        let rect = layout::popup_rect_for("tray-menu-1", 1800.0, 1125.0, 30.0, 900.0, 320.0, 240.0);
+        let options = popup_window_options(DisplayId::new(7), rect, true);
+        let WindowKind::LayerShell(layer) = options.kind else {
+            panic!("expected layer shell popup");
+        };
+        assert_eq!(
+            layer.keyboard_interactivity,
+            KeyboardInteractivity::Exclusive
+        );
+        assert!(layer.anchor.contains(Anchor::TOP | Anchor::BOTTOM));
+        assert_eq!(layer.exclusive_zone, Some(px(-1.0)));
     }
 
     #[test]

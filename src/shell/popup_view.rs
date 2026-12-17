@@ -1,5 +1,5 @@
 //! Root view for one popup layer-shell surface. Wraps the shared `Popup`
-//! component with Escape handling, on-demand focus and focus-loss reporting.
+//! component with Escape handling, keyboard focus and focus-loss reporting.
 
 use crate::model::{Dispatch, IconView, Panel};
 use crate::shell::Shell;
@@ -58,12 +58,17 @@ impl PopupSurface {
     }
 
     pub(super) fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The fixed Sway layer already requests the keyboard at map time.
+        // Its first real blur can arrive before the next frame is drawn.
+        self.seen_active = self.panel_size.is_some() && window.is_window_active();
         let shell = self.shell.clone();
         let activation = cx.observe_window_activation(window, move |surface, window, cx| {
             let active = window.is_window_active();
-            if active {
-                // Sway can send enter and leave in one batch while mapping an
-                // on-demand layer. Only arm dismissal for sustained focus.
+            if active && surface.panel_size.is_some() {
+                surface.seen_active = true;
+            } else if active {
+                // On-demand layers can receive a transient enter/leave while
+                // mapping. Only arm their dismissal for sustained focus.
                 cx.on_next_frame(window, |surface, window, _| {
                     surface.seen_active = window.is_window_active();
                 });
@@ -84,7 +89,9 @@ impl PopupSurface {
         self.subscriptions = Some([activation, restore]);
         let popup_focus = self.popup.focus_handle(cx);
         window.focus(&popup_focus, cx);
-        window.activate_window();
+        if self.panel_size.is_none() {
+            window.activate_window();
+        }
     }
 
     pub(super) fn sync(&mut self, key: String, panel: Panel, cx: &mut Context<Self>) {
