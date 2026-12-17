@@ -93,7 +93,9 @@ fn task_from_window(window: &Window, focused: Option<u64>) -> Task {
         app_id: truncate(&window.app_id, 256),
         workspace: window.workspace,
         actions: TaskActions {
-            cycle: tiled && (window.fullscreen || window.resize.width),
+            // Even in a vertical-only split, let the worker recheck whether
+            // a silent focus-parent command turned the click into a focus.
+            cycle: tiled,
             maximize: true,
             reorder: can_split,
             stack: can_split,
