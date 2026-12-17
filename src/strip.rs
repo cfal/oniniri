@@ -175,6 +175,8 @@ struct PressFocus {
 struct PendingCycle {
     token: u64,
     task_id: u64,
+    /// Maximize-only tasks still need the double-click window.
+    cycle_on_timeout: bool,
     pointer_x: f32,
     epoch: u64,
 }
@@ -900,11 +902,13 @@ impl StripModel {
         }
 
         let pending_unsupported = self.pending_cycle.as_ref().is_some_and(|pending| {
-            !self
-                .screen
-                .tasks
-                .iter()
-                .any(|task| task.id == pending.task_id && task.actions.cycle)
+            self.task(pending.task_id).is_none_or(|task| {
+                if pending.cycle_on_timeout {
+                    !task.actions.cycle
+                } else {
+                    !task.actions.maximize
+                }
+            })
         });
         if pending_unsupported {
             self.pending_cycle = None;
@@ -1363,7 +1367,9 @@ impl StripModel {
                 }
             } else {
                 let old_id = pending.task_id;
-                if self.task(old_id).is_some_and(|old| old.actions.cycle) {
+                if pending.cycle_on_timeout
+                    && self.task(old_id).is_some_and(|old| old.actions.cycle)
+                {
                     effects.action(self.desktop("cycle", old_id.to_string()), window_x);
                 }
                 self.pending_cycle = None;
@@ -1381,11 +1387,12 @@ impl StripModel {
             return;
         }
 
-        if task.actions.cycle {
+        if task.actions.cycle || task.actions.maximize {
             let token = self.next_token();
             self.pending_cycle = Some(PendingCycle {
                 token,
                 task_id: id,
+                cycle_on_timeout: task.actions.cycle,
                 pointer_x: window_x,
                 epoch: self.screen.epoch,
             });
@@ -1407,7 +1414,7 @@ impl StripModel {
         }
         let pending = self.pending_cycle.take()?;
         let task = self.task(pending.task_id)?;
-        if !task.actions.cycle {
+        if !pending.cycle_on_timeout || !task.actions.cycle {
             return None;
         }
         Some((
@@ -3702,6 +3709,30 @@ mod tests {
         );
         let effects = click(&mut model, 260.0, 15.0, shift);
         assert_sent(&effects, &[(Service::Desktop, "split", "2")]);
+    }
+
+    #[test]
+    fn maximize_only_task_recognizes_two_single_clicks_without_cycling() {
+        let mut floating = plain_task(1, "A", true);
+        floating.floating = true;
+        floating.actions.maximize = true;
+        let mut model = model_with(vec![floating.clone()], 400.0);
+        let first = click(&mut model, 40.0, 15.0, Modifiers::none());
+        let (token, _) = first.schedule_cycle.unwrap();
+        model.sync(screen(vec![floating.clone()]), Arc::new(Config::default()));
+        let second = click(&mut model, 40.0, 15.0, Modifiers::none());
+        assert_sent(&second, &[(Service::Desktop, "maximize", "1")]);
+        assert!(model.fire_cycle(token).is_none());
+
+        let single = click(&mut model, 40.0, 15.0, Modifiers::none());
+        assert!(model.fire_cycle(single.schedule_cycle.unwrap().0).is_none());
+
+        // Newly available actions must not retroactively change a click.
+        let single = click(&mut model, 40.0, 15.0, Modifiers::none());
+        let (token, _) = single.schedule_cycle.unwrap();
+        floating.actions.cycle = true;
+        model.sync(screen(vec![floating]), Arc::new(Config::default()));
+        assert!(model.fire_cycle(token).is_none());
     }
 
     #[test]

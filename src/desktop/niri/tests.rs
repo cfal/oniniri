@@ -2621,7 +2621,12 @@ async fn layout_event_burst_coalesces_preserving_order() {
         ..Default::default()
     };
     let (_dir, path, _mock, server) = start_mock(options).await;
-    let (settings_tx, settings_rx) = tokio::sync::watch::channel(Settings::default());
+    // Expose every intermediate column in the open menu. Task order alone
+    // would let identical-view suppression hide an unbatched event loop.
+    let (settings_tx, settings_rx) = tokio::sync::watch::channel(Settings {
+        panel: Some("window-1".into()),
+        ..Default::default()
+    });
     let (updates_tx, mut updates_rx) = tokio::sync::watch::channel(Default::default());
     let (commands_tx, commands_rx) = tokio::sync::mpsc::channel(1);
     let ctx = Context {
@@ -2652,6 +2657,9 @@ async fn layout_event_burst_coalesces_preserving_order() {
     .expect("final coalesced view not published");
     assert_eq!(final_view.screens[0].tasks.len(), 2);
     assert_eq!(final_view.screens[0].tasks[1].id, 1);
+    assert!(final_view.panels["window-1"].rows.iter().any(|row| {
+        matches!(row, crate::model::Row::Text(text) if text.contains("Column 400, tile 1"))
+    }));
     assert!(
         publications < 200,
         "burst was not coalesced ({publications} intermediate publications)"
