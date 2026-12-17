@@ -133,7 +133,7 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                             error = select_window(&mut client, &mut layout, id, &config.hidden_apps).await?;
                         }
                     } else if !matches!(cmd.verb.as_str(), "outputs" | "resume")
-                        && let Some(action) = exec::plan(&layout, &cmd)
+                        && let Some(action) = exec::plan_configured(&layout, &cmd, &config)
                     {
                         if !client.command(&action).await? {
                             error = Some("Sway declined the window or display change".to_string());

@@ -188,6 +188,7 @@ fn split_partner<'a>(
     layout: &'a Layout,
     window: &Window,
     hidden: &[String],
+    all: bool,
 ) -> Result<&'a Window, &'static str> {
     if window.floating {
         return Err("Floating windows cannot be split");
@@ -210,8 +211,16 @@ fn split_partner<'a>(
     if focused.fullscreen {
         return Err("The focused window is fullscreen");
     }
-    if focused.workspace != window.workspace {
+    if focused.workspace != window.workspace && !all {
         return Err("Both windows must be on the same workspace");
+    }
+    if all
+        && (!focused.eligible(hidden)
+            || !focused.visible
+            || layout.workspace(focused.workspace).map(|w| &w.output)
+                != layout.workspace(window.workspace).map(|w| &w.output))
+    {
+        return Err("Choose a visible tile on the same output");
     }
     if is_hidden(focused, hidden) || !layout.on_screen(focused) {
         return Err("The focused window is not visible");
@@ -224,6 +233,7 @@ fn build_window_panel(
     window_id: u64,
     hidden: &[String],
     epoch: u64,
+    all: bool,
 ) -> Option<Panel> {
     let window = layout.window(window_id)?;
     let id_text = window_id.to_string();
@@ -305,7 +315,7 @@ fn build_window_panel(
         ),
     ]));
 
-    let (focused, split_tooltip) = match split_partner(layout, window, hidden) {
+    let (focused, split_tooltip) = match split_partner(layout, window, hidden, all) {
         Ok(focused) => (Some(focused.id), "Split the focused window and this window"),
         Err(reason) => (None, reason),
     };
@@ -337,6 +347,14 @@ fn build_window_panel(
         ),
     ]));
 
+    if all && super::exec::can_separate(layout, window) {
+        rows.push(Row::Buttons(vec![cmd_button(
+            format!("window-{window_id}-separate"),
+            "Separate",
+            Some(cmd(epoch, "separate", &id_text)),
+            "Move to a workspace of its own and follow it",
+        )]));
+    }
     Some(Panel {
         title: format!("Window {window_id}"),
         radio: None,
@@ -384,6 +402,9 @@ pub(super) fn build(
                     let here = current.is_some_and(|ws| ws.id == w.workspace);
                     task.in_view = Some(here && w.visible);
                     task.group = (!w.floating && members[&w.workspace] > 1).then_some(w.workspace);
+                    if task.actions.split == SplitSupport::Available {
+                        task.actions.split = SplitSupport::AcrossWorkspaces;
+                    }
                     task.actions.cycle = false;
                     task.actions.maximize = false;
                     task.actions.reorder &= here;
@@ -423,7 +444,7 @@ pub(super) fn build(
     for id in task_ids {
         let key = format!("window-{id}");
         let panel = if selected == Some(key.as_str()) {
-            build_window_panel(layout, id, hidden, epoch)
+            build_window_panel(layout, id, hidden, epoch, all)
         } else {
             Some(Panel {
                 title: format!("Window {id}"),

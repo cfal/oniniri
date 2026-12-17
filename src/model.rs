@@ -17,6 +17,8 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct SwayConfig {
     pub layout_mode: LayoutMode,
+    /// Workspace numbers reserved for named layouts or output assignments.
+    pub reserved_workspaces: Vec<u32>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -210,6 +212,7 @@ pub enum SplitSupport {
     #[default]
     Unsupported,
     Available,
+    AcrossWorkspaces,
     /// The user can get an explanation even if siblings are hidden.
     Stacked,
     Unknown,

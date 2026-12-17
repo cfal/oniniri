@@ -669,7 +669,10 @@ fn split_rejection(target: &Task, focused: &Task) -> Option<&'static str> {
         || focused.actions.split == SplitSupport::Stacked
     {
         Some("Stacked windows cannot be split")
-    } else if target.workspace != focused.workspace {
+    } else if target.workspace != focused.workspace
+        && (target.actions.split != SplitSupport::AcrossWorkspaces
+            || focused.actions.split != SplitSupport::AcrossWorkspaces)
+    {
         Some("Both windows must be on the same workspace")
     } else if target.actions.split == SplitSupport::Unsupported
         || focused.actions.split == SplitSupport::Unsupported
@@ -935,6 +938,18 @@ impl StripModel {
             effects.changed = true;
         }
         if changed {
+            if self.drag.as_ref().is_some_and(|drag| drag.active)
+                && self.screen.tasks.iter().any(|t| t.in_view.is_some())
+                && self
+                    .screen
+                    .tasks
+                    .iter()
+                    .map(|t| (t.id, t.workspace))
+                    .ne(screen.tasks.iter().map(|t| (t.id, t.workspace)))
+            {
+                // A workspace edit can replace the preview under the pointer.
+                self.drag = None;
+            }
             self.badges = group_badges(&screen.tasks);
         }
         self.screen = screen;
@@ -3196,6 +3211,24 @@ mod tests {
             sent(&effects).is_empty(),
             "must not stack B after destination closes"
         );
+    }
+
+    #[test]
+    fn cross_workspace_split_requires_support_and_a_drag_cannot_change_layouts_mid_press() {
+        let mut a = task(1, "A", true);
+        let mut b = task(2, "B", false);
+        b.workspace = 2;
+        a.actions.split = SplitSupport::AcrossWorkspaces;
+        assert!(split_rejection(&b, &a).is_some());
+        b.actions.split = SplitSupport::AcrossWorkspaces;
+        assert!(split_rejection(&b, &a).is_none());
+        a.in_view = Some(true);
+        b.in_view = Some(false);
+        let mut m = model_with(vec![a.clone(), b.clone()], 400.);
+        m.mouse_down_left(60., 15., Modifiers::none(), 1);
+        m.drag.as_mut().unwrap().active = true;
+        m.sync(screen(vec![b, a]), m.config.clone());
+        assert!(m.drag.is_none());
     }
 
     #[test]

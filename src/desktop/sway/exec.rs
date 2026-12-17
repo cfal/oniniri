@@ -1,7 +1,7 @@
 //! Pure Sway command planning against one tree snapshot.
 
 use super::tree::{Layout, Window};
-use crate::model::{Command, Service};
+use crate::model::{Command, Config, Service};
 
 fn parse_id(text: &str) -> Option<u64> {
     let trimmed = text.trim();
@@ -283,6 +283,88 @@ fn set_rate_command(layout: &Layout, target: &str) -> Option<String> {
     ))
 }
 
+/// Sway resolves "workspace number N" to a named workspace with that
+/// numeric prefix too. Include every output, even empty workspaces.
+pub(super) fn free_workspace(layout: &Layout, reserved: &[u32]) -> Option<u32> {
+    let mut used: std::collections::BTreeSet<_> = reserved.iter().copied().collect();
+    for ws in &layout.workspaces {
+        let prefix = ws.name.split(|c: char| !c.is_ascii_digit()).next()?;
+        if let Ok(number) = prefix.parse::<u32>() {
+            used.insert(number);
+        }
+    }
+    (1..=i32::MAX as u32).find(|n| !used.contains(n))
+}
+
+pub(super) fn can_separate(layout: &Layout, w: &Window) -> bool {
+    !w.floating
+        && !w.fullscreen
+        && !w.scratchpad
+        && layout.on_screen(w)
+        && layout.windows.iter().any(|other| {
+            other.workspace == w.workspace
+                && other.id != w.id
+                && !other.floating
+                && !other.scratchpad
+        })
+}
+
+pub(super) fn move_alone(id: u64, number: u32, follow: bool) -> String {
+    let mut action = format!("[con_id={id}] move container to workspace number {number}");
+    if follow {
+        action.push_str(&format!("; [con_id={id}] focus"));
+    }
+    action
+}
+
+pub(super) fn plan_configured(layout: &Layout, cmd: &Command, config: &Config) -> Option<String> {
+    if !config.sway.workspace_layouts() || cmd.service != Service::Desktop {
+        return plan(layout, cmd);
+    }
+    match cmd.verb.as_str() {
+        "separate" => {
+            let w = layout.window(parse_id(&cmd.target)?)?;
+            if !w.eligible(&config.hidden_apps) || !can_separate(layout, w) {
+                return None;
+            }
+            Some(move_alone(
+                w.id,
+                free_workspace(layout, &config.sway.reserved_workspaces)?,
+                true,
+            ))
+        }
+        "split" | "split-right" | "split-below" => {
+            let anchor = layout.window(layout.focused?)?;
+            let partner = layout.window(parse_id(&cmd.target)?)?;
+            if (cmd.verb != "split" || !cmd.input.is_empty()) && parse_id(&cmd.input)? != anchor.id
+            {
+                return None;
+            }
+            if !anchor.visible
+                || !layout.on_screen(anchor)
+                || !anchor.eligible(&config.hidden_apps)
+                || !partner.eligible(&config.hidden_apps)
+                || layout.workspace(anchor.workspace)?.output
+                    != layout.workspace(partner.workspace)?.output
+                || anchor.id == partner.id
+                || anchor.floating
+                || anchor.fullscreen
+                || partner.floating
+                || partner.fullscreen
+            {
+                return None;
+            }
+            Some(split_command(
+                layout,
+                anchor.id,
+                partner.id,
+                cmd.verb == "split-below",
+            ))
+        }
+        _ => plan(layout, cmd),
+    }
+}
+
 pub(super) fn plan(layout: &Layout, command: &Command) -> Option<String> {
     if command.service != Service::Desktop {
         return None;
@@ -478,6 +560,33 @@ mod tests {
             layer_fallback: None,
             marks: BTreeSet::from(["user".to_string()]),
         }
+    }
+
+    #[test]
+    fn join_uses_fresh_anchor_and_separate_never_evicts_a_workspace() {
+        let mut l = layout();
+        let mut config = Config::default();
+        l.windows[0].visible = true;
+        let join = with_input("split-below", "6", "1");
+        assert!(plan_configured(&l, &join, &config).is_none());
+        config.sway.layout_mode = crate::model::LayoutMode::Manual;
+        let action = plan_configured(&l, &join, &config).unwrap();
+        assert!(
+            action.contains("[con_id=1] splitv") && action.contains("[con_id=6] move container")
+        );
+        l.focused = Some(2);
+        assert!(plan_configured(&l, &join, &config).is_none());
+        l.focused = Some(1);
+        l.windows[5].workspace = 30;
+        assert!(plan_configured(&l, &join, &config).is_none());
+        l.workspaces[2].name = "3:docs".into();
+        config.sway.reserved_workspaces = vec![2, 4];
+        assert_eq!(
+            plan_configured(&l, &cmd("separate", "1"), &config).unwrap(),
+            move_alone(1, 5, true)
+        );
+        l.windows.retain(|w| w.id == 1 || w.floating);
+        assert!(plan_configured(&l, &cmd("separate", "1"), &config).is_none());
     }
 
     #[test]
