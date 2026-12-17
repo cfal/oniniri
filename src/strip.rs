@@ -463,6 +463,16 @@ pub(crate) fn hit_test(layout: &StripLayout, x: f32, y: f32) -> Option<Hit> {
     None
 }
 
+fn drop_zone_supported(source: &Task, dest: &Task, zone: DropZone) -> bool {
+    if source.floating || dest.floating {
+        return false;
+    }
+    match zone {
+        DropZone::Before | DropZone::After => source.actions.reorder && dest.actions.reorder,
+        DropZone::Stack => source.actions.stack && dest.actions.stack,
+    }
+}
+
 pub(crate) fn drop_target_at(
     layout: &StripLayout,
     tasks: &[Task],
@@ -490,7 +500,7 @@ pub(crate) fn drop_target_at(
             } else {
                 DropZone::Stack
             };
-            Some(DropTarget { dest_id: id, zone })
+            drop_zone_supported(source, dest, zone).then_some(DropTarget { dest_id: id, zone })
         }
         _ => None,
     }
@@ -522,6 +532,9 @@ fn split_glyph_rect_for(
     }
     let focused = tasks.iter().find(|task| Some(task.id) == focused_id)?;
     if focused.floating || focused.id == task.id {
+        return None;
+    }
+    if !split_offered(task) || !split_offered(focused) {
         return None;
     }
     if slot.width < SPLIT_GLYPH_MIN_BUTTON_WIDTH {
@@ -637,26 +650,32 @@ fn focused_task_id(screen: &Screen) -> Option<u64> {
         .or_else(|| screen.tasks.iter().find(|task| task.focused).map(|t| t.id))
 }
 
-fn single_window_column(task: &Task, tasks: &[Task]) -> bool {
-    if task.floating || task.stacked {
-        return false;
+fn split_offered(task: &Task) -> bool {
+    task.actions.split != SplitSupport::Unsupported
+}
+
+fn split_rejection(target: &Task, focused: &Task) -> Option<&'static str> {
+    if focused.id == target.id {
+        Some("Choose another window to split with")
+    } else if target.floating || focused.floating {
+        Some("Floating windows cannot be split")
+    } else if target.actions.split == SplitSupport::Stacked
+        || focused.actions.split == SplitSupport::Stacked
+    {
+        Some("Stacked windows cannot be split")
+    } else if target.workspace != focused.workspace {
+        Some("Both windows must be on the same workspace")
+    } else if target.actions.split == SplitSupport::Unsupported
+        || focused.actions.split == SplitSupport::Unsupported
+    {
+        Some("Splitting is not supported")
+    } else if target.actions.split == SplitSupport::Unknown
+        || focused.actions.split == SplitSupport::Unknown
+    {
+        Some("Cannot split windows with unknown layout")
+    } else {
+        None
     }
-    // Niri IPC exposes 1-based column/tile positions. Tile 1 is the only
-    // member of a single-window tiled column; tile 2+ is a stack and missing
-    // or zero positions are unknown and must not be treated as splittable.
-    let Some(column) = task.column else {
-        return false;
-    };
-    if column == 0 || task.tile != 1 {
-        return false;
-    }
-    tasks
-        .iter()
-        .filter(|other| {
-            !other.floating && other.workspace == task.workspace && other.column == Some(column)
-        })
-        .count()
-        == 1
 }
 
 fn wheel_scroll_delta(delta: ScrollDelta) -> f32 {
@@ -880,11 +899,14 @@ impl StripModel {
             self.focus_generation = self.focus_generation.wrapping_add(1);
         }
 
-        let pending_missing = self
-            .pending_cycle
-            .as_ref()
-            .is_some_and(|pending| !self.screen.tasks.iter().any(|t| t.id == pending.task_id));
-        if pending_missing {
+        let pending_unsupported = self.pending_cycle.as_ref().is_some_and(|pending| {
+            !self
+                .screen
+                .tasks
+                .iter()
+                .any(|task| task.id == pending.task_id && task.actions.cycle)
+        });
+        if pending_unsupported {
             self.pending_cycle = None;
             effects.cancel_cycle = true;
             effects.changed = true;
@@ -904,14 +926,22 @@ impl StripModel {
             self.drag = None;
             effects.changed = true;
         }
-        let drop_missing = self
+        let drop_invalid = self
             .drag
             .as_ref()
-            .and_then(|drag| drag.drop)
-            .is_some_and(|drop| !self.screen.tasks.iter().any(|t| t.id == drop.dest_id));
-        if drop_missing {
+            .and_then(|drag| drag.drop.map(|drop| (drag.task_id, drop)))
+            .is_some_and(|(source_id, drop)| {
+                let source = self.screen.tasks.iter().find(|t| t.id == source_id);
+                let dest = self.screen.tasks.iter().find(|t| t.id == drop.dest_id);
+                match (source, dest) {
+                    (Some(source), Some(dest)) => !drop_zone_supported(source, dest, drop.zone),
+                    _ => true,
+                }
+            });
+        if drop_invalid {
             // Do not recompute against the shifted layout on release: the
-            // previewed destination disappeared, so cancel the drag entirely.
+            // previewed destination disappeared or lost the advertised
+            // operation, so cancel the drag entirely.
             self.drag = None;
             effects.changed = true;
         }
@@ -1246,7 +1276,7 @@ impl StripModel {
                 }
                 return effects;
             }
-            if drag.double_click_down {
+            if drag.double_click_down && self.task(id).is_some_and(|task| task.actions.maximize) {
                 effects.action(self.desktop("maximize", id.to_string()), window_x);
                 return effects;
             }
@@ -1287,21 +1317,7 @@ impl StripModel {
             self.show_feedback("No focused window to split with", window_x, effects);
             return;
         };
-        let rejection = if focused.id == id {
-            Some("Choose another window to split with")
-        } else if task.floating || focused.floating {
-            Some("Floating windows cannot be split")
-        } else if task.stacked || focused.stacked {
-            Some("Stacked windows cannot be split")
-        } else if task.workspace != focused.workspace {
-            Some("Both windows must be on the same workspace")
-        } else if !single_window_column(&task, &self.screen.tasks)
-            || !single_window_column(&focused, &self.screen.tasks)
-        {
-            Some("Stacked windows cannot be split")
-        } else {
-            None
-        };
+        let rejection = split_rejection(&task, &focused);
         if let Some(reason) = rejection {
             self.show_feedback(reason, window_x, effects);
             return;
@@ -1341,18 +1357,21 @@ impl StripModel {
             if pending.task_id == id {
                 self.pending_cycle = None;
                 effects.cancel_cycle = true;
-                effects.action(self.desktop("maximize", id.to_string()), window_x);
-                return;
+                if task.actions.maximize {
+                    effects.action(self.desktop("maximize", id.to_string()), window_x);
+                    return;
+                }
+            } else {
+                let old_id = pending.task_id;
+                if self.task(old_id).is_some_and(|old| old.actions.cycle) {
+                    effects.action(self.desktop("cycle", old_id.to_string()), window_x);
+                }
+                self.pending_cycle = None;
+                effects.cancel_cycle = true;
             }
-            let old_id = pending.task_id;
-            if self.task(old_id).is_some() {
-                effects.action(self.desktop("cycle", old_id.to_string()), window_x);
-            }
-            self.pending_cycle = None;
-            effects.cancel_cycle = true;
         }
 
-        if click_count >= 2 {
+        if click_count >= 2 && task.actions.maximize {
             effects.action(self.desktop("maximize", id.to_string()), window_x);
             return;
         }
@@ -1362,14 +1381,16 @@ impl StripModel {
             return;
         }
 
-        let token = self.next_token();
-        self.pending_cycle = Some(PendingCycle {
-            token,
-            task_id: id,
-            pointer_x: window_x,
-            epoch: self.screen.epoch,
-        });
-        effects.schedule_cycle = Some((token, CYCLE_DELAY));
+        if task.actions.cycle {
+            let token = self.next_token();
+            self.pending_cycle = Some(PendingCycle {
+                token,
+                task_id: id,
+                pointer_x: window_x,
+                epoch: self.screen.epoch,
+            });
+            effects.schedule_cycle = Some((token, CYCLE_DELAY));
+        }
     }
 
     fn fire_cycle(&mut self, token: u64) -> Option<(Action, f32)> {
@@ -1385,7 +1406,10 @@ impl StripModel {
             return None;
         }
         let pending = self.pending_cycle.take()?;
-        self.task(pending.task_id)?;
+        let task = self.task(pending.task_id)?;
+        if !task.actions.cycle {
+            return None;
+        }
         Some((
             self.desktop("cycle", pending.task_id.to_string()),
             pending.pointer_x,
@@ -2238,16 +2262,32 @@ impl Render for Strip {
 mod tests {
     use super::*;
 
+    fn full_actions() -> TaskActions {
+        TaskActions {
+            cycle: true,
+            maximize: true,
+            reorder: true,
+            stack: true,
+            split: SplitSupport::Available,
+        }
+    }
+
     fn task(id: u64, title: &str, focused: bool) -> Task {
         Task {
             id,
             title: title.to_string(),
             app_id: "test.app".to_string(),
             workspace: 1,
-            column: Some(id as usize),
-            tile: 1,
+            actions: full_actions(),
             focused,
             ..Default::default()
+        }
+    }
+
+    fn plain_task(id: u64, title: &str, focused: bool) -> Task {
+        Task {
+            actions: TaskActions::default(),
+            ..task(id, title, focused)
         }
     }
 
@@ -2695,8 +2735,8 @@ mod tests {
             task(2, "Stack A", false),
             task(3, "Stack B", false),
         ];
-        stacked[2].column = stacked[1].column;
-        stacked[2].tile = 2;
+        stacked[1].actions.split = SplitSupport::Stacked;
+        stacked[2].actions.split = SplitSupport::Stacked;
         let mut stack_model = model_with(stacked, 400.0);
         let effects = click(&mut stack_model, 200.0, 15.0, shift);
         assert!(sent(&effects).is_empty());
@@ -3375,7 +3415,7 @@ mod tests {
         screen.epoch += 1;
         model.sync(screen, model.config.clone());
         assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
-        model.screen.tasks[1].stacked = true;
+        model.screen.tasks[1].actions.split = SplitSupport::Stacked;
         press(&mut model);
         assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
         assert_eq!(
@@ -3446,8 +3486,8 @@ mod tests {
             task(2, "Stack A", false),
             task(3, "Stack B", false),
         ];
-        stack_tasks[2].column = stack_tasks[1].column;
-        stack_tasks[2].tile = 2;
+        stack_tasks[1].actions.split = SplitSupport::Stacked;
+        stack_tasks[2].actions.split = SplitSupport::Stacked;
         let mut stack = model_with(stack_tasks, 600.0);
         // Button 2 spans 200..400; glyph region is 376..400.
         let effects = click(&mut stack, 388.0, 15.0, Modifiers::none());
@@ -3511,113 +3551,387 @@ mod tests {
     }
 
     #[test]
-    fn tiled_positions_are_one_based_and_unknown_or_stacked_rejected() {
-        // Real Niri layout positions (1,1) and (2,1): both single-window
-        // tiled columns and therefore splittable.
-        let mut first = task(1, "First", true);
-        first.column = Some(1);
-        first.tile = 1;
-        let mut second = task(2, "Second", false);
-        second.column = Some(2);
-        second.tile = 1;
-        let valid_pair = vec![first.clone(), second.clone()];
-        assert!(single_window_column(&first, &valid_pair));
-        assert!(single_window_column(&second, &valid_pair));
+    fn default_no_optional_actions_keep_focus_close_menu_and_external_focus() {
+        let tasks = vec![plain_task(1, "A", true), plain_task(2, "B", false)];
 
-        let mut model = model_with(valid_pair.clone(), 400.0);
+        // Ordinary click focuses an unfocused task; clicking the focused task
+        // neither cycles nor schedules a deferred cycle.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 250.0, 15.0, Modifiers::none());
+        assert_sent(&effects, &[(Service::Desktop, "focus", "2")]);
+        assert!(effects.schedule_cycle.is_none());
+
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 50.0, 15.0, Modifiers::none());
+        assert!(sent(&effects).is_empty());
+        assert!(effects.schedule_cycle.is_none());
+        assert!(model.pending_cycle.is_none());
+
+        // Double click never maximizes; an unfocused target still gets the
+        // ordinary focus click, and a focused target dispatches nothing.
+        let mut model = model_with(tasks.clone(), 400.0);
+        model.mouse_down_left(250.0, 15.0, Modifiers::none(), 2);
+        let effects = model.mouse_up_left(250.0, 15.0, Modifiers::none(), 2, false);
+        assert_sent(&effects, &[(Service::Desktop, "focus", "2")]);
+
+        let mut model = model_with(tasks.clone(), 400.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 2);
+        let effects = model.mouse_up_left(50.0, 15.0, Modifiers::none(), 2, false);
+        assert!(sent(&effects).is_empty());
+        assert!(effects.schedule_cycle.is_none());
+
+        // Shift+click never sends a split command and explains the rejection.
         let shift = Modifiers {
             shift: true,
             ..Default::default()
         };
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 250.0, 15.0, shift);
+        assert!(sent(&effects).is_empty());
+        assert_eq!(
+            model.feedback.as_ref().map(|f| f.text.as_str()),
+            Some("Splitting is not supported")
+        );
+
+        // No glyph is offered; the far-right region is an ordinary focus click
+        // and right-click there opens the common window menu.
+        let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
+        assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[1]).is_none());
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 388.0, 15.0, Modifiers::none());
+        assert_sent(&effects, &[(Service::Desktop, "focus", "2")]);
+        let effects = model.mouse_down_aux(388.0, 15.0, MouseButton::Right);
+        assert_eq!(panels(&effects), vec!["window-2".to_string()]);
+
+        // Close, window menu and external-drag focus remain common.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = model.mouse_down_aux(250.0, 15.0, MouseButton::Middle);
+        assert_sent(&effects, &[(Service::Desktop, "close", "2")]);
+        let effects = model.mouse_move(250.0, 15.0, true);
+        let (token, _) = effects.schedule_external.expect("external focus timer");
+        let (action, _) = model.fire_external(token, true, Some((250.0, 15.0)));
+        match action {
+            Some((Action::Send(cmd), _)) => {
+                assert_eq!(cmd.service, Service::Desktop);
+                assert_eq!(cmd.verb, "focus");
+                assert_eq!(cmd.target, "2");
+            }
+            _ => panic!("external hover should focus"),
+        }
+
+        // Dragging offers no preview and dispatches no reorder or stack.
+        let mut model = model_with(tasks, 400.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(390.0, 15.0, false);
+        assert!(model.drag.as_ref().is_some_and(|drag| drag.active));
+        assert!(model.drag.as_ref().unwrap().drop.is_none());
+        let effects = model.mouse_up_left(390.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&effects).is_empty());
+    }
+
+    #[test]
+    fn split_capabilities_gate_glyph_and_both_participants() {
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+
+        // Target Unsupported: no glyph and no split command even though the
+        // focused window supports splitting.
+        let mut tasks = vec![task(1, "Focused", true), task(2, "Target", false)];
+        tasks[1].actions.split = SplitSupport::Unsupported;
+        let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
+        assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[1]).is_none());
+        let mut model = model_with(tasks, 400.0);
+        let effects = click(&mut model, 260.0, 15.0, shift);
+        assert!(sent(&effects).is_empty());
+        assert_eq!(
+            model.feedback.as_ref().map(|f| f.text.as_str()),
+            Some("Splitting is not supported")
+        );
+
+        // Source Unsupported: an Available target still gets no glyph and no
+        // split command.
+        let mut tasks = vec![task(1, "Focused", true), task(2, "Target", false)];
+        tasks[0].actions.split = SplitSupport::Unsupported;
+        let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
+        assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[1]).is_none());
+        let mut model = model_with(tasks, 400.0);
+        let effects = click(&mut model, 260.0, 15.0, shift);
+        assert!(sent(&effects).is_empty());
+        assert_eq!(
+            model.feedback.as_ref().map(|f| f.text.as_str()),
+            Some("Splitting is not supported")
+        );
+
+        // Stacked on either side keeps the glyph so the user gets the existing
+        // explanation, even when the stacked sibling is hidden.
+        for stacked_index in [0usize, 1usize] {
+            let mut tasks = vec![task(1, "Focused", true), task(2, "Target", false)];
+            tasks[stacked_index].actions.split = SplitSupport::Stacked;
+            let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
+            assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[1]).is_some());
+            let mut model = model_with(tasks, 400.0);
+            let effects = click(&mut model, 260.0, 15.0, shift);
+            assert!(sent(&effects).is_empty());
+            assert_eq!(
+                model.feedback.as_ref().map(|f| f.text.as_str()),
+                Some("Stacked windows cannot be split")
+            );
+        }
+
+        // Unknown on either side rejects safely without dispatching a command.
+        for unknown_index in [0usize, 1usize] {
+            let mut tasks = vec![task(1, "Focused", true), task(2, "Target", false)];
+            tasks[unknown_index].actions.split = SplitSupport::Unknown;
+            let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
+            assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[1]).is_some());
+            let mut model = model_with(tasks, 400.0);
+            let effects = click(&mut model, 260.0, 15.0, shift);
+            assert!(sent(&effects).is_empty());
+            assert_eq!(
+                model.feedback.as_ref().map(|f| f.text.as_str()),
+                Some("Cannot split windows with unknown layout")
+            );
+        }
+
+        // Both Available splits normally.
+        let mut model = model_with(
+            vec![task(1, "Focused", true), task(2, "Target", false)],
+            400.0,
+        );
         let effects = click(&mut model, 260.0, 15.0, shift);
         assert_sent(&effects, &[(Service::Desktop, "split", "2")]);
+    }
 
-        // Hover glyph path uses the same corrected predicate.
-        let mut glyph_model = model_with(valid_pair.clone(), 400.0);
-        glyph_model.mouse_move(388.0, 15.0, false);
-        let glyph = split_glyph_rect(
-            &glyph_model.layout(),
-            &glyph_model.screen.tasks,
-            &glyph_model.layout().buttons[1],
-        )
-        .expect("glyph on real tiled target");
-        assert!(glyph.contains(388.0, 15.0));
-        let effects = click(&mut glyph_model, 388.0, 15.0, Modifiers::none());
-        assert_sent(&effects, &[(Service::Desktop, "split-right", "2")]);
-        assert!(glyph_model.feedback.is_none());
+    #[test]
+    fn maximize_flag_blocks_only_maximize_and_keeps_focus_and_cycle() {
+        let mut tasks = vec![task(1, "A", true), task(2, "B", false)];
+        tasks[0].actions.maximize = false;
+        tasks[1].actions.maximize = false;
 
-        // Stacked (2,2) alongside (2,1) in the same column is not a single
-        // window column: both the tile-1 and tile-2 members are rejected.
-        let mut stacked_second = second.clone();
-        stacked_second.focused = false;
-        let mut stacked_bottom = task(3, "Stack Bottom", false);
-        stacked_bottom.column = Some(2);
-        stacked_bottom.tile = 2;
-        let stacked = vec![first.clone(), stacked_second, stacked_bottom];
-        assert!(!single_window_column(&stacked[1], &stacked));
-        assert!(!single_window_column(&stacked[2], &stacked));
-
-        let mut stacked_model = model_with(stacked.clone(), 600.0);
-        let effects = click(&mut stacked_model, 300.0, 15.0, shift);
+        // Platform double click on the focused window does not maximize; with
+        // cycle still available it behaves like an ordinary focused click.
+        let mut model = model_with(tasks.clone(), 400.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 2);
+        let effects = model.mouse_up_left(50.0, 15.0, Modifiers::none(), 2, false);
         assert!(sent(&effects).is_empty());
+        let (token, _) = effects.schedule_cycle.expect("cycle still deferred");
+        let (action, _) = model.fire_cycle(token).expect("cycle fires");
+        match action {
+            Action::Send(cmd) => assert_eq!(cmd.verb, "cycle"),
+            _ => panic!("expected cycle send"),
+        }
+
+        // Two separate clicks on the focused window do not maximize either;
+        // the second press cancels the first timer and defers a fresh cycle.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let first = click(&mut model, 50.0, 15.0, Modifiers::none());
+        let (first_token, _) = first.schedule_cycle.expect("first deferred cycle");
+        let down = model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        assert!(down.cancel_cycle);
+        let up = model.mouse_up_left(50.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&up).is_empty());
+        assert!(model.fire_cycle(first_token).is_none());
+        let (second_token, _) = up.schedule_cycle.expect("second deferred cycle");
+        assert!(model.fire_cycle(second_token).is_some());
+
+        // Double click on an unfocused window still focuses it.
+        let mut model = model_with(tasks, 400.0);
+        model.mouse_down_left(250.0, 15.0, Modifiers::none(), 2);
+        let effects = model.mouse_up_left(250.0, 15.0, Modifiers::none(), 2, false);
+        assert_sent(&effects, &[(Service::Desktop, "focus", "2")]);
+    }
+
+    #[test]
+    fn drag_capabilities_honor_both_source_and_target() {
+        let base = vec![task(1, "A", true), task(2, "B", false), task(3, "C", false)];
+
+        // Source lacks reorder: edge drops produce no preview or command, but
+        // the shared stack capability still allows a stack drop.
+        let mut tasks = base.clone();
+        tasks[0].actions.reorder = false;
+        let mut model = model_with(tasks.clone(), 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(210.0, 15.0, false);
+        assert!(model.drag.as_ref().unwrap().drop.is_none());
+        let effects = model.mouse_up_left(210.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&effects).is_empty());
+
+        let mut model = model_with(tasks, 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(250.0, 15.0, false);
         assert_eq!(
-            stacked_model.feedback.as_ref().map(|f| f.text.as_str()),
+            model.drag.as_ref().unwrap().drop,
+            Some(DropTarget {
+                dest_id: 3,
+                zone: DropZone::Stack
+            })
+        );
+        let effects = model.mouse_up_left(250.0, 15.0, Modifiers::none(), 1, false);
+        assert_sent(&effects, &[(Service::Desktop, "stack", "1,3")]);
+
+        // Target lacks reorder: edge drops are rejected even though the source
+        // supports reordering.
+        let mut tasks = base.clone();
+        tasks[2].actions.reorder = false;
+        let mut model = model_with(tasks, 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(290.0, 15.0, false);
+        assert!(model.drag.as_ref().unwrap().drop.is_none());
+        let effects = model.mouse_up_left(290.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&effects).is_empty());
+
+        // Target lacks stack: middle drops are rejected; edges still reorder.
+        let mut tasks = base.clone();
+        tasks[2].actions.stack = false;
+        let mut model = model_with(tasks, 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(250.0, 15.0, false);
+        assert!(model.drag.as_ref().unwrap().drop.is_none());
+        model.mouse_move(290.0, 15.0, false);
+        assert_eq!(
+            model.drag.as_ref().unwrap().drop,
+            Some(DropTarget {
+                dest_id: 3,
+                zone: DropZone::After
+            })
+        );
+        let effects = model.mouse_up_left(290.0, 15.0, Modifiers::none(), 1, false);
+        assert_sent(&effects, &[(Service::Desktop, "move-after", "1,3")]);
+
+        // Source lacks stack: middle drops are rejected even with reorder.
+        let mut tasks = base;
+        tasks[0].actions.stack = false;
+        let mut model = model_with(tasks, 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(250.0, 15.0, false);
+        assert!(model.drag.as_ref().unwrap().drop.is_none());
+        let effects = model.mouse_up_left(250.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&effects).is_empty());
+    }
+
+    #[test]
+    fn capability_withdrawal_and_stale_timers_do_not_dispatch() {
+        let config = Arc::new(Config::default());
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        let tasks = vec![task(1, "A", true), task(2, "B", false)];
+
+        // Deferred cycle: withdrawing cycle support cancels the timer and the
+        // stale token cannot dispatch.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 50.0, 15.0, Modifiers::none());
+        let (token, _) = effects.schedule_cycle.expect("deferred cycle");
+        let mut withdrawn = tasks.clone();
+        withdrawn[0].actions.cycle = false;
+        let sync = model.sync(screen(withdrawn), config.clone());
+        assert!(sync.cancel_cycle);
+        assert!(model.pending_cycle.is_none());
+        assert!(model.fire_cycle(token).is_none());
+
+        // A vanished pending task cancels its timer as well.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 50.0, 15.0, Modifiers::none());
+        let (token, _) = effects.schedule_cycle.expect("deferred cycle");
+        let sync = model.sync(screen(vec![task(2, "B", false)]), config.clone());
+        assert!(sync.cancel_cycle);
+        assert!(model.fire_cycle(token).is_none());
+
+        // Double-click press captured while maximize was available: if
+        // maximize is withdrawn before release, no maximize is sent.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 50.0, 15.0, Modifiers::none());
+        let (token, _) = effects.schedule_cycle.expect("deferred cycle");
+        let down = model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        assert!(down.cancel_cycle);
+        let mut withdrawn = tasks.clone();
+        withdrawn[0].actions.maximize = false;
+        withdrawn[0].actions.cycle = false;
+        model.sync(screen(withdrawn), config.clone());
+        let up = model.mouse_up_left(50.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&up).is_empty());
+        assert!(model.fire_cycle(token).is_none());
+
+        // Pending cycle followed by a click on another window: if the old
+        // task lost cycle support, no cycle is dispatched for it.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let effects = click(&mut model, 50.0, 15.0, Modifiers::none());
+        let (token, _) = effects.schedule_cycle.expect("deferred cycle");
+        let mut withdrawn = tasks.clone();
+        withdrawn[0].actions.cycle = false;
+        model.screen = screen(withdrawn);
+        let effects = click(&mut model, 250.0, 15.0, Modifiers::none());
+        assert_sent(&effects, &[(Service::Desktop, "focus", "2")]);
+        assert!(effects.cancel_cycle);
+        assert!(model.fire_cycle(token).is_none());
+
+        // Split gesture pressed while Available, withdrawn before release:
+        // no split command.
+        let mut model = model_with(tasks.clone(), 400.0);
+        model.mouse_down_left(260.0, 15.0, shift, 1);
+        let mut withdrawn = tasks.clone();
+        withdrawn[1].actions.split = SplitSupport::Unsupported;
+        model.sync(screen(withdrawn), config.clone());
+        let up = model.mouse_up_left(260.0, 15.0, shift, 1, false);
+        assert!(sent(&up).is_empty());
+        assert_eq!(
+            model.feedback.as_ref().map(|f| f.text.as_str()),
+            Some("Splitting is not supported")
+        );
+
+        // Downgrading to Stacked before release gives the stacked explanation.
+        let mut model = model_with(tasks.clone(), 400.0);
+        model.mouse_down_left(260.0, 15.0, shift, 1);
+        let mut withdrawn = tasks.clone();
+        withdrawn[1].actions.split = SplitSupport::Stacked;
+        model.sync(screen(withdrawn), config.clone());
+        let up = model.mouse_up_left(260.0, 15.0, shift, 1, false);
+        assert!(sent(&up).is_empty());
+        assert_eq!(
+            model.feedback.as_ref().map(|f| f.text.as_str()),
             Some("Stacked windows cannot be split")
         );
-        // Hover glyph click also routes through the corrected validation.
-        let mut stacked_glyph = model_with(stacked, 600.0);
-        stacked_glyph.mouse_move(388.0, 15.0, false);
-        let effects = click(&mut stacked_glyph, 388.0, 15.0, Modifiers::none());
-        assert!(sent(&effects).is_empty());
+
+        // Right press on the glyph while Available, withdrawn before release:
+        // neither split-below nor the regular window menu is dispatched.
+        let mut model = model_with(tasks.clone(), 400.0);
+        let down = model.mouse_down_aux(388.0, 15.0, MouseButton::Right);
+        assert!(down.actions.is_empty());
+        let mut withdrawn = tasks.clone();
+        withdrawn[1].actions.split = SplitSupport::Unsupported;
+        model.sync(screen(withdrawn), config.clone());
+        let up = model.mouse_up_right(388.0, 15.0);
+        assert!(up.actions.is_empty());
+        assert!(model.feedback.is_none());
+
+        // Drag preview is cancelled when the drop capability is withdrawn, and
+        // release does not dispatch the withdrawn action.
+        let drag_tasks = vec![task(1, "A", true), task(2, "B", false), task(3, "C", false)];
+        let mut model = model_with(drag_tasks.clone(), 300.0);
+        model.mouse_down_left(50.0, 15.0, Modifiers::none(), 1);
+        model.mouse_move(250.0, 15.0, false);
         assert_eq!(
-            stacked_glyph.feedback.as_ref().map(|f| f.text.as_str()),
-            Some("Stacked windows cannot be split")
+            model.drag.as_ref().unwrap().drop,
+            Some(DropTarget {
+                dest_id: 3,
+                zone: DropZone::Stack
+            })
         );
-
-        // Unknown positions (missing column, zero column, zero tile) are
-        // rejected rather than assumed to be tiled columns.
-        let mut unknown_column = task(4, "Unknown", false);
-        unknown_column.column = None;
-        unknown_column.tile = 1;
-        assert!(!single_window_column(
-            &unknown_column,
-            &[first.clone(), unknown_column.clone()]
-        ));
-
-        let mut zero_column = task(5, "Zero column", false);
-        zero_column.column = Some(0);
-        zero_column.tile = 1;
-        assert!(!single_window_column(
-            &zero_column,
-            &[first.clone(), zero_column.clone()]
-        ));
-
-        let mut zero_tile = task(6, "Zero tile", false);
-        zero_tile.column = Some(2);
-        zero_tile.tile = 0;
-        assert!(!single_window_column(
-            &zero_tile,
-            &[first, zero_tile.clone()]
-        ));
-
-        let mut unknown_focus = model_with(vec![unknown_column, second], 400.0);
-        let effects = click(&mut unknown_focus, 260.0, 15.0, shift);
-        assert!(sent(&effects).is_empty());
-        assert!(unknown_focus.feedback.is_some());
+        let mut withdrawn = drag_tasks;
+        withdrawn[2].actions.stack = false;
+        let sync = model.sync(screen(withdrawn), config.clone());
+        assert!(sync.changed);
+        assert!(model.drag.is_none());
+        let up = model.mouse_up_left(250.0, 15.0, Modifiers::none(), 1, false);
+        assert!(sent(&up).is_empty());
     }
 
     #[test]
     fn split_gestures_cancel_if_focus_changes_between_press_and_release() {
-        let mut a = task(1, "A", true);
-        a.column = Some(1);
-        a.tile = 1;
-        let mut b = task(2, "B", false);
-        b.column = Some(2);
-        b.tile = 1;
-        let mut c = task(3, "C", false);
-        c.column = Some(3);
-        c.tile = 1;
-        let tasks = vec![a, b, c];
+        let tasks = vec![task(1, "A", true), task(2, "B", false), task(3, "C", false)];
         let config = Arc::new(Config::default());
 
         // Glyph gesture: press on B while A is focused, switch focus to C,
@@ -3676,20 +3990,12 @@ mod tests {
     }
 
     #[test]
-    fn stacked_flag_refuses_splits_for_either_participant() {
-        let mut a = task(1, "A", true);
-        a.column = Some(1);
-        a.tile = 1;
-        let mut b = task(2, "B", false);
-        b.column = Some(2);
-        b.tile = 1;
-        b.stacked = true;
-        let mut c = task(3, "C", false);
-        c.column = Some(3);
-        c.tile = 1;
-        let tasks = vec![a, b, c];
-        assert!(tasks[1].stacked);
-        assert!(!single_window_column(&tasks[1], &tasks));
+    fn stacked_capability_refuses_splits_for_either_participant() {
+        // Stacked encodes a column with hidden siblings; no sibling task is
+        // required for the rejection.
+        let mut stacked_target = vec![task(1, "A", true), task(2, "B", false), task(3, "C", false)];
+        stacked_target[1].actions.split = SplitSupport::Stacked;
+        let tasks = stacked_target;
 
         let shift = Modifiers {
             shift: true,
@@ -3717,8 +4023,9 @@ mod tests {
 
         // A stacked focused participant also refuses splitting with a normal
         // unfocused tile.
-        let mut stacked_focus = tasks.clone();
-        stacked_focus[0].stacked = true;
+        let mut stacked_focus = tasks;
+        stacked_focus[1].actions.split = SplitSupport::Available;
+        stacked_focus[0].actions.split = SplitSupport::Stacked;
         let mut focus_model = model_with(stacked_focus.clone(), 600.0);
         let effects = click(&mut focus_model, 300.0, 15.0, shift);
         assert!(sent(&effects).is_empty());
@@ -3726,7 +4033,6 @@ mod tests {
             focus_model.feedback.as_ref().map(|f| f.text.as_str()),
             Some("Stacked windows cannot be split")
         );
-        assert!(!single_window_column(&stacked_focus[0], &stacked_focus));
 
         let mut focus_glyph = model_with(stacked_focus, 600.0);
         focus_glyph.mouse_move(388.0, 15.0, false);
@@ -3782,16 +4088,7 @@ mod tests {
 
     #[test]
     fn coalesced_focus_revision_change_invalidates_split_and_keeps_scroll() {
-        let mut a = task(1, "A", true);
-        a.column = Some(1);
-        a.tile = 1;
-        let mut b = task(2, "B", false);
-        b.column = Some(2);
-        b.tile = 1;
-        let mut c = task(3, "C", false);
-        c.column = Some(3);
-        c.tile = 1;
-        let tasks = vec![a, b, c];
+        let tasks = vec![task(1, "A", true), task(2, "B", false), task(3, "C", false)];
         let config = Arc::new(Config::default());
         let shift = Modifiers {
             shift: true,

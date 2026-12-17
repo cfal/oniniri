@@ -88,7 +88,7 @@ fn window(id: u64, app: &str, ws: u64, col: usize, tile: usize) -> Window {
 }
 
 #[test]
-fn run_future_is_send() {
+fn backend_provides_a_send_worker_and_the_session_logout_command() {
     let (settings_tx, settings_rx) = tokio::sync::watch::channel(Settings::default());
     let (updates_tx, _updates_rx) = tokio::sync::watch::channel(Default::default());
     let (_commands_tx, commands_rx) = tokio::sync::mpsc::channel(1);
@@ -97,7 +97,12 @@ fn run_future_is_send() {
         updates: updates_tx,
         commands: commands_rx,
     };
-    let future = run(ctx);
+    let future = (BACKEND.run)(ctx);
+    assert_eq!(BACKEND.logout.program, "niri");
+    assert_eq!(
+        BACKEND.logout.args,
+        ["msg", "action", "quit", "--skip-confirmation"]
+    );
     fn assert_send<T: Send>(_: &T) {}
     assert_send(&future);
     drop(future);
@@ -2054,6 +2059,45 @@ async fn stacking_on_the_right_reveals_only_the_previous_split_peer() {
 }
 
 #[tokio::test]
+async fn stacking_skips_the_old_peer_after_resize_or_reorder() {
+    for resize in [false, true] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
+        model.set_focus(Some(2));
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut split = desktop_cmd("split-right", "3");
+        split.input = "2".into();
+        exec::handle_command(&path, &mut state, split).await;
+        assert_eq!(state.split_pair.unwrap().ids, [2, 3]);
+        {
+            let mut model = shared.lock().unwrap();
+            if resize {
+                model.set_width(2, 0.7);
+            } else {
+                model.swap_columns(1, 2);
+            }
+            model.set_focus(Some(3));
+            model.clear_actions();
+            sync_windows(&mut state, &model);
+        }
+        let mut stack = desktop_cmd("split-below", "5");
+        stack.input = "3".into();
+        exec::handle_command(&path, &mut state, stack).await;
+        let model = shared.lock().unwrap();
+        assert!(model.columns[&10].contains(&vec![3, 5]));
+        assert_eq!(model.focused, Some(3));
+        assert!(
+            !model
+                .actions
+                .iter()
+                .any(|a| matches!(a, Action::FocusWindow { id: 1 | 2 }))
+        );
+        server.abort();
+    }
+}
+
+#[tokio::test]
 async fn proportional_split_with_gaps_preserves_the_view_without_granting_undo() {
     let mut model = LayoutModel::new();
     model.gap = 16.0;
@@ -2548,7 +2592,11 @@ async fn layout_event_burst_coalesces_preserving_order() {
             workspaces: vec![workspace(10, 1, "eDP-1", true)],
         },
         Event::WindowsChanged {
-            windows: vec![window(1, "Editor", 10, 1, 1)],
+            // The editor only sorts after this marker on the final event.
+            windows: vec![
+                window(1, "Editor", 10, 1, 1),
+                window(2, "Marker", 10, 399, 1),
+            ],
         },
         Event::OverviewOpenedOrClosed { is_open: false },
         Event::ConfigLoaded { failed: false },
@@ -2590,7 +2638,7 @@ async fn layout_event_burst_coalesces_preserving_order() {
                 .screens
                 .first()
                 .and_then(|screen| screen.tasks.first())
-                .is_some_and(|task| task.column == Some(400) && task.tile == 1)
+                .is_some_and(|task| task.id == 2)
             {
                 return snapshot;
             }
@@ -2602,7 +2650,8 @@ async fn layout_event_burst_coalesces_preserving_order() {
     })
     .await
     .expect("final coalesced view not published");
-    assert_eq!(final_view.screens[0].tasks.len(), 1);
+    assert_eq!(final_view.screens[0].tasks.len(), 2);
+    assert_eq!(final_view.screens[0].tasks[1].id, 1);
     assert!(
         publications < 200,
         "burst was not coalesced ({publications} intermediate publications)"

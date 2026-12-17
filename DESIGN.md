@@ -141,6 +141,26 @@ Use one Rust workspace. Keep state, layout math, command planning and protocol f
 | Configuration | One typed module registry supplies defaults, validation, rendering and action names. Watch the parent directory for editor renames. Debounce saves, validate before applying, keep the last good config on failure, and reload only affected modules. Proposed `oniniri check` validates without opening a surface. Never rewrite Niri config automatically. |
 | Input | Share one action dispatcher between pointer gestures and a proposed `oniniri ctl` CLI for Niri bindings. Accept typed commands such as `split next`, `split previous`, `cycle-width` and `panel calendar` over a user-only runtime socket. No arbitrary shell command endpoint. Preserve external shortcuts if the UI exits. |
 
+### Desktop backend
+
+Niri is the only supported compositor. The entry point calls `desktop::detect` once after local commands such as `check` have returned. A backend supplies one worker for all outputs and the command used by the confirmed logout action. The runtime owns the worker lifetime, panel settings, resume notifications and the bounded queue shared by clicks and CLI commands.
+
+Each backend owns its native data structures, IPC, reconnection and validation. The Niri adapter in `src/desktop/niri/` translates columns and tiles into a display-ordered task list. A tree-based adapter could traverse its containers in display order instead. The bar never needs to construct artificial columns for those containers.
+
+* Publish a `Screen` per output with the connector name, logical bounds, focus, connection epoch and ordered tasks. Treat task and workspace IDs as opaque. A focus revision preserves focus changes through coalesced updates.
+* Support `focus` and `close` by ID. Supply window menus under `window-<id>` and build their rows from valid actions. Supply workspace and mode buttons only when supported.
+* Revalidate commands at execution time, particularly after a reconnect or layout change. An epoch of zero is reserved for untargeted or CLI requests that require fresh validation. A UI capability describes what to offer and cannot guarantee a later operation will succeed.
+
+The task strip sends these optional gestures through `Service::Desktop`. The adapter advertises support through `TaskActions` on each task. Paired gestures require both tasks to support the operation.
+
+| Gesture | Command | Target |
+| --- | --- | --- |
+| Click the focused task or double-click | `cycle` or `maximize` | Window ID |
+| Drop at an edge or in the middle | `move-before`, `move-after` or `stack` | Source and destination IDs joined by a comma |
+| Split using Shift or the split control | `split`, `split-right` or `split-below` | Partner ID with the original focus ID in `input` |
+
+The runtime test `injected_desktop_publishes_ordered_tasks_and_receives_shared_commands` exercises this boundary with a small in-memory backend. Adding another compositor would require implementing its adapter and registering its detection in `src/desktop.rs`. The tray, device services and GPUI surfaces remain shared.
+
 ### Tray ownership and recovery
 
 The tray has one owner for the whole session. Run the initial prototype with tray support **off**. In replacement mode claim `org.kde.StatusNotifierWatcher` only after its object is ready. If another watcher owns it, report the conflict and leave it alone.

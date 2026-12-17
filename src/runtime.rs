@@ -15,7 +15,7 @@ use tokio::{
 
 type Server = JoinHandle<Result<()>>;
 
-pub async fn start(config: Config) -> Result<(Frontend, Server)> {
+pub async fn start(config: Config, desktop: desktop::Backend) -> Result<(Frontend, Server)> {
     let initial = Arc::new(config);
     let (configuration, config_rx) = watch::channel(initial.clone());
     let (settings_tx, settings) = watch::channel(Settings {
@@ -53,6 +53,7 @@ pub async fn start(config: Config) -> Result<(Frontend, Server)> {
     let (wake, resume) = watch::channel(());
     let (dirty, updates) = mpsc::channel(1);
     let mut hub = Hub {
+        desktop,
         workers: BTreeMap::new(),
         draining: FuturesUnordered::new(),
         retiring: BTreeSet::new(),
@@ -150,6 +151,7 @@ impl Drop for WorkerTasks {
 }
 
 struct Hub {
+    desktop: desktop::Backend,
     workers: BTreeMap<Service, Worker>,
     // Only a new worker of the same kind has to wait for admitted writes.
     draining: FuturesUnordered<BoxFuture<'static, Service>>,
@@ -252,10 +254,11 @@ impl Hub {
             updates,
             commands: rx,
         };
+        let desktop = self.desktop;
         let service = tokio::spawn(async move {
             match key {
-                Service::Desktop => desktop::run(ctx).await,
-                Service::System => system::run(ctx).await,
+                Service::Desktop => (desktop.run)(ctx).await,
+                Service::System => system::run(ctx, desktop.logout).await,
                 Service::Network => network::run(ctx).await,
                 Service::Audio => audio::run(ctx).await,
                 Service::Tray => tray::run(ctx).await,
@@ -368,6 +371,98 @@ async fn resumes(wake: watch::Sender<()>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // An adapter with no columns, display modes or optional gestures. Exercise
+    // the real hub without a compositor socket, session bus or hardware.
+    const TEST_DESKTOP: desktop::Backend = desktop::Backend {
+        logout: desktop::LogoutCommand {
+            program: "test-session",
+            args: &["quit"],
+        },
+        run: |mut ctx| {
+            Box::pin(async move {
+                let mut screen = Screen {
+                    name: "Virtual".into(),
+                    epoch: 7,
+                    tasks: [42, 11]
+                        .map(|id| Task {
+                            id,
+                            ..Default::default()
+                        })
+                        .into(),
+                    ..Default::default()
+                };
+                loop {
+                    ctx.publish(View {
+                        screens: vec![screen.clone()],
+                        ..Default::default()
+                    });
+                    let Some(cmd) = ctx.commands.recv().await else {
+                        break;
+                    };
+                    assert_eq!(cmd.service, Service::Desktop);
+                    assert_eq!(cmd.verb, "focus");
+                    for task in &mut screen.tasks {
+                        task.focused = cmd.target == task.id.to_string();
+                    }
+                }
+            })
+        },
+    };
+
+    #[tokio::test]
+    async fn injected_desktop_publishes_ordered_tasks_and_receives_shared_commands() {
+        async fn updated(view: &mut watch::Receiver<Arc<View>>) {
+            tokio::time::timeout(Duration::from_secs(2), view.changed())
+                .await
+                .unwrap()
+                .unwrap();
+        }
+
+        let mut settings = Settings::default();
+        Arc::make_mut(&mut settings.config).bar.right.clear();
+        let (commands, rx) = mpsc::channel(4);
+        let (routes, public) = watch::channel(BTreeMap::new());
+        let mut hub = Hub {
+            desktop: TEST_DESKTOP,
+            workers: BTreeMap::new(),
+            draining: FuturesUnordered::new(),
+            retiring: BTreeSet::new(),
+            settings: watch::channel(settings).1,
+            dirty: mpsc::channel(1).0,
+            routes,
+            resume: watch::channel(()).1,
+        };
+        hub.install(Service::Desktop, commands.clone(), rx);
+        hub.reconcile();
+        let mut view = hub.workers[&Service::Desktop].view.clone();
+        updated(&mut view).await;
+        let snapshot = hub.snapshot(None);
+        let screen = &snapshot.screens()[0];
+        assert_eq!(screen.name, "Virtual");
+        assert_eq!(
+            screen.tasks.iter().map(|t| t.id).collect::<Vec<_>>(),
+            [42, 11]
+        );
+        assert!(
+            screen
+                .tasks
+                .iter()
+                .all(|t| t.actions == TaskActions::default())
+        );
+        assert!(screen.rates.is_empty());
+        let mut click = Command::new(Service::Desktop, "focus", "11");
+        click.epoch = screen.epoch;
+        public.borrow()[&Service::Desktop].try_send(click).unwrap();
+        updated(&mut view).await;
+        assert!(hub.snapshot(None).screens()[0].tasks[1].focused);
+        commands
+            .try_send(Command::new(Service::Desktop, "focus", "42"))
+            .unwrap();
+        updated(&mut view).await;
+        assert!(hub.snapshot(None).screens()[0].tasks[0].focused);
+    }
+
     #[test]
     fn panels_never_request_tray_ownership() {
         let mut settings = Settings {
@@ -479,6 +574,7 @@ mod tests {
                 },
             };
             let mut hub = Hub {
+                desktop: TEST_DESKTOP,
                 workers: BTreeMap::from([(key, worker)]),
                 draining: FuturesUnordered::new(),
                 retiring: BTreeSet::new(),

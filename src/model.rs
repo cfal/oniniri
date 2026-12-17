@@ -173,16 +173,35 @@ pub struct Panel {
     pub radio: Option<bool>,
     pub rows: Vec<Row>,
 }
+/// The backend decides which layout operations this task can participate in.
+/// A focus-only backend can leave these at their defaults.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct TaskActions {
+    pub cycle: bool,
+    pub maximize: bool,
+    pub reorder: bool,
+    pub stack: bool,
+    pub split: SplitSupport,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SplitSupport {
+    /// Don't offer a split control.
+    #[default]
+    Unsupported,
+    Available,
+    /// The user can get an explanation even if siblings are hidden.
+    Stacked,
+    Unknown,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Task {
     pub id: u64,
     pub title: String,
     pub app_id: String,
     pub workspace: u64,
-    pub column: Option<usize>,
-    pub tile: usize,
-    /// True even if all the other members of this column are hidden.
-    pub stacked: bool,
+    pub actions: TaskActions,
     pub focused: bool,
     pub urgent: bool,
     pub casting: bool,

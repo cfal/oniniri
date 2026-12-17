@@ -2,7 +2,9 @@
 
 use super::plan;
 use super::state::NiriState;
-use crate::model::{Action, Command, Item, Panel, Row, Screen, Service, Task, View};
+use crate::model::{
+    Action, Command, Item, Panel, Row, Screen, Service, SplitSupport, Task, TaskActions, View,
+};
 use niri_ipc::{CastTarget, Output, Window, Workspace};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -232,26 +234,33 @@ fn task_from_window(
     casting: &BTreeSet<u64>,
     stacked: bool,
 ) -> Task {
-    let (column, tile) = if window.is_floating {
-        (None, 0)
+    // Niri uses one-based tile positions. Include hidden siblings when
+    // deciding if this window is the sole occupant of its column.
+    let split = if window.is_floating {
+        SplitSupport::Unsupported
+    } else if stacked {
+        SplitSupport::Stacked
+    } else if matches!(plan::tiled_pos(window), Some((1.., 1))) {
+        SplitSupport::Available
     } else {
-        match window.layout.pos_in_scrolling_layout {
-            Some((col, tile)) => (Some(col), tile),
-            None => (None, 0),
-        }
+        SplitSupport::Unknown
     };
     Task {
         id: window.id,
         title: truncate(window.title.as_deref().unwrap_or(""), 512),
         app_id: truncate(window.app_id.as_deref().unwrap_or(""), 256),
         workspace: workspace_id,
-        column,
-        tile,
+        actions: TaskActions {
+            cycle: !window.is_floating,
+            maximize: true,
+            reorder: !window.is_floating,
+            stack: !window.is_floating,
+            split,
+        },
         focused: window.is_focused,
         urgent: window.is_urgent,
         casting: casting.contains(&window.id),
         floating: window.is_floating,
-        stacked,
     }
 }
 
@@ -266,24 +275,20 @@ fn build_tasks_and_workspace(
     let Some(displayed) = displayed_workspace(state, output_name, visible_workspaces) else {
         return (Vec::new(), None);
     };
-    let mut tasks: Vec<Task> = state
+    let mut visible: Vec<_> = state
         .windows
         .values()
         .filter(|window| window.workspace_id == Some(displayed.id))
         .filter(|window| !plan::is_hidden(window.app_id.as_deref(), hidden))
-        .map(|window| {
-            let stacked = !window.is_floating && shared.is_stacked(window.id);
-            task_from_window(window, displayed.id, casting, stacked)
-        })
         .collect();
-    tasks.sort_by_key(|task| {
-        let col_key = if task.floating {
-            usize::MAX
-        } else {
-            task.column.unwrap_or(usize::MAX)
-        };
-        (task.floating, col_key, task.tile, task.id)
+    visible.sort_unstable_by_key(|window| {
+        let (column, tile) = plan::tiled_pos(window).unwrap_or((usize::MAX, 0));
+        (window.is_floating, column, tile, window.id)
     });
+    let tasks = visible
+        .into_iter()
+        .map(|window| task_from_window(window, displayed.id, casting, shared.is_stacked(window.id)))
+        .collect();
 
     let ordinary_count = workspaces_on_output(state, output_name)
         .into_iter()
@@ -1321,6 +1326,27 @@ mod tests {
     }
 
     #[test]
+    fn only_known_single_tiles_advertise_splits() {
+        for position in [None, Some((0, 1)), Some((2, 0)), Some((2, 2))] {
+            let mut state = ready_state();
+            state
+                .windows
+                .get_mut(&2)
+                .unwrap()
+                .layout
+                .pos_in_scrolling_layout = position;
+            let view = build_view(&state, &[]);
+            let task = view
+                .screens
+                .iter()
+                .flat_map(|s| &s.tasks)
+                .find(|t| t.id == 2)
+                .unwrap();
+            assert!(task.actions.split == SplitSupport::Unknown);
+        }
+    }
+
+    #[test]
     fn screens_geometry_tasks_order_and_hidden_rules() {
         let state = ready_state();
         let view = build_view(&state, &[]);
@@ -1333,13 +1359,12 @@ mod tests {
         assert!(edp.tasks[0].focused);
         assert!(edp.tasks[0].casting);
         assert!(edp.tasks[1].urgent);
-        assert_eq!(edp.tasks[2].column, Some(3));
-        assert_eq!(edp.tasks[2].tile, 1);
-        assert_eq!(edp.tasks[3].tile, 2);
+        assert!(edp.tasks[0].actions.reorder && edp.tasks[0].actions.stack);
+        assert!(edp.tasks[0].actions.cycle && edp.tasks[0].actions.maximize);
         let float = edp.tasks.last().unwrap();
         assert!(float.floating);
-        assert_eq!(float.column, None);
-        assert_eq!(float.tile, 0);
+        assert!(!float.actions.cycle && !float.actions.stack && !float.actions.reorder);
+        assert!(float.actions.maximize);
         assert!(!edp.tasks.iter().any(|t| t.id == 6 || t.id == 7));
         // Only active workspace 10 is shown, not workspace 11 or terminal 12.
         assert!(edp.tasks.iter().all(|t| t.workspace == 10));
@@ -1347,11 +1372,11 @@ mod tests {
         assert!(edp.focused);
         assert_eq!(edp.global_focus, Some(1));
         assert_eq!(edp.focus_revision, state.focus_revision);
-        assert!(!edp.tasks[0].stacked);
-        assert!(!edp.tasks[1].stacked);
-        assert!(edp.tasks[2].stacked);
-        assert!(edp.tasks[3].stacked);
-        assert!(!edp.tasks[4].stacked);
+        assert!(edp.tasks[0].actions.split == SplitSupport::Available);
+        assert!(edp.tasks[1].actions.split == SplitSupport::Available);
+        assert!(edp.tasks[2].actions.split == SplitSupport::Stacked);
+        assert!(edp.tasks[3].actions.split == SplitSupport::Stacked);
+        assert!(edp.tasks[4].actions.split == SplitSupport::Unsupported);
         let hdmi = view.screens.iter().find(|s| s.name == "HDMI-A-1").unwrap();
         assert_eq!(hdmi.tasks.len(), 1);
         assert_eq!(hdmi.tasks[0].id, 9);
@@ -2320,8 +2345,24 @@ mod tests {
         let view = build_view_for_panel(&state, &hidden, Some("window-3"));
         let tasks = &view.screens[0].tasks;
         assert_eq!(tasks.len(), 2);
-        assert!(tasks.iter().find(|task| task.id == 1).unwrap().stacked);
-        assert!(!tasks.iter().find(|task| task.id == 3).unwrap().stacked);
+        assert!(
+            tasks
+                .iter()
+                .find(|task| task.id == 1)
+                .unwrap()
+                .actions
+                .split
+                == SplitSupport::Stacked
+        );
+        assert!(
+            tasks
+                .iter()
+                .find(|task| task.id == 3)
+                .unwrap()
+                .actions
+                .split
+                == SplitSupport::Available
+        );
         assert_eq!(view.screens[0].global_focus, Some(1));
         let split3 = view.panels["window-3"]
             .rows
@@ -2450,7 +2491,12 @@ mod tests {
         state.apply_event(niri_ipc::Event::WindowsChanged { windows });
         let view = build_view_for_panel(&state, &[], Some("window-1"));
         assert_eq!(view.screens[0].tasks.len(), 2000);
-        assert!(view.screens[0].tasks.iter().all(|task| task.stacked));
+        assert!(
+            view.screens[0]
+                .tasks
+                .iter()
+                .all(|task| task.actions.split == SplitSupport::Stacked)
+        );
         assert_eq!(view.screens[0].global_focus, Some(1));
         assert!(!view.panels["window-1"].rows.is_empty());
         assert!(view.panels["window-2"].rows.is_empty());

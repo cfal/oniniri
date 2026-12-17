@@ -58,6 +58,14 @@ sway --config "$PWD/sway.conf" >sway.log 2>&1 &
 outer=$!
 wait_for test -S wayland-1
 export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$PWD/sway-ipc.$UID.$outer.sock
+# The outer compositor only hosts the test. Offline commands still work
+# here, but the bar needs a supported desktop before it starts services.
+"$app" check >/dev/null
+if timeout 4 "$app" --no-tray >unsupported.log 2>&1; then
+    echo 'Unexpected bar startup without a supported desktop' >&2
+    exit 1
+fi
+grep -Fq 'Start Oniniri from a Niri session' unsupported.log
 niri -c "$PWD/niri.kdl" >niri.log 2>&1 &
 nested=$!
 wait_for test -S wayland-2

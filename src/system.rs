@@ -5,6 +5,7 @@
 //! bounded timers, and detailed CPU data is sampled only while its panel is
 //! visible. Backlight writes happen only in response to an explicit command.
 
+use crate::desktop::LogoutCommand;
 use crate::model::{
     Action, Command, Config, Context, Icon, Indicator, Item, Panel, Row, Service, Settings, View,
 };
@@ -32,15 +33,15 @@ const MAX_BATTERY_SECONDS: i64 = 30 * 24 * 60 * 60;
 // ---------------------------------------------------------------------------
 
 /// Run the system service until the command channel closes.
-pub async fn run(ctx: Context) {
-    run_engine(ctx, EngineEnv::system()).await;
+pub async fn run(ctx: Context, logout: LogoutCommand) {
+    run_engine(ctx, EngineEnv::system(logout)).await;
 }
 
 // Compile-time check that the public future is Send.
 #[allow(dead_code)]
-fn _run_future_is_send(ctx: Context) {
+fn _run_future_is_send(ctx: Context, logout: LogoutCommand) {
     fn check<F: std::future::Future + Send>(_: F) {}
-    check(run(ctx));
+    check(run(ctx, logout));
 }
 
 // ---------------------------------------------------------------------------
@@ -1280,9 +1281,9 @@ impl SessionAction {
         }
     }
 
-    fn command(self) -> (&'static str, &'static [&'static str]) {
+    fn command(self, logout: LogoutCommand) -> (&'static str, &'static [&'static str]) {
         match self {
-            Self::Logout => ("niri", &["msg", "action", "quit", "--skip-confirmation"]),
+            Self::Logout => (logout.program, logout.args),
             // Going through systemctl lets configured logind before-sleep hooks (such as
             // swayidle/swaylock) run, without replacing them.
             Self::Suspend => ("systemctl", &["suspend"]),
@@ -1294,7 +1295,9 @@ impl SessionAction {
 
 #[derive(Clone)]
 enum SessionRunner {
-    System,
+    System {
+        logout: LogoutCommand,
+    },
     #[cfg(test)]
     Recording {
         actions: Arc<Mutex<Vec<SessionAction>>>,
@@ -1304,8 +1307,8 @@ enum SessionRunner {
 
 async fn run_session_action(runner: &SessionRunner, action: SessionAction) -> Result<(), String> {
     match runner {
-        SessionRunner::System => {
-            let (program, args) = action.command();
+        SessionRunner::System { logout } => {
+            let (program, args) = action.command(*logout);
             let mut command = tokio::process::Command::new(program);
             command
                 .args(args)
@@ -1343,11 +1346,11 @@ struct Backend {
 }
 
 impl Backend {
-    fn system() -> Self {
+    fn system(logout: LogoutCommand) -> Self {
         Self {
             brightness: BrightnessWriter::System,
             profiles: ProfileBackend::System,
-            session: SessionRunner::System,
+            session: SessionRunner::System { logout },
         }
     }
 }
@@ -1361,11 +1364,11 @@ struct EngineEnv {
 }
 
 impl EngineEnv {
-    fn system() -> Self {
+    fn system(logout: LogoutCommand) -> Self {
         Self {
             paths: Paths::system(),
             timers: Timers::system(),
-            backend: Backend::system(),
+            backend: Backend::system(logout),
             use_bus: true,
         }
     }
@@ -3523,6 +3526,34 @@ mod tests {
         assert!(!view.panels.contains_key("cpu"));
     }
 
+    const TEST_LOGOUT: LogoutCommand = LogoutCommand {
+        program: "fake-logout",
+        args: &["--end-session", "--now"],
+    };
+
+    #[test]
+    fn injected_logout_command_is_used_only_for_logout() {
+        for logout in [
+            TEST_LOGOUT,
+            LogoutCommand {
+                program: "other-logout",
+                args: &[],
+            },
+        ] {
+            assert_eq!(
+                SessionAction::Logout.command(logout),
+                (logout.program, logout.args)
+            );
+            for (action, verb) in [
+                (SessionAction::Suspend, "suspend"),
+                (SessionAction::Reboot, "reboot"),
+                (SessionAction::Shutdown, "poweroff"),
+            ] {
+                assert_eq!(action.command(logout), ("systemctl", &[verb][..]));
+            }
+        }
+    }
+
     #[test]
     fn disabled_buttons_and_confirmed_session_actions_in_views() {
         let mut state = base_state();
@@ -3581,7 +3612,7 @@ mod tests {
         // Suspend goes through systemctl so configured logind before-sleep
         // hooks (such as swayidle/swaylock) still run, without guaranteeing one.
         assert_eq!(
-            SessionAction::Suspend.command(),
+            SessionAction::Suspend.command(TEST_LOGOUT),
             ("systemctl", &["suspend"][..])
         );
         let suspend_message = SessionAction::Suspend.message();
