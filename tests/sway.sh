@@ -154,7 +154,7 @@ CFG
     wait_for pair
     open C
     c=$(winid C)
-    wait_for tree "any(..|objects; .name?==\"3\" and .nodes[0].id==$c and .nodes[0].rect.width==1440)"
+    wait_for tree "any(..|objects; .name?==\"3\" and .nodes[0].id==$c and .nodes[0].rect.width==1440 and .nodes[0].rect.height==870)"
     wait_for active 1200
     wait_for pair
     echo 'Startup adopted a 40/60 pair and solo placement skipped reserved workspace 2'
@@ -180,6 +180,13 @@ sys.exit(not all(abs(a-b)<8 for a,b in zip(parts[3][:3],(17,24,33))))'
     wtype -M alt -k Tab -m alt
     wait_for focus "$c"
     wtype -M alt -M shift -k Tab -s 350 -m shift -m alt
+    wait_for focus "$a"
+    wait_for active 240
+    # The frozen order is A, C, B. Advancing twice must skip C without
+    # visiting its workspace and leave A as the previous selection.
+    wtype -M alt -k Tab -s 350 -k Tab -s 250 -m alt
+    wait_for focus "$b"
+    wtype -M alt -k Tab -m alt
     wait_for focus "$a"
     wait_for active 240
     echo 'Held, cancelled, quick and reverse Alt+Tab selected by window history'
@@ -233,6 +240,19 @@ sys.exit(not all(abs(a-b)<8 for a,b in zip(parts[3][:3],(17,24,33))))'
     wait_for focus "$f"
     tree "any(..|objects; .id?==$e and .visible and .rect.x==0)"
     echo 'A secondary bar kept its layout on that output and Alt+Tab crossed displays'
+
+    # The new bar height acknowledges the config reload. Remove the reservation
+    # so it cannot mask accidental automatic placement on workspace 2.
+    sed -i -e '/^right =/a height = 32' -e '/^reserved_workspaces/d' \
+        -e 's/"solo"/"manual"/' -e 's/"E"/"H"/g' config/oniniri/config.toml
+    wait_for tree "any(..|objects; .id?==$f and .rect.y==32)"
+    open G
+    g=$(winid G)
+    swaymsg -q 'layout tabbed'
+    "$app" ctl open alone
+    wait_for tree 'any(..|objects; .app_id?=="H" and .focused and .rect.width==1440 and .rect.height==868)'
+    tree "any(..|objects; .layout?==\"tabbed\" and ([.nodes[].id]|sort)==[$f,$g])"
+    echo 'Manual placement preserved native tabs and an explicit solo launch filled the area below the bar'
     "$app" ctl quit
     wait "$bar"
     exit 0
