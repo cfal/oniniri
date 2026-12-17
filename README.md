@@ -1,6 +1,6 @@
 # Oniniri
 
-Oniniri is a Wayland top bar with window buttons, Quick Settings and a system tray for Niri and Sway. Each monitor shows the tasks on its active workspace. The bar follows Niri's column order or Sway's container tree. One GPUI application shares device state and the tray across monitors.
+Oniniri is a Wayland top bar with window buttons, Quick Settings and a system tray for Niri and Sway. By default, each monitor shows the tasks on its active workspace. The bar follows Niri's column order or Sway's container tree. One GPUI application shares device state and the tray across monitors.
 
 ## Build and try it
 
@@ -43,11 +43,42 @@ exec ~/.local/bin/oniniri
 
 Oniniri reads `SWAYSOCK` from Sway and `NIRI_SOCKET` from Niri. If both are set in a nested session, it checks the Wayland display in Niri's socket name and falls back to the desktop name for custom socket paths. If detection is ambiguous, unset the outer session's socket variable before starting the bar.
 
-On Sway, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. Clicking a focused tile cycles through half width, one third and fullscreen when the layout permits. Fullscreen covers the bar. Use Sway's default Super+F to leave fullscreen or run `oniniri ctl cycle-width` to return to half width. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
+With the default Sway settings, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. Clicking a focused tile cycles through half width, one third and fullscreen when the layout permits. Fullscreen covers the bar. Use Sway's default Super+F to leave fullscreen or run `oniniri ctl cycle-width` to return to half width. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
+
+### Optional Sway workspace layouts
+
+Set `layout_mode` in `~/.config/oniniri/config.toml` to keep window buttons across workspace changes. The setting only affects Sway.
+
+```toml
+[sway]
+layout_mode = "solo"
+```
+
+| Mode | Window buttons on each monitor | New tiled windows |
+| --- | --- | --- |
+| `native` (default) | Current workspace | Sway places them |
+| `manual` | All workspaces on this monitor | Sway places them unless you request a layout |
+| `solo` | All workspaces on this monitor | Open alone below the bar, using an empty current workspace or a free number |
+
+In `manual` and `solo`, selecting a window recalls its current workspace and focuses the window. Repeat clicks leave sizes alone. Windows on screen have a blue-gray background. Matching numbers identify tiles in the same layout. Starting Oniniri adopts your open windows in place.
+
+- To add a window from another workspace on the same monitor, focus the destination tile. Click the other window's split button to put it on the right, or right-click that button to put it below.
+- To take a tile out of a layout, right-click its window button and choose **Separate**. Its neighbors reclaim the space.
+- To open a new terminal, right-click the focused tile's button and choose **Open alone**, **Open beside** or **Open below**. The corresponding commands are `oniniri ctl open alone`, `oniniri ctl open beside` and `oniniri ctl open below`.
+
+For keyboard switching, install the sample bindings from the repository, add `include ~/.config/sway/oniniri-bindings.conf` once to your Sway config and run `swaymsg reload`. Remove conflicting shortcuts before reloading. Omit the include if you use a separate switcher or return to `native`.
+
+```sh
+install -Dm644 examples/sway-bindings.conf ~/.config/sway/oniniri-bindings.conf
+```
+
+Hold Alt and press Tab to preview recently focused windows across all monitors. Shift+Tab goes back. Release Alt to select, or press Escape to cancel. Super+Shift+Enter opens a terminal beside the focused tile and Super+Ctrl+Enter opens one below it.
+
+For apps with Sway placement rules, put exact app IDs in `sway.native_apps` and assigned workspace numbers in `sway.reserved_workspaces`. Automatic placement skips floating windows, scratchpads and hidden apps. The default terminal is Kitty. Define named argument lists under `[sway.launchers]` to override `terminal` or use a command such as `oniniri ctl open below editor`. A join requires a window owned by the launched process within ten seconds. Apps that reuse another process may need the split button instead.
 
 ### Window groups
 
-Buttons with the same small number belong to the same group. Sway reports tabbed and stacked groups. Niri reports columns containing multiple windows. Numbering starts at 1 in button order on each workspace. A group needs at least two visible buttons to get a number. The yellow edge marks the focused window.
+Buttons with the same small number belong to the same group. In native mode, Sway reports tabbed and stacked groups. Niri reports columns containing multiple windows. Numbering starts at 1 in button order on each workspace. In the default mode a group needs at least two visible buttons to get a number. In workspace modes a filtered sibling still counts toward a shared layout. The yellow edge marks the focused window.
 
 ### Using the Niri strip
 
@@ -121,9 +152,10 @@ cargo +1.100.0 clippy --locked --all-targets -- -D warnings
 cargo +1.100.0 build --locked
 tests/nested.sh target/debug/oniniri
 tests/sway.sh target/debug/oniniri
+tests/sway.sh target/debug/oniniri --layouts
 ```
 
-The Sway test starts a headless compositor with a private home directory and bus. It uses Kitty, swaymsg, dbus-run-session, jq, wtype, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
+The Sway test starts a headless compositor with a private home directory and bus. It uses Kitty, swaymsg, dbus-run-session, jq, wtype, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug. The `--layouts` run checks solo placement, split and separate actions, nested layout recall and Alt+Tab across two virtual monitors.
 
 The nested Niri test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
 

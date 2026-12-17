@@ -1,5 +1,5 @@
 # Place at ~/.config/oniniri/config.toml. All fields are optional.
-# Use exact application IDs from niri msg windows.
+# Use exact application IDs from niri msg windows or swaymsg -t get_tree.
 hidden_apps = []
 
 [bar]
@@ -9,6 +9,18 @@ right = [
   "tray", "sound", "bluetooth", "network",
   "brightness", "power", "clock", "speed",
 ]
+
+[sway]
+# native = current workspace, manual = all layouts, solo = new windows open alone.
+layout_mode = "native"
+# Keep numbers assigned to outputs and apps with their own rules out of auto-placement.
+reserved_workspaces = []
+native_apps = []
+
+# Named programs run directly. Use oniniri ctl open beside editor.
+# [sway.launchers]
+# terminal = ["kitty"]
+# editor = ["kitty", "nvim"]
 
 [speed]
 # Count physical links once. Omit the VPN tunnel to avoid double counting.
