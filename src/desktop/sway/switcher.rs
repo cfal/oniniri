@@ -99,6 +99,8 @@ impl Switcher {
                     &w.title
                 };
                 Some(SwitchEntry {
+                    app_id: w.app_id.clone(),
+                    toplevel: w.foreign_toplevel_identifier.clone(),
                     title: title.split_whitespace().collect::<Vec<_>>().join(" "),
                     location: if layout.outputs.len() == 1 {
                         format!("Workspace {}", ws.name)
@@ -143,6 +145,7 @@ mod tests {
                 .map(|id| Window {
                     id,
                     workspace: id % 2,
+                    foreign_toplevel_identifier: Some(format!("handle-{id}")),
                     app_id: match id {
                         4 => "sway.f1.ghostty",
                         5 => "skip",
@@ -178,6 +181,9 @@ mod tests {
         switcher.advance(&l, &c, false);
         let preview = switcher.preview(&l, 1).unwrap();
         assert_eq!((preview.selected, preview.labels.len()), (1, 3));
+        let selected = &preview.labels[preview.selected];
+        assert_eq!(selected.app_id, "same");
+        assert_eq!(selected.toplevel.as_deref(), Some("handle-3"));
         assert_eq!(switcher.cycle.as_ref().unwrap().order, [1, 3, 2]);
         l.focused = None;
         l.layer_fallback = Some(2);

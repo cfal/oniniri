@@ -53,6 +53,7 @@ pub(super) struct Window {
     pub id: u64,
     pub workspace: u64,
     pub title: String,
+    pub foreign_toplevel_identifier: Option<String>,
     pub app_id: String,
     pub rect: Rect,
     pub floating: bool,
@@ -103,6 +104,7 @@ struct Node {
     #[serde(default)]
     fullscreen_mode: u8,
     app_id: Option<String>,
+    foreign_toplevel_identifier: Option<String>,
     window_properties: Option<X11>,
     pid: Option<i64>,
     shell: Option<String>,
@@ -186,6 +188,10 @@ impl Node {
                     .take(512)
                     .collect(),
                 app_id: app_id.chars().take(256).collect(),
+                foreign_toplevel_identifier: self
+                    .foreign_toplevel_identifier
+                    .clone()
+                    .filter(|id| !id.is_empty() && id.len() <= 32),
                 rect: self.rect,
                 floating,
                 urgent: self.urgent,
@@ -350,7 +356,7 @@ mod tests {
             {"type":"output","id":3,"name":"DP-1","rect":rect,"nodes":[
                 {"type":"workspace","id":4,"name":"dev","rect":rect,"focus":[5,8],"nodes":[
                     {"type":"con","id":5,"rect":rect,"layout":"tabbed","focus":[7,6],"nodes":[
-                        {"type":"con","id":6,"rect":rect,"name":"Hidden tab","app_id":"editor","visible":false},
+                        {"type":"con","id":6,"rect":rect,"name":"Hidden tab","foreign_toplevel_identifier":"opaque","app_id":"editor","visible":false},
                         {"type":"con","id":7,"rect":rect,"focused":true,"name":"X","window_properties":{"class":"Legacy"}}
                     ]}
                 ],"floating_nodes":[{"type":"floating_con","id":8,"rect":rect,"app_id":"float","urgent":true}]},
@@ -367,6 +373,21 @@ mod tests {
             [6, 7, 8, 10]
         );
         assert_eq!(layout.focused, Some(7));
+        assert_eq!(
+            layout
+                .window(6)
+                .unwrap()
+                .foreign_toplevel_identifier
+                .as_deref(),
+            Some("opaque")
+        );
+        assert!(
+            layout
+                .window(7)
+                .unwrap()
+                .foreign_toplevel_identifier
+                .is_none()
+        );
         assert_eq!(layout.window(7).unwrap().app_id, "Legacy");
         assert!(layout.window(8).unwrap().floating && layout.window(8).unwrap().urgent);
         assert!(layout.on_screen(layout.window(6).unwrap()));

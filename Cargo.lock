@@ -3510,6 +3510,7 @@ dependencies = [
  "niri-ipc",
  "notify",
  "raw-window-handle",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

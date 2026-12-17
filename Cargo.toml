@@ -22,8 +22,9 @@ toml = "0.9"
 zbus = { version = "5.12", default-features = false, features = ["tokio", "blocking-api"] }
 wayland-client = "0.31"
 raw-window-handle = "0.6"
+rustix = { version = "1.1", features = ["event", "fs"] }
 wayland-backend = { version = "0.3", features = ["client_system"] }
-wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable", "staging"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -81,7 +81,15 @@ has_keyboard() { swaymsg -rt get_seats | jq -e 'any(.[]; .capabilities >= 3)' >/
 wait_for has_keyboard
 tree() { swaymsg -rt get_tree | jq -e "$1" >/dev/null; }
 open() {
-    kitty --config NONE --class "$1" --title "$1" -o linux_display_server=wayland -o confirm_os_window_close=0 sleep 90 >"$1.log" 2>&1 &
+    local palette=()
+    if [[ $layouts == --layouts ]]; then
+        case "$1" in
+            A) palette=(-o "background=#1f6846");;
+            B) palette=(-o "background=#8c2246");;
+            C) palette=(-o "background=#22589e");;
+        esac
+    fi
+    kitty --config NONE "${palette[@]}" --class "$1" --title "$1" -o linux_display_server=wayland -o confirm_os_window_close=0 sleep 90 >"$1.log" 2>&1 &
     wait_for tree "any(..|objects;.app_id?==\"$1\" and .focused)"
 }
 winid() { swaymsg -rt get_tree|jq -r --arg a "$1" '..|objects|select(.app_id?==$a)|.id'; }
@@ -159,13 +167,16 @@ CFG
     wait_for pair
     echo 'Startup adopted a 40/60 pair and solo placement skipped reserved workspace 2'
 
-    # A real overlay must paint while Alt is down, with C still visible.
+    # C stays visible. From left to right expect C, selected B and A.
+    # The two hidden terminals have different background colors.
     picker_visible() {
-        grim -s 1 -g '480,370 3x3' -t ppm - | python3 -c '
+        grim -s 1 -g '0,400 1440x1' -t ppm - | python3 -c '
 import sys
-parts=sys.stdin.buffer.read().split(b"\n",3)
-assert parts[:3]==[b"P6",b"3 3",b"255"] and len(parts[3])==27
-sys.exit(not all(abs(a-b)<8 for a,b in zip(parts[3][:3],(17,24,33))))'
+parts = sys.stdin.buffer.read().split(b"\n", 3)
+assert parts[:3] == [b"P6", b"1440 1", b"255"] and len(parts[3]) == 4320
+colors = {304:(34,88,158), 518:(246,200,95), 720:(140,34,70), 1136:(31,104,70)}
+sys.exit(not all(all(abs(a-b)<8 for a,b in zip(parts[3][3*x:3*x+3], rgb))
+                 for x, rgb in colors.items()))'
     }
     wtype -M alt -k Tab -s 1800 -m alt &
     chord=$!

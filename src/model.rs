@@ -269,6 +269,9 @@ pub struct SwitchPreview {
 
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct SwitchEntry {
+    pub app_id: String,
+    /// Opaque Wayland handle for this exact surface, never a focus target.
+    pub toplevel: Option<String>,
     pub title: String,
     pub location: String,
 }

@@ -1,5 +1,6 @@
 //! Short-lived keyboard layer. The compositor supplies the cycle bindings.
 //! Alt release commits, and a lost surface can only cancel the preview.
+mod capture;
 use super::*;
 use gpui::{FocusHandle, KeyDownEvent, ModifiersChangedEvent, WeakEntity, Window, div, rgb};
 
@@ -15,7 +16,11 @@ struct Surface {
     shell: WeakEntity<Shell>,
     preview: SwitchPreview,
     focus: FocusHandle,
-    capacity: usize,
+    layout: CardLayout,
+    icons: IconView,
+    visible: Vec<String>,
+    images: HashMap<String, Arc<gpui::RenderImage>>,
+    capture: Option<Task<()>>,
     activation: Option<Subscription>,
 }
 
@@ -39,6 +44,7 @@ impl Shell {
                     let _ = handle.update(cx, |surface, _, cx| {
                         if surface.preview != *preview {
                             surface.preview = preview.clone();
+                            surface.load_cards(cx);
                             cx.notify();
                         }
                     });
@@ -70,13 +76,12 @@ impl Shell {
         let Some(preview) = self.preview().cloned() else {
             return;
         };
-        let capacity = preview
-            .labels
-            .len()
-            .min(9)
-            .min(((slot.display.height - 80.) / 36.).max(1.) as usize);
-        let width = (slot.display.width - 36.).clamp(1., 520.);
-        let height = capacity as f32 * 36. + 54.;
+        let layout = CardLayout::new(
+            slot.display.width,
+            slot.display.height,
+            preview.labels.len(),
+        );
+        let icons = self.icons.clone();
         let options = WindowOptions {
             kind: WindowKind::LayerShell(LayerShellOptions {
                 namespace: "oniniri-switcher".into(),
@@ -89,7 +94,7 @@ impl Shell {
             titlebar: None,
             window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                 point(px(0.), px(0.)),
-                size(px(width), px(height)),
+                size(px(layout.width), px(layout.height)),
             ))),
             display_id: Some(slot.display_id),
             app_id: Some(layout::APP_ID.into()),
@@ -102,7 +107,11 @@ impl Shell {
                 shell,
                 preview,
                 focus: cx.focus_handle(),
-                capacity,
+                layout,
+                icons,
+                visible: Vec::new(),
+                images: HashMap::new(),
+                capture: None,
                 activation: None,
             })
         });
@@ -190,6 +199,13 @@ impl Surface {
     }
 
     fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        cx.on_release(|surface, cx| {
+            for (_, image) in surface.images.drain() {
+                cx.drop_image(image, None);
+            }
+        })
+        .detach();
+        self.load_cards(cx);
         window.focus(&self.focus, cx);
         window.set_input_region(Some(&[]));
         self.activation = Some(cx.observe_window_activation(window, |this, window, cx| {
@@ -226,23 +242,203 @@ impl Surface {
     }
 }
 
-impl Render for Surface {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let preview = &self.preview;
+const INSET: f32 = 16.;
+const GAP: f32 = 12.;
+const FRAME: f32 = 10.;
+const CAPTION: f32 = 52.;
+const FOOTER: f32 = 30.;
+
+#[derive(Clone, Copy)]
+struct CardLayout {
+    capacity: usize,
+    card: f32,
+    image: f32,
+    width: f32,
+    height: f32,
+}
+
+impl CardLayout {
+    fn new(width: f32, height: f32, count: usize) -> Self {
+        let room = (width - 64. - 2. * INSET).max(1.);
+        let capacity = (((room + GAP) / (288. + GAP)) as usize)
+            .clamp(1, 5)
+            .min(count.max(1));
+        let gaps = (capacity - 1) as f32 * GAP;
+        let card = ((room - gaps) / capacity as f32).floor().min(404.);
+        let fixed = 2. * (INSET + FRAME) + CAPTION + FOOTER;
+        let image = ((card - 2. * FRAME) * 0.625)
+            .round()
+            .min(height - fixed - 40.)
+            .max(1.);
+        Self {
+            capacity,
+            card,
+            image,
+            width: 2. * INSET + gaps + card * capacity as f32,
+            height: image + fixed,
+        }
+    }
+
+    fn range(self, preview: &SwitchPreview) -> std::ops::Range<usize> {
         let n = preview.labels.len();
         let start = preview
             .selected
             .saturating_sub(self.capacity / 2)
             .min(n.saturating_sub(self.capacity));
+        start..(start + self.capacity).min(n)
+    }
+}
+
+impl Surface {
+    fn load_cards(&mut self, cx: &mut Context<Self>) {
+        let range = self.layout.range(&self.preview);
+        let visible: Vec<_> = self.preview.labels[range]
+            .iter()
+            .filter_map(|entry| entry.toplevel.clone())
+            .collect();
+        if self.visible == visible {
+            return;
+        }
+        let first = self.visible.is_empty();
+        self.visible = visible;
+        self.images.retain(|id, image| {
+            if self.visible.contains(id) {
+                return true;
+            }
+            cx.drop_image(image.clone(), None);
+            false
+        });
+        self.capture = None;
+        let mut missing: Vec<_> = self
+            .visible
+            .iter()
+            .filter(|id| !self.images.contains_key(*id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return;
+        }
+        if let Some(selected) = self
+            .preview
+            .labels
+            .get(self.preview.selected)
+            .and_then(|e| e.toplevel.as_ref())
+        {
+            missing.sort_by_key(|id| id != selected);
+        }
+        self.capture = Some(cx.spawn(async move |this, cx| {
+            // A quick Alt+Tab usually finishes before any capture is needed.
+            cx.background_executor()
+                .timer(Duration::from_millis(if first { 85 } else { 24 }))
+                .await;
+            let (tx, rx) = async_channel::bounded(missing.len());
+            let _worker = cx.background_executor().spawn(async move {
+                capture::snapshots(missing, tx);
+            });
+            while let Ok((id, image)) = rx.recv().await {
+                if this
+                    .update(cx, |surface, cx| {
+                        if surface.visible.contains(&id) {
+                            let data = gpui::RenderImage::new(vec![image::Frame::new(image)]);
+                            surface.images.insert(id, Arc::new(data));
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn card(&self, index: usize, cx: &mut Context<Self>) -> gpui::Div {
+        let label = &self.preview.labels[index];
+        let selected = index == self.preview.selected;
+        let image = label.toplevel.as_ref().and_then(|id| self.images.get(id));
+        let icon = Icon::Name(label.app_id.clone());
+        let visual = if let Some(image) = image {
+            gpui::img(image.clone())
+                .size_full()
+                .object_fit(gpui::ObjectFit::Contain)
+                .into_any_element()
+        } else {
+            (self.icons)(&icon, 48., cx)
+        };
+        let accent = rgb(0xf6c85f);
+        div()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .w(px(self.layout.card))
+            .p(px(FRAME - 2.))
+            .border_2()
+            .rounded(px(12.))
+            .bg(rgb(if selected { 0x302e27 } else { 0x1c2632 }))
+            .border_color(if selected { accent } else { rgb(0x2b3746) })
+            .child(
+                div()
+                    .flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .justify_center()
+                    .overflow_hidden()
+                    .rounded(px(6.))
+                    .bg(rgb(0x0c1118))
+                    .w_full()
+                    .h(px(self.layout.image))
+                    .child(visual),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(8.))
+                    .h(px(CAPTION))
+                    .gap(px(10.))
+                    .child((self.icons)(&icon, 26., cx))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .line_height(px(23.))
+                                    .text_size(px(15.))
+                                    .when(selected, |row| row.text_color(accent))
+                                    .child(label.title.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .line_height(px(18.))
+                                    .text_size(px(12.))
+                                    .text_color(rgb(0xb2bdcc))
+                                    .child(label.location.clone()),
+                            ),
+                    ),
+            )
+    }
+}
+
+impl Render for Surface {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let preview = &self.preview;
+        let range = self.layout.range(preview);
         div()
             .size_full()
             .flex()
             .flex_col()
-            .p(px(10.))
+            .overflow_hidden()
+            .p(px(INSET))
             .bg(rgb(0x111821))
             .text_color(rgb(0xebf0f5))
             .font(bar::ui_font())
-            .text_size(px(14.))
             .track_focus(&self.focus)
             .on_modifiers_changed(
                 cx.listener(|this, event: &ModifiersChangedEvent, window, cx| {
@@ -258,51 +454,60 @@ impl Render for Surface {
             }))
             .child(
                 div()
-                    .px(px(10.))
-                    .h(px(34.))
+                    .flex()
+                    .flex_shrink_0()
+                    .justify_center()
+                    .gap(px(GAP))
+                    .children(range.map(|i| self.card(i, cx)).collect::<Vec<_>>()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .items_end()
+                    .h(px(FOOTER))
+                    .text_size(px(13.))
                     .text_color(rgb(0xb9c8da))
                     .child(format!(
-                        "Windows   {} / {}        Release Alt to select    ·    Esc to cancel",
+                        "{} / {}",
                         preview.selected + 1,
-                        n
-                    )),
-            )
-            .children(
-                preview
-                    .labels
-                    .iter()
-                    .enumerate()
-                    .skip(start)
-                    .take(self.capacity)
-                    .map(|(index, label)| {
+                        preview.labels.len()
+                    ))
+                    .child(
                         div()
-                            .h(px(36.))
-                            .line_height(px(36.))
-                            .px(px(10.))
-                            .rounded(px(5.))
                             .truncate()
-                            .when(index == preview.selected, |row| {
-                                row.bg(rgb(0x354758)).text_color(rgb(0xf6c85f))
-                            })
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .child(label.title.clone()),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(184.))
-                                    .truncate()
-                                    .text_size(px(12.))
-                                    .text_color(rgb(0xc6d3e2))
-                                    .child(label.location.clone()),
-                            )
-                    }),
+                            .child("Release Alt to select    ·    Esc to cancel"),
+                    ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selected_card_stays_visible_through_scrolling_wrapping_and_removal() {
+        let mut preview = SwitchPreview {
+            labels: vec![SwitchEntry::default(); 8],
+            selected: 0,
+            epoch: 1,
+            serial: 1,
+        };
+        for (width, height) in [(320., 480.), (1440., 900.), (3840., 2160.)] {
+            let layout = CardLayout::new(width, height, preview.labels.len());
+            assert!((1..=5).contains(&layout.capacity));
+            assert!(layout.width <= width && layout.height <= height);
+            for i in [0, 1, 5, 7, 0] {
+                preview.selected = i;
+                let range = layout.range(&preview);
+                assert_eq!(range.len(), layout.capacity);
+                assert!(range.contains(&i));
+            }
+        }
+        let layout = CardLayout::new(1440., 900., 8);
+        preview.labels.truncate(2);
+        preview.selected = 1;
+        assert_eq!(layout.range(&preview), 0..2);
     }
 }

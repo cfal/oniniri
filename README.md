@@ -72,7 +72,7 @@ For keyboard switching, install the sample bindings from the repository, add `in
 install -Dm644 examples/sway-bindings.conf ~/.config/sway/oniniri-bindings.conf
 ```
 
-Hold Alt and press Tab to preview recently focused windows across all monitors. Shift+Tab goes back. Release Alt to select, or press Escape to cancel. Super+Shift+Enter opens a terminal beside the focused tile and Super+Ctrl+Enter opens one below it.
+Hold Alt and press Tab to browse recent windows from left to right across all monitors. The switcher takes a snapshot of each visible card on demand. If Sway cannot provide a window image, the card shows its app icon and title. Shift+Tab goes back. Release Alt to select, or press Escape to cancel. Super+Shift+Enter opens a terminal beside the focused tile and Super+Ctrl+Enter opens one below it.
 
 For apps with Sway placement rules, put exact app IDs in `sway.native_apps` and assigned workspace numbers in `sway.reserved_workspaces`. Automatic placement skips floating windows, scratchpads and hidden apps. The default terminal is Kitty. Define named argument lists under `[sway.launchers]` to override `terminal` or use a command such as `oniniri ctl open below editor`. A join requires a window owned by the launched process within ten seconds. Apps that reuse another process may need the split button instead.
 
