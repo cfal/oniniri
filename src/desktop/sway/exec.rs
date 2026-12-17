@@ -310,11 +310,14 @@ pub(super) fn can_separate(layout: &Layout, w: &Window) -> bool {
 }
 
 pub(super) fn move_alone(id: u64, number: u32, follow: bool) -> String {
-    let mut action = format!("[con_id={id}] move container to workspace number {number}");
+    // Sway creates a numbered workspace on the seat's current output.
+    // Select the leaf on its own display first for an explicit separation.
+    // Keep the criteria through the move so a missing leaf does nothing.
     if follow {
-        action.push_str(&format!("; [con_id={id}] focus"));
+        format!("[con_id={id}] focus, move container to workspace number {number}, focus")
+    } else {
+        format!("[con_id={id}] move container to workspace number {number}")
     }
-    action
 }
 
 pub(super) fn plan_configured(layout: &Layout, cmd: &Command, config: &Config) -> Option<String> {
@@ -560,6 +563,24 @@ mod tests {
             layer_fallback: None,
             marks: BTreeSet::from(["user".to_string()]),
         }
+    }
+
+    #[test]
+    fn separating_from_an_inactive_output_selects_the_owner_before_allocating() {
+        let mut l = layout();
+        l.focused = None;
+        l.outputs[0].focused = false;
+        l.outputs[1].focused = true;
+        let mut config = Config::default();
+        config.sway.layout_mode = crate::model::LayoutMode::Solo;
+        assert_eq!(
+            plan_configured(&l, &cmd("separate", "1"), &config).as_deref(),
+            Some("[con_id=1] focus, move container to workspace number 3, focus")
+        );
+        assert_eq!(
+            move_alone(1, 3, false),
+            "[con_id=1] move container to workspace number 3"
+        );
     }
 
     #[test]
