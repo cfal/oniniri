@@ -8,6 +8,10 @@ done
 set -euo pipefail
 test_dir="$(mktemp -d)"
 trap 'rm -rf "$test_dir"' EXIT
+export layouts=${2:-}
+if [[ $layouts == --layouts ]]; then
+    cp "$(dirname "$0")/../examples/sway-bindings.conf" "$test_dir/bindings.conf"
+fi
 cd "$test_dir"
 unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS
 export XDG_RUNTIME_DIR=$PWD HOME=$PWD/home XDG_CONFIG_HOME=$PWD/config
@@ -39,6 +43,11 @@ wait_for() {
 }
 printf 'output * mode 1440x900\nfocus_follows_mouse no\ndefault_border pixel 0\n' >sway.conf
 printf 'bindsym Mod4+w layout tabbed\nbindsym Mod4+e layout toggle split\n' >>sway.conf
+if [[ $layouts == --layouts ]]; then
+    mkdir -p "$HOME/.local/bin"
+    ln -s "$app" "$HOME/.local/bin/oniniri"
+    cat bindings.conf >>sway.conf
+fi
 sway -c "$PWD/sway.conf" >sway.log 2>&1 &
 pid=$!
 export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$PWD/sway-ipc.$UID.$pid.sock
@@ -85,12 +94,6 @@ chmod +x bin/blueman-manager
 test "$(cat "$HOME/blueman-launched")" = opened
 unlink "$HOME/blueman-launched"
 export PATH="$PWD/bin:$PATH"
-"$app" --no-tray >app.log 2>&1 &
-bar=$!
-open A
-open B
-open C
-a=$(winid A); b=$(winid B); c=$(winid C)
 focus() { tree "any(..|objects; .id?==$1 and .focused)"; }
 click() {
     local button=button1
@@ -129,6 +132,117 @@ lit = [x for x in (240,720,1200) if all(abs(a-b)<12 for a,b in zip(pixels[3*x:3*
 sys.exit(lit != [int(sys.argv[1])])
 ' "$1"
 }
+if [[ $layouts == --layouts ]]; then
+    cat >>config/oniniri/config.toml <<'CFG'
+[sway]
+layout_mode = "solo"
+reserved_workspaces = [2]
+[sway.launchers]
+terminal = ["kitty","--config","NONE","--class","E","--title","E","-o","linux_display_server=wayland","-o","confirm_os_window_close=0","sleep","60"]
+CFG
+    # Adopt an existing layout, then let new windows start alone.
+    open A
+    open B
+    a=$(winid A); b=$(winid B)
+    swaymsg -q "[con_id=$a] resize set width 576 px"
+    "$app" --no-tray >app.log 2>&1 &
+    bar=$!
+    pair() {
+        tree "any(..|objects; .id?==$a and .rect.width==576 and .rect.height==870) and
+              any(..|objects; .id?==$b and .rect.x==576 and .rect.width==864 and .rect.height==870)"
+    }
+    wait_for pair
+    open C
+    c=$(winid C)
+    wait_for tree "any(..|objects; .name?==\"3\" and .nodes[0].id==$c and .nodes[0].rect.width==1440)"
+    wait_for active 1200
+    wait_for pair
+    echo 'Startup adopted a 40/60 pair and solo placement skipped reserved workspace 2'
+
+    # A real overlay must paint while Alt is down, with C still visible.
+    picker_visible() {
+        grim -s 1 -g '480,370 3x3' -t ppm - | python3 -c '
+import sys
+parts=sys.stdin.buffer.read().split(b"\n",3)
+assert parts[:3]==[b"P6",b"3 3",b"255"] and len(parts[3])==27
+sys.exit(not all(abs(a-b)<8 for a,b in zip(parts[3][:3],(17,24,33))))'
+    }
+    wtype -M alt -k Tab -s 1800 -m alt &
+    chord=$!
+    wait_for picker_visible
+    tree "any(..|objects; .id?==$c and .visible)"
+    wait "$chord"
+    wait_for focus "$b"
+    wait_for pair
+    wtype -M alt -k Tab -s 250 -k Escape -m alt
+    sleep .3
+    focus "$b"
+    wtype -M alt -k Tab -m alt
+    wait_for focus "$c"
+    wtype -M alt -M shift -k Tab -s 350 -m shift -m alt
+    wait_for focus "$a"
+    wait_for active 240
+    echo 'Held, cancelled, quick and reverse Alt+Tab selected by window history'
+
+    click 240
+    click 240
+    wait_for pair
+    tree "any(..|objects; .id?==$a and .focused and .fullscreen_mode==0)"
+    click 720
+    wait_for focus "$b"
+    click 1428 right
+    wait_for tree "any(..|objects; .id?==$a and .rect.width==576) and
+                   any(..|objects; .id?==$b and .focused and .rect.height==435) and
+                   any(..|objects; .id?==$c and .visible and .rect.x==576 and .rect.y==465)"
+    echo 'Repeated focused clicks preserved size and joining the hidden task split only B'
+
+    # Separate follows both split actions and precedes Close.
+    click 1200 right
+    wait_for popup_painted 1230 288
+    click 1260 left 286
+    wait_for tree "any(..|objects; .id?==$c and .focused and .rect.width==1440)"
+    wait_for pair
+    click 720
+    wait_for focus "$b"
+    wtype -M logo -M ctrl -k Return -m ctrl -m logo
+    wait_for tree 'any(..|objects; .app_id?=="E" and .rect.height==435 and .rect.y==465)'
+    e=$(winid E)
+    click 1250
+    wait_for focus "$c"
+    click 855
+    wait_for focus "$e"
+    tree "any(..|objects; .id?==$a and .visible and .rect.width==576) and
+          any(..|objects; .id?==$b and .visible and .rect.height==435) and
+          any(..|objects; .id?==$e and .visible and .rect.y==465)"
+    echo 'Separate, anchored terminal launch and nested layout recall worked through real inputs'
+
+    # A context menu on an unfocused output must create its solo workspace
+    # there, without evicting the visible window on the second monitor.
+    swaymsg -q create_output
+    wait_for tree 'any(..|objects; .name?=="HEADLESS-2")'
+    swaymsg -q 'focus output HEADLESS-2'
+    open F
+    f=$(winid F)
+    wait_for tree "any(..|objects; .id?==$f and .rect.y==30 and .rect.x==1440)"
+    click 855 right
+    wait_for popup_painted 890 221
+    click 916 left 221
+    wait_for tree "any(..|objects; .id?==$e and .focused and .rect.x==0 and .rect.width==1440) and
+                   any(..|objects; .id?==$f and .visible and .rect.x==1440)"
+    wtype -M alt -k Tab -m alt
+    wait_for focus "$f"
+    tree "any(..|objects; .id?==$e and .visible and .rect.x==0)"
+    echo 'A secondary bar kept its layout on that output and Alt+Tab crossed displays'
+    "$app" ctl quit
+    wait "$bar"
+    exit 0
+fi
+"$app" --no-tray >app.log 2>&1 &
+bar=$!
+open A
+open B
+open C
+a=$(winid A); b=$(winid B); c=$(winid C)
 wait_for tree 'any(..|objects; .app_id?=="C" and .rect.y==30 and .rect.height==870)'
 wait_for active 1200
 click 240
