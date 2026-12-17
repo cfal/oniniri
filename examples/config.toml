@@ -6,8 +6,8 @@ hidden_apps = []
 height = 30
 button_min_width = 80
 right = [
-  "sound", "network", "bluetooth", "brightness",
-  "tray", "power", "clock", "speed",
+  "bluetooth", "tray", "sound", "network",
+  "brightness", "power", "clock", "speed",
 ]
 
 [speed]

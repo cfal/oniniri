@@ -1936,6 +1936,18 @@ right = ["power", "power"]"#,
     }
 
     #[test]
+    fn example_and_defaults_keep_the_device_controls_together() {
+        let example: Config = toml::from_str(include_str!("../examples/config.toml")).unwrap();
+        let right = Config::default().bar.right;
+        assert_eq!(example.bar.right, right);
+        assert!(
+            right
+                .windows(5)
+                .any(|group| { group == ["tray", "sound", "network", "brightness", "power"] })
+        );
+    }
+
+    #[test]
     fn rejects_invalid_module_ids() {
         let mut config = Config::default();
         config.bar.right.push("bogus".to_string());

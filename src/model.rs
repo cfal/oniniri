@@ -21,11 +21,11 @@ pub struct BarConfig {
 }
 /// Service ownership in default presentation order.
 pub const MODULES: &[(&str, Service)] = &[
+    ("bluetooth", Service::Network),
+    ("tray", Service::Tray),
     ("sound", Service::Audio),
     ("network", Service::Network),
-    ("bluetooth", Service::Network),
     ("brightness", Service::System),
-    ("tray", Service::Tray),
     ("power", Service::System),
     ("clock", Service::System),
     ("speed", Service::Network),

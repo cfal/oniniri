@@ -76,11 +76,11 @@ A module supplies a compact indicator, tooltip, actions and optional panel. All 
 
 | Module | Bar and interactions to preserve |
 | --- | --- |
+| Bluetooth | State and connection count. Left opens known devices, connected first, then paired, then other known devices. Right opens all Quick Settings. Keep Blueman for pairing until the replacement is proven. |
+| Tray | Keep application activation, menu, secondary-click and scroll behavior. Applets remain independent of Oniniri's device panels. |
 | Sound | Output level and icon only. Left opens input/output device selection, levels and independent mute controls. Scroll adjusts output, right toggles output mute, middle raises GNOME Sound Settings or opens it. Preserve Bluetooth profile changes and show unavailable inputs honestly. |
 | Network | Signal number followed by Wi-Fi or cell icon. Hover shows full SSID and band or carrier and radio technology. Show wired or disconnected states. Left-click opens Network with independent Wi-Fi and mobile data controls, saved profiles, available networks and VPNs. Right-click opens the existing nm-applet menu when available and otherwise opens Network. Hide the duplicate tray icon while the menu is accessible here. |
-| Bluetooth | State and connection count. Left opens known devices, connected first, then paired, then other known devices. Right opens all Quick Settings. Keep Blueman for pairing until the replacement is proven. |
 | Brightness | Level and sun icon. Wide −/+ controls with hover feedback adjust 20 percentage points, clamped to 1–100. Scroll makes smaller changes. Only explicit input may write a level. A zero reading on screen-off, resume or a UI refresh must never write back. |
-| Tray | Keep application activation, menu, secondary-click and scroll behavior. Applets remain independent of Oniniri's device panels. |
 | Power | Show the battery percentage, profile icon and a green dot only while charging. Click for battery details, power profiles, idle inhibition, refresh rates supported by this display at its current resolution and confirmed session actions. End with aggregate usage, temperature, load averages and per-core meters. Cache the core IDs to reserve space for the meters and sample utilization only while Power is open. Right-click cycles profiles backwards. Middle-click toggles remaining time. |
 | Clock | Black background, 12-hour time with AM/PM and no leading zero on hours. Left opens a navigable month calendar with Today, right toggles the date. Hover shows the full date. |
 | Speed | Far right. Two compact 10 px lines, download above upload, five-second samples, individual interfaces on hover. Use elapsed time and reset baselines on resume, counter reset or interface replacement. |
@@ -96,8 +96,8 @@ Keep the percent sign on the battery level. Omit it for compact signal, sound an
 [bar]
 height = 30
 button_min_width = 80
-right = ["sound", "network", "bluetooth", "brightness",
-         "tray", "power", "clock", "speed"]
+right = ["bluetooth", "tray", "sound", "network",
+         "brightness", "power", "clock", "speed"]
 
 [speed]
 interval_seconds = 5
