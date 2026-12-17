@@ -7,7 +7,7 @@
 mod wire;
 
 use crate::model::{
-    Action, Command, Config, Context, Icon, Item, Panel, Row, Service, Settings, View,
+    Action, Command, Config, Context, Icon, Indicator, Item, Panel, Row, Service, Settings, View,
 };
 use futures::StreamExt;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -2118,13 +2118,12 @@ impl Coordinator {
                 text: item_text.clone(),
                 tooltip,
                 icon,
-                background: None,
-                foreground: None,
                 left,
                 right,
                 middle,
                 up,
                 down,
+                ..Item::default()
             });
             if root_panel.is_some() {
                 build_menu_panels(rec, &item_text, &mut panels);
@@ -2350,16 +2349,44 @@ fn is_submenu_node(node: &wire::MenuNode) -> bool {
 
 fn render_label(node: &wire::MenuNode) -> String {
     let base = node.label.clone().unwrap_or_default();
-    let marker = match (node.toggle_type, node.toggle_state) {
+    let prefix = match (node.toggle_type, node.toggle_state) {
         (Some(wire::ToggleType::Checkmark), 1) => "\u{2713} ",
+        (Some(wire::ToggleType::Checkmark), _) => "\u{25a1} ",
         (Some(wire::ToggleType::Radio), 1) => "\u{25cf} ",
+        (Some(wire::ToggleType::Radio), _) => "\u{25cb} ",
         _ => "",
     };
-    if marker.is_empty() {
-        base
-    } else {
-        format!("{marker}{base}")
+    let mut label = format!("{prefix}{base}");
+    if is_submenu_node(node) {
+        label.push_str(" \u{203a}");
     }
+    label
+}
+
+fn toggle_indicator(node: &wire::MenuNode) -> Option<Indicator> {
+    node.toggle_type.map(|_| match node.toggle_state {
+        1 => Indicator::On,
+        0 => Indicator::Off,
+        _ => Indicator::Unknown,
+    })
+}
+
+fn back_row(rec: &ItemRecord, item_id: &str, path: &[i32]) -> Row {
+    let parent_path = &path[..path.len().saturating_sub(1)];
+    let parent_panel = menu_panel_id(rec.slot, parent_path);
+    let parent_node_id = parent_path.last().copied().unwrap_or(0);
+    Row::Buttons(vec![Item {
+        id: format!("tray-{}-back-{}", rec.slot, encode_path(path)),
+        text: "\u{2190} Back".to_string(),
+        left: Action::Open(
+            parent_panel,
+            stamp_menu_command(
+                rec,
+                Command::new(Service::Tray, "menu-open", item_id).value(parent_node_id),
+            ),
+        ),
+        ..Item::default()
+    }])
 }
 
 fn render_menu_rows(
@@ -2409,15 +2436,9 @@ fn render_menu_rows(
         out.push(Row::Buttons(vec![Item {
             id: format!("tray-{}-m-{}", rec.slot, encode_path(&path)),
             text: render_label(node),
-            tooltip: String::new(),
-            icon: None,
-            background: None,
-            foreground: None,
+            indicator: toggle_indicator(node),
             left: action,
-            right: Action::None,
-            middle: Action::None,
-            up: Action::None,
-            down: Action::None,
+            ..Item::default()
         }]));
     }
 }
@@ -2429,11 +2450,14 @@ fn walk_menu_node(
     parent_path: &[i32],
     panels: &mut BTreeMap<String, Panel>,
 ) {
+    if !node.visible {
+        return;
+    }
     let mut path = parent_path.to_vec();
     path.push(node.id);
     if is_submenu_node(node) {
         let pid = menu_panel_id(rec.slot, &path);
-        let rows = if let Some(timed_out) = rec.failed_submenus.get(&node.id) {
+        let mut rows = if let Some(timed_out) = rec.failed_submenus.get(&node.id) {
             vec![Row::Text(
                 if *timed_out {
                     "Submenu timed out"
@@ -2449,6 +2473,7 @@ fn walk_menu_node(
             render_menu_rows(rec, item_id, &node.children, &path, &mut rows);
             rows
         };
+        rows.insert(0, back_row(rec, item_id, &path));
         let title = node
             .label
             .clone()
@@ -2514,19 +2539,21 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
                     .or_else(|| rec.preserved_submenu_titles.get(&path[i]).cloned())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Menu".to_string());
+                let mut rows = vec![back_row(rec, &item_id, prefix)];
+                rows.push(Row::Text(
+                    if timed_out {
+                        "Submenu timed out"
+                    } else {
+                        "Menu unavailable"
+                    }
+                    .to_string(),
+                ));
                 panels.insert(
                     pid,
                     Panel {
                         title,
                         radio: None,
-                        rows: vec![Row::Text(
-                            if timed_out {
-                                "Submenu timed out"
-                            } else {
-                                "Menu unavailable"
-                            }
-                            .to_string(),
-                        )],
+                        rows,
                     },
                 );
                 continue;
@@ -2546,7 +2573,10 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
                 Panel {
                     title,
                     radio: None,
-                    rows: vec![Row::Text("Loading menu\u{2026}".to_string())],
+                    rows: vec![
+                        back_row(rec, &item_id, prefix),
+                        Row::Text("Loading menu\u{2026}".to_string()),
+                    ],
                 },
             );
         }
@@ -3224,7 +3254,7 @@ async fn menu_signal_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{Config, Settings, View};
+    use crate::model::{Config, Indicator, Settings, View};
     use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use std::time::Instant;
@@ -3521,6 +3551,149 @@ mod tests {
                 props.insert("label".to_string(), ov_str("More Level"));
                 props.insert("children-display".to_string(), ov_str("submenu"));
                 (revision, (31, props, children))
+            } else {
+                (revision, (parent_id, HashMap::new(), Vec::new()))
+            }
+        }
+
+        async fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+            self.calls.lock().unwrap().events.push((id, event_id));
+        }
+    }
+
+    #[derive(Default)]
+    struct FakeNmMenuState {
+        loaded_more: bool,
+        revision: u32,
+    }
+
+    #[derive(Clone)]
+    struct FakeNmMenu {
+        state: Arc<Mutex<FakeNmMenuState>>,
+        calls: Arc<Mutex<FakeCalls>>,
+    }
+
+    fn nm_applet_root_entries() -> Vec<OwnedValue> {
+        let toggle = |kind: &str, state: i32| {
+            [
+                ("toggle-type", ov_str(kind)),
+                ("toggle-state", ov_i32(state)),
+            ]
+        };
+        vec![
+            menu_child(1, "Wired", false, &[]),
+            menu_child(2, "Wired connection 1", true, &[]),
+            make_entry(3, &[("type", ov_str("separator"))], Vec::new()),
+            menu_child(4, "_Wi-Fi", false, &[]),
+            menu_child(5, "Wi-Fi: Home", true, &toggle("checkmark", 1)),
+            menu_child(6, "Home", true, &toggle("radio", 1)),
+            menu_child(7, "Cafe", true, &toggle("radio", 0)),
+            menu_child(8, "Hidden network", true, &[("visible", ov_bool(false))]),
+            menu_child(
+                9,
+                "More networks",
+                true,
+                &[("children-display", ov_str("submenu"))],
+            ),
+            make_entry(10, &[("type", ov_str("separator"))], Vec::new()),
+            menu_child(11, "Mobile Broadband", false, &[]),
+            menu_child(12, "LTE", true, &toggle("radio", 1)),
+            make_entry(13, &[("type", ov_str("separator"))], Vec::new()),
+            menu_child(14, "Enable Networking", true, &toggle("checkmark", 1)),
+            menu_child(15, "Enable Wi-Fi", true, &toggle("checkmark", 0)),
+            make_entry(16, &[("type", ov_str("separator"))], Vec::new()),
+            menu_child(17, "VPN", false, &[]),
+            menu_child(18, "Connection Information", false, &[]),
+            menu_child(19, "Edit Connections...", true, &[]),
+            menu_child(20, "Quit", true, &[]),
+        ]
+    }
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl FakeNmMenu {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            3
+        }
+
+        #[zbus(property)]
+        fn text_direction(&self) -> String {
+            "ltr".to_string()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "normal".to_string()
+        }
+
+        async fn about_to_show(&self, id: i32) -> bool {
+            self.calls.lock().unwrap().about_to_show.push(id);
+            if id == 9 {
+                self.state.lock().unwrap().loaded_more = true;
+            }
+            true
+        }
+
+        async fn get_layout(
+            &self,
+            parent_id: i32,
+            _recursion_depth: i32,
+            _property_names: Vec<String>,
+        ) -> (u32, LayoutEntry) {
+            self.calls
+                .lock()
+                .unwrap()
+                .get_layout_parents
+                .push(parent_id);
+            let (revision, loaded_more) = {
+                let state = self.state.lock().unwrap();
+                (state.revision, state.loaded_more)
+            };
+            if parent_id == 0 {
+                (revision, (0, HashMap::new(), nm_applet_root_entries()))
+            } else if parent_id == 9 {
+                let children = if loaded_more {
+                    vec![
+                        menu_child(
+                            901,
+                            "Office",
+                            true,
+                            &[
+                                ("toggle-type", ov_str("radio")),
+                                ("toggle-state", ov_i32(1)),
+                            ],
+                        ),
+                        menu_child(
+                            902,
+                            "Guest",
+                            true,
+                            &[
+                                ("toggle-type", ov_str("radio")),
+                                ("toggle-state", ov_i32(0)),
+                            ],
+                        ),
+                        menu_child(
+                            903,
+                            "More networks",
+                            true,
+                            &[("children-display", ov_str("submenu"))],
+                        ),
+                    ]
+                } else {
+                    Vec::new()
+                };
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("More networks"));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                (revision, (9, props, children))
+            } else if parent_id == 903 {
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("More networks"));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                (
+                    revision,
+                    (903, props, vec![menu_child(9031, "Last resort", true, &[])]),
+                )
             } else {
                 (revision, (parent_id, HashMap::new(), Vec::new()))
             }
@@ -3841,7 +4014,7 @@ mod tests {
             .wait_view(|v| {
                 v.panels
                     .get(&panel_id)
-                    .is_some_and(|p| p.rows.iter().any(|r| matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))))
+                    .is_some_and(|p| p.rows.iter().any(|r| matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))))
             })
             .await;
         let rows = &view.panels[&panel_id].rows;
@@ -3853,7 +4026,7 @@ mod tests {
         );
         let dark = find_button_contains(rows, "Dark Mode");
         assert!(dark.text.starts_with('\u{2713}'));
-        let more = find_button(rows, "More");
+        let more = find_button(rows, "More \u{203a}");
         let (child_panel, child_cmd) = match &more.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected submenu Open"),
@@ -4216,6 +4389,7 @@ mod tests {
         menu_refetch_loop_scenario().await;
         sustained_input_scenario().await;
         blueman_visibility_scenario().await;
+        nm_applet_menu_scenario().await;
     }
 
     async fn dbus_get_name_owner(conn: &Connection, name: &str) -> Option<String> {
@@ -4420,12 +4594,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel_id).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))
                     })
                 })
             })
             .await;
-        let more = find_button(&view.panels[&panel_id].rows, "More");
+        let more = find_button(&view.panels[&panel_id].rows, "More \u{203a}");
         let child_cmd = match &more.left {
             Action::Open(_, cmd) => cmd.clone(),
             _ => panic!("expected submenu Open"),
@@ -4974,12 +5148,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel_id).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))
                     })
                 })
             })
             .await;
-        let more = find_button(&view.panels[&panel_id].rows, "More");
+        let more = find_button(&view.panels[&panel_id].rows, "More \u{203a}");
         let (child_panel, child_cmd) = match &more.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected submenu Open"),
@@ -5087,12 +5261,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel_id).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))
                     })
                 })
             })
             .await;
-        let more = find_button(&view.panels[&panel_id].rows, "More");
+        let more = find_button(&view.panels[&panel_id].rows, "More \u{203a}");
         let (child_panel, child_cmd) = match &more.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected submenu Open"),
@@ -5478,12 +5652,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel_id).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))
                     })
                 })
             })
             .await;
-        let more = find_button(&view.panels[&panel_id].rows, "More");
+        let more = find_button(&view.panels[&panel_id].rows, "More \u{203a}");
         let (level1_panel, cmd1) = match &more.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected submenu Open"),
@@ -5493,12 +5667,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&level1_panel).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level \u{203a}"))
                     })
                 })
             })
             .await;
-        let more_level = find_button(&view.panels[&level1_panel].rows, "More Level");
+        let more_level = find_button(&view.panels[&level1_panel].rows, "More Level \u{203a}");
         let (level2_panel, cmd2) = match &more_level.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected nested submenu Open"),
@@ -5935,12 +6109,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel0).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More \u{203a}"))
                     })
                 })
             })
             .await;
-        let more = find_button(&view.panels[&panel0].rows, "More");
+        let more = find_button(&view.panels[&panel0].rows, "More \u{203a}");
         let (panel1, cmd1) = match &more.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected submenu Open"),
@@ -5950,12 +6124,12 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&panel1).is_some_and(|p| {
                     p.rows.iter().any(|r| {
-                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level"))
+                        matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level \u{203a}"))
                     })
                 })
             })
             .await;
-        let more_level = find_button(&view.panels[&panel1].rows, "More Level");
+        let more_level = find_button(&view.panels[&panel1].rows, "More Level \u{203a}");
         let (panel2, cmd2) = match &more_level.left {
             Action::Open(pid, cmd) => (pid.clone(), cmd.clone()),
             _ => panic!("expected nested submenu Open"),
@@ -6432,7 +6606,7 @@ mod tests {
             .await;
         assert!(view.panels.get(&panel1).is_some_and(|p| {
             p.rows.iter().any(|r| {
-                matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level"))
+                matches!(r, Row::Buttons(items) if items.iter().any(|i| i.text == "More Level \u{203a}"))
             })
         }));
         assert_eq!(view.panels[&panel2].title, "More Level");
@@ -6511,6 +6685,196 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
         harness.shutdown().await;
+    }
+
+    async fn nm_applet_menu_scenario() {
+        let mut harness = Harness::start();
+        let calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let menu_state = Arc::new(Mutex::new(FakeNmMenuState::default()));
+        let item_path = "/org/ayatana/NotificationItem/nm_applet";
+        let menu_path = "/org/ayatana/NotificationItem/nm_applet/Menu";
+        let sni_state = Arc::new(Mutex::new(FakeSniState {
+            id: "nm-applet".to_string(),
+            title: "nm-applet".to_string(),
+            icon_name: "network-wireless".to_string(),
+            item_is_menu: false,
+            menu: Some(menu_path.to_string()),
+            pixmap: Vec::new(),
+            tooltip: (String::new(), String::new()),
+            property_delay_ms: 0,
+            scroll_delay_ms: 0,
+            activate_delay_ms: 0,
+            fail_get_all: false,
+        }));
+        let fake = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(
+                item_path,
+                FakeSni {
+                    state: sni_state,
+                    calls: calls.clone(),
+                    hang_activate: false,
+                },
+            )
+            .unwrap()
+            .serve_at(
+                menu_path,
+                FakeNmMenu {
+                    state: menu_state,
+                    calls: calls.clone(),
+                },
+            )
+            .unwrap()
+            .name("org.example.nm_applet")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_item(&fake, item_path).await;
+        let view = harness
+            .wait_view(|v| tray_items(v).iter().any(|i| i.text == "nm-applet"))
+            .await;
+        let item = tray_items(&view)
+            .into_iter()
+            .find(|i| i.text == "nm-applet")
+            .unwrap();
+        assert!(matches!(&item.left, Action::Send(cmd) if cmd.verb == "activate"));
+        let (root_panel, open_cmd) = match &item.right {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("nm-applet right click must open the local menu"),
+        };
+        assert!(root_panel.starts_with("tray-menu-"));
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&root_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(|row| {
+                        matches!(row, Row::Buttons(items) if items.iter().any(|item| item.text == "Edit Connections..."))
+                    })
+                })
+            })
+            .await;
+        let root = &view.panels[&root_panel];
+        assert_eq!(root.title, "nm-applet");
+        for row in &root.rows {
+            if let Row::Buttons(items) = row {
+                assert_eq!(items.len(), 1, "menu rows must be single-item buttons");
+            }
+        }
+        let wired = find_button(&root.rows, "Wired");
+        assert!(matches!(wired.left, Action::None));
+        assert!(!root.rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|item| item.text.contains("Hidden network")))
+        }));
+        assert_eq!(
+            root.rows
+                .iter()
+                .filter(|row| matches!(row, Row::Separator))
+                .count(),
+            4
+        );
+        let checked = find_button(&root.rows, "\u{2713} Wi-Fi: Home");
+        assert!(matches!(checked.indicator, Some(Indicator::On)));
+        let unchecked = find_button(&root.rows, "\u{25a1} Enable Wi-Fi");
+        assert!(matches!(unchecked.indicator, Some(Indicator::Off)));
+        assert!(matches!(
+            find_button(&root.rows, "\u{25cf} Home").indicator,
+            Some(Indicator::On)
+        ));
+        assert!(matches!(
+            find_button(&root.rows, "\u{25cb} Cafe").indicator,
+            Some(Indicator::Off)
+        ));
+        let more = find_button(&root.rows, "More networks \u{203a}");
+        let (child_panel, child_cmd) = match &more.left {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("More networks must open a submenu panel"),
+        };
+        assert!(view.panels.get(&child_panel).is_some_and(|panel| {
+            matches!(&panel.rows[0], Row::Buttons(items) if items.iter().any(|item| item.text.contains("Back")))
+        }));
+        let edit = find_button(&root.rows, "Edit Connections...");
+        assert!(
+            matches!(&edit.left, Action::Send(cmd) if cmd.value == 19 && cmd.verb == "menu-click")
+        );
+
+        let (root_layouts_before, root_about_before) = {
+            let c = calls.lock().unwrap();
+            (
+                c.get_layout_parents.iter().filter(|id| **id == 0).count(),
+                c.about_to_show.iter().filter(|id| **id == 0).count(),
+            )
+        };
+        harness.send(open_cmd).await;
+        wait_until(
+            || {
+                let c = calls.lock().unwrap();
+                c.get_layout_parents.iter().filter(|id| **id == 0).count() > root_layouts_before
+                    && c.about_to_show.iter().filter(|id| **id == 0).count() > root_about_before
+            },
+            "nm-applet root AboutToShow/GetLayout",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        harness.send(child_cmd).await;
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&child_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(|row| {
+                        matches!(row, Row::Buttons(items) if items.iter().any(|item| item.text == "\u{25cb} Guest"))
+                    })
+                })
+            })
+            .await;
+        {
+            let c = calls.lock().unwrap();
+            assert!(c.about_to_show.contains(&9));
+            assert!(c.get_layout_parents.contains(&9));
+        }
+        let child = &view.panels[&child_panel];
+        let back = find_button_contains(&child.rows, "Back");
+        match &back.left {
+            Action::Open(panel, cmd) => {
+                assert_eq!(panel, &root_panel);
+                assert_eq!(cmd.verb, "menu-open");
+                assert_eq!(cmd.value, 0);
+            }
+            _ => panic!("back row must navigate to the parent menu"),
+        }
+        assert!(matches!(
+            find_button(&child.rows, "\u{25cf} Office").indicator,
+            Some(Indicator::On)
+        ));
+        assert!(view.panels.contains_key(&format!("{root_panel}-9_903")));
+        let edit = find_button(&view.panels[&root_panel].rows, "Edit Connections...");
+        let click_cmd = send_command_from(edit);
+        assert_eq!(click_cmd.value, 19);
+        harness.send(click_cmd).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .events
+                    .contains(&(19, "clicked".to_string()))
+            },
+            "nm-applet Edit Connections Event",
+        )
+        .await;
+        let before = {
+            let c = calls.lock().unwrap();
+            (c.get_layout_parents.len(), c.about_to_show.len())
+        };
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let after = {
+            let c = calls.lock().unwrap();
+            (c.get_layout_parents.len(), c.about_to_show.len())
+        };
+        assert_eq!(
+            before, after,
+            "tray menu must not poll or refresh endlessly"
+        );
+        harness.shutdown().await;
+        let _ = fake;
     }
 
     async fn blueman_visibility_scenario() {

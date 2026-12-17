@@ -54,10 +54,9 @@ Click a module again or press Escape to dismiss its panel. Right-click Bluetooth
 | Sound | Open output and microphone controls. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
 | Network | Click for Wi-Fi, right-click for mobile data and saved profiles. Hover for signal details. |
 | Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
-| Processor | Show per-core usage, temperature and load averages. |
 | Brightness | Use − and + for 20-point steps, or scroll for smaller steps. Reads on resume never set a level. |
-| Tray | Use application menus, including the NetworkManager applet. |
-| Power profile, Hz, battery | Open power controls, cycle supported refresh rates at the current resolution, or toggle remaining battery time. Right-click the rate to see display choices. |
+| Tray | Right-click the separate NetworkManager applet icon for its network list, VPNs, radio toggles and connection editor. This menu comes from `nm-applet` when it is running. |
+| Power | Shows battery percentage, the profile icon and a green dot while charging. Click for power profiles, the current monitor’s supported refresh rates, session actions and per-core CPU meters. Right-click cycles profiles. Middle-click toggles remaining time. |
 | Clock, throughput | Click the clock for a calendar or right-click for the date. The fixed-width speed display shows download above upload. Hover for individual interface rates. |
 
 Audio uses `pactl` against PipeWire's PulseAudio interface. Networking uses NetworkManager, ModemManager and BlueZ. Power controls use UPower, power profiles and logind. Some actions require your existing authorization agent. For GNOME Sound Settings the bar can use the existing `~/.config/waybar/open-sound-settings.sh` helper. Without it, the bar launches GNOME Settings directly.
@@ -79,7 +78,9 @@ Use the following commands with the compiled binary. An accepted command is queu
 ./target/release/oniniri ctl panel main
 ```
 
-Other panel names are `audio`, `wifi`, `mobile`, `bluetooth`, `cpu`, `brightness`, `power` and `calendar`. Existing F1–F5 shortcuts work independently of the bar.
+The former `cpu` shortcut now opens Power. Older configurations with separate `cpu`, `battery`, `profile` or `refresh_rate` modules load as one `power` module. Oniniri leaves the file untouched.
+
+Other panel names are `audio`, `wifi`, `mobile`, `bluetooth`, `brightness`, `power` and `calendar`. Existing F1–F5 shortcuts work independently of the bar.
 
 ## Tests and limits
 

@@ -17,10 +17,6 @@ fn cmd(state: &NiriState, verb: &str, target: impl Into<String>) -> Command {
     command
 }
 
-fn send(state: &NiriState, verb: &str, target: impl Into<String>) -> Action {
-    Action::Send(cmd(state, verb, target))
-}
-
 fn with_focus_input(mut command: Command, focused_id: Option<u64>) -> Command {
     if let Some(focused) = focused_id {
         command.input = focused.to_string();
@@ -84,47 +80,36 @@ fn focused_output(state: &NiriState) -> Option<String> {
         .and_then(|ws| ws.output.clone())
 }
 
-fn rate_item(state: &NiriState, output: &Output) -> Item {
-    let current = plan::current_mode(output);
-    let rates = plan::rates_at_current_resolution(output);
-    let available = rates
-        .iter()
-        .map(|rate| plan::round_hz(*rate).to_string())
-        .collect::<Vec<_>>()
-        .join(", ");
-    match current {
-        Some(mode) => {
-            let next = plan::next_rate(mode.refresh_rate, &rates);
-            let tooltip = match next {
-                Some(next) => format!(
-                    "Screen refresh rate (available: {available} Hz)\nClick to switch to {} Hz",
-                    plan::round_hz(next)
-                ),
-                None => format!("Screen refresh rate (available: {available} Hz)"),
-            };
-            let left = if next.is_some() {
-                send(state, "rate", output.name.as_str())
-            } else {
-                Action::None
-            };
-            Item {
-                id: "refresh_rate".to_string(),
-                text: format!("{}Hz", plan::round_hz(mode.refresh_rate)),
-                tooltip,
-                left,
-                right: Action::Panel("display".to_string()),
+const RATE_ACTIVE_BACKGROUND: u32 = 0x63e1a2;
+const RATE_ACTIVE_FOREGROUND: u32 = 0x10151c;
+
+fn rate_buttons(state: &NiriState, output: &Output) -> Vec<Item> {
+    let Some(current) = plan::current_mode(output) else {
+        return Vec::new();
+    };
+    plan::rates_at_current_resolution(output)
+        .into_iter()
+        .map(|mhz| {
+            let active = mhz == current.refresh_rate;
+            let hz = plan::round_hz(mhz);
+            let mut item = Item {
+                id: format!("rate-{}-{mhz}", output.name),
+                text: format!("{hz} Hz"),
+                tooltip: if active {
+                    format!("Active refresh rate on {}: {hz} Hz", output.name)
+                } else {
+                    format!("Set {} to {hz} Hz", output.name)
+                },
+                left: Action::Send(cmd(state, "set-rate", format!("{},{}", output.name, mhz))),
                 ..Default::default()
+            };
+            if active {
+                item.background = Some(RATE_ACTIVE_BACKGROUND);
+                item.foreground = Some(RATE_ACTIVE_FOREGROUND);
             }
-        }
-        None => Item {
-            id: "refresh_rate".to_string(),
-            text: "?Hz".to_string(),
-            tooltip: "Couldn't read the screen's refresh rate".to_string(),
-            left: Action::None,
-            right: Action::Panel("display".to_string()),
-            ..Default::default()
-        },
-    }
+            item
+        })
+        .collect()
 }
 
 fn workspace_label(workspace: &Workspace) -> String {
@@ -414,17 +399,12 @@ pub fn build_view_for_panel(
     let focused_output = focused_output(state);
 
     let mut screens = Vec::new();
-    let mut rate_representative: Option<Item> = None;
     let mut task_ids: BTreeSet<u64> = BTreeSet::new();
     for output in state.outputs.values() {
         let Some(logical) = output.logical else {
             continue;
         };
-        let rate = rate_item(state, output);
-        if rate_representative.is_none() || focused_output.as_deref() == Some(output.name.as_str())
-        {
-            rate_representative = Some(rate.clone());
-        }
+        let rates = rate_buttons(state, output);
         let (tasks, workspace) = if state.ready() {
             build_tasks_and_workspace(
                 state,
@@ -448,7 +428,7 @@ pub fn build_view_for_panel(
             height: logical.height,
             tasks,
             workspace,
-            rate,
+            rates,
             epoch: state.epoch,
             focused: focused_output.as_deref() == Some(output.name.as_str()),
             global_focus: shared.focused_id,
@@ -456,17 +436,7 @@ pub fn build_view_for_panel(
         });
     }
 
-    let rate_item = rate_representative.unwrap_or_else(|| Item {
-        id: "refresh_rate".to_string(),
-        text: "?Hz".to_string(),
-        tooltip: "Niri outputs unavailable".to_string(),
-        left: Action::None,
-        right: Action::Panel("display".to_string()),
-        ..Default::default()
-    });
-    let mut items = BTreeMap::new();
-    items.insert("refresh_rate".to_string(), vec![rate_item]);
-
+    let items = BTreeMap::new();
     let mut panels = BTreeMap::new();
     panels.insert(
         "workspaces".to_string(),
@@ -1740,20 +1710,48 @@ mod tests {
     }
 
     #[test]
-    fn refresh_rate_item_and_panels_are_complete_and_keyed() {
+    fn screen_rates_are_per_output_power_choices_without_bar_item() {
         let state = ready_state();
         let view = build_view(&state, &[]);
         assert_eq!(view.error, None);
-        let items = &view.items["refresh_rate"];
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].id, "refresh_rate");
-        assert_eq!(items[0].text, "60Hz");
-        assert!(items[0].tooltip.contains("120 Hz"));
-        assert!(items[0].left == Action::Send(Command::new(Service::Desktop, "rate", "eDP-1")));
-        // Focused output is eDP-1; its screen rate matches the module item.
+        assert!(
+            view.items.is_empty(),
+            "obsolete refresh_rate bar item removed"
+        );
         let edp = view.screens.iter().find(|s| s.name == "eDP-1").unwrap();
-        assert_eq!(edp.rate.text, "60Hz");
-        assert!(edp.rate.left == items[0].left);
+        let texts: Vec<&str> = edp.rates.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, vec!["60 Hz", "120 Hz"]);
+        assert_eq!(edp.rates[0].id, "rate-eDP-1-60000");
+        assert_eq!(edp.rates[1].id, "rate-eDP-1-120000");
+        assert!(
+            edp.rates[0].left
+                == Action::Send(Command::new(Service::Desktop, "set-rate", "eDP-1,60000"))
+        );
+        assert!(
+            edp.rates[1].left
+                == Action::Send(Command::new(Service::Desktop, "set-rate", "eDP-1,120000"))
+        );
+        assert_eq!(edp.rates[0].background, Some(0x63e1a2));
+        assert_eq!(edp.rates[0].foreground, Some(0x10151c));
+        assert_eq!(edp.rates[1].background, None);
+        assert_eq!(edp.rates[1].foreground, None);
+        assert!(edp.rates[0].tooltip.contains("Active"));
+        assert!(edp.rates[0].tooltip.contains("60 Hz"));
+        assert!(edp.rates[0].tooltip.contains("eDP-1"));
+        assert!(edp.rates[1].tooltip.contains("Set"));
+        assert!(edp.rates[1].tooltip.contains("eDP-1"));
+
+        let hdmi = view.screens.iter().find(|s| s.name == "HDMI-A-1").unwrap();
+        let texts: Vec<&str> = hdmi.rates.iter().map(|item| item.text.as_str()).collect();
+        assert_eq!(texts, vec!["60 Hz", "120 Hz"]);
+        assert!(
+            hdmi.rates[1].left
+                == Action::Send(Command::new(
+                    Service::Desktop,
+                    "set-rate",
+                    "HDMI-A-1,120000"
+                ))
+        );
 
         for key in ["workspaces", "display", "casts", "config", "screenshot"] {
             assert!(view.panels.contains_key(key), "missing panel {key}");
@@ -1762,6 +1760,129 @@ mod tests {
         assert!(view.panels.contains_key("window-5"));
         assert!(!view.panels.contains_key("window-6"));
         assert!(!view.panels.contains_key("window-7"));
+    }
+
+    #[test]
+    fn screen_rate_choices_filter_resolution_round_fractional_and_stamp_epoch() {
+        let mut state = NiriState {
+            epoch: 11,
+            ..NiriState::default()
+        };
+        let mut edp = output("eDP-1", 0, 1800);
+        edp.modes = vec![
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 59940,
+                is_preferred: true,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 119880,
+                is_preferred: false,
+            },
+            Mode {
+                width: 1280,
+                height: 720,
+                refresh_rate: 90000,
+                is_preferred: false,
+            },
+        ];
+        edp.current_mode = Some(0);
+        let mut hdmi = output("HDMI-A-1", 1800, 1920);
+        hdmi.modes = vec![
+            Mode {
+                width: 2560,
+                height: 1440,
+                refresh_rate: 59940,
+                is_preferred: true,
+            },
+            Mode {
+                width: 2560,
+                height: 1440,
+                refresh_rate: 119880,
+                is_preferred: false,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60000,
+                is_preferred: false,
+            },
+        ];
+        hdmi.current_mode = Some(1);
+        state.apply_outputs(
+            [("eDP-1".to_string(), edp), ("HDMI-A-1".to_string(), hdmi)]
+                .into_iter()
+                .collect(),
+        );
+        let view = build_view(&state, &[]);
+        assert!(view.items.is_empty());
+        let edp = view.screens.iter().find(|s| s.name == "eDP-1").unwrap();
+        assert_eq!(
+            edp.rates
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["60 Hz", "120 Hz"]
+        );
+        assert!(
+            edp.rates[0].left
+                == Action::Send(Command {
+                    epoch: 11,
+                    ..Command::new(Service::Desktop, "set-rate", "eDP-1,59940")
+                })
+        );
+        assert!(
+            edp.rates[1].left
+                == Action::Send(Command {
+                    epoch: 11,
+                    ..Command::new(Service::Desktop, "set-rate", "eDP-1,119880")
+                })
+        );
+        assert_eq!(edp.rates[0].background, Some(0x63e1a2));
+        assert_eq!(edp.rates[1].background, None);
+        assert!(!edp.rates[0].tooltip.contains("120 Hz"));
+        assert!(edp.rates[1].tooltip.contains("Set eDP-1 to 120 Hz"));
+
+        let hdmi = view.screens.iter().find(|s| s.name == "HDMI-A-1").unwrap();
+        assert_eq!(
+            hdmi.rates
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["60 Hz", "120 Hz"]
+        );
+        assert!(
+            hdmi.rates[0].left
+                == Action::Send(Command {
+                    epoch: 11,
+                    ..Command::new(Service::Desktop, "set-rate", "HDMI-A-1,59940")
+                })
+        );
+        assert!(
+            hdmi.rates[1].left
+                == Action::Send(Command {
+                    epoch: 11,
+                    ..Command::new(Service::Desktop, "set-rate", "HDMI-A-1,119880")
+                })
+        );
+        assert_eq!(hdmi.rates[0].background, None);
+        assert_eq!(hdmi.rates[1].background, Some(0x63e1a2));
+        assert!(
+            hdmi.rates[1]
+                .tooltip
+                .contains("Active refresh rate on HDMI-A-1: 120 Hz")
+        );
+        assert!(hdmi.rates[0].tooltip.contains("Set HDMI-A-1 to 60 Hz"));
+
+        // An output without a current mode offers no invented choices.
+        let mut disabled = output("DP-2", 3600, 1920);
+        disabled.current_mode = None;
+        state.apply_outputs([("DP-2".to_string(), disabled)].into_iter().collect());
+        let view = build_view(&state, &[]);
+        assert!(view.screens[0].rates.is_empty());
     }
 
     #[test]
@@ -1961,7 +2082,15 @@ mod tests {
         let view = build_view(&state, &[]);
         assert_eq!(view.screens.len(), 1);
         assert!(view.screens[0].tasks.is_empty());
-        assert_eq!(view.items["refresh_rate"][0].text, "60Hz");
+        assert!(view.items.is_empty());
+        assert_eq!(
+            view.screens[0]
+                .rates
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["60 Hz", "120 Hz"]
+        );
         state.apply_event(niri_ipc::Event::WindowsChanged {
             windows: vec![window(1, "Editor", 10, 1, 1)],
         });
@@ -1977,11 +2106,16 @@ mod tests {
         };
         let view = build_view_for_panel(&state, &[], None);
         assert_eq!(view.screens[0].epoch, 7);
+        assert!(view.items.is_empty());
+        // The fixture's outputs map sorts HDMI-A-1 before eDP-1; select the
+        // named output so the expected target matches its own connector.
+        let edp = view.screens.iter().find(|s| s.name == "eDP-1").unwrap();
+        assert_eq!(edp.epoch, 7);
         assert!(
-            view.items["refresh_rate"][0].left
+            edp.rates[0].left
                 == Action::Send(Command {
                     epoch: 7,
-                    ..Command::new(Service::Desktop, "rate", "eDP-1")
+                    ..Command::new(Service::Desktop, "set-rate", "eDP-1,60000")
                 })
         );
         let placeholder = &view.panels["window-2"];

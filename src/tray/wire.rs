@@ -841,6 +841,81 @@ mod tests {
     }
 
     #[test]
+    fn menu_layout_preserves_visibility_headings_and_unchecked_toggles() {
+        let root = TestNode {
+            id: 0,
+            props: vec![],
+            children: vec![
+                TestNode {
+                    id: 1,
+                    props: vec![
+                        ("label", TestVal::S("_Wi-Fi")),
+                        ("enabled", TestVal::B(false)),
+                    ],
+                    children: vec![],
+                },
+                TestNode {
+                    id: 2,
+                    props: vec![
+                        ("label", TestVal::S("Hidden network")),
+                        ("visible", TestVal::B(false)),
+                    ],
+                    children: vec![],
+                },
+                TestNode {
+                    id: 3,
+                    props: vec![
+                        ("label", TestVal::S("Enable Networking")),
+                        ("toggle-type", TestVal::S("checkmark")),
+                        ("toggle-state", TestVal::I(1)),
+                    ],
+                    children: vec![],
+                },
+                TestNode {
+                    id: 4,
+                    props: vec![
+                        ("label", TestVal::S("Enable Wi-Fi")),
+                        ("toggle-type", TestVal::S("checkmark")),
+                        ("toggle-state", TestVal::I(0)),
+                    ],
+                    children: vec![],
+                },
+                TestNode {
+                    id: 5,
+                    props: vec![
+                        ("label", TestVal::S("Cafe")),
+                        ("toggle-type", TestVal::S("radio")),
+                        ("toggle-state", TestVal::I(0)),
+                    ],
+                    children: vec![],
+                },
+                TestNode {
+                    id: 6,
+                    props: vec![
+                        ("label", TestVal::S("More networks")),
+                        ("children-display", TestVal::S("submenu")),
+                    ],
+                    children: vec![],
+                },
+            ],
+        };
+        let tree = parse_menu_layout(&layout_bytes(&root), false).unwrap();
+        let children = &tree.root.children;
+        assert_eq!(children.len(), 6);
+        assert_eq!(children[0].label.as_deref(), Some("Wi-Fi"));
+        assert!(!children[0].enabled);
+        assert!(children[0].visible);
+        assert!(!children[1].visible);
+        assert_eq!(children[2].toggle_state, 1);
+        assert_eq!(children[3].toggle_type, Some(ToggleType::Checkmark));
+        assert_eq!(children[3].toggle_state, 0);
+        assert_eq!(children[4].toggle_type, Some(ToggleType::Radio));
+        assert_eq!(children[4].toggle_state, 0);
+        assert!(children[5].has_submenu);
+        assert!(children[5].children.is_empty());
+    }
+
+    #[test]
     fn label_cleaning_rules() {
         assert_eq!(clean_menu_label("_Preferences..."), "Preferences...");
         assert_eq!(clean_menu_label("__Double__Under__"), "_Double_Under_");

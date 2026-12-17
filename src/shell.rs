@@ -23,7 +23,9 @@ use crate::shell::layout::{PopupRect, TooltipRect};
 use crate::shell::monitor::DisplayInfo;
 use crate::shell::overflow::OverflowPlan;
 use crate::shell::popup_view::PopupSurface;
-use crate::shell::route::{Route, command_error_message, route_action};
+use crate::shell::route::{
+    Route, closes_tray_menu_after_queue, command_error_message, route_action,
+};
 use crate::shell::tooltip_state::{
     TooltipBatch, TooltipRequest, TooltipResolution, hide_is_stale, pending_show_allowed,
     show_request_allowed,
@@ -337,10 +339,21 @@ impl Shell {
         self.sync_popup_snapshot(cx);
     }
 
+    /// Refresh-rate rows are attached only from the screen matched to this
+    /// output. Unmatched placeholder bars never borrow another output's rates.
+    fn matched_power_rates(&self, output: u64) -> Option<Vec<Item>> {
+        self.bars
+            .get(&output)
+            .and_then(|slot| slot.matched_screen.as_ref())
+            .map(|screen| screen.rates.clone())
+            .filter(|rates| !rates.is_empty())
+    }
+
     fn sync_popup_snapshot(&mut self, cx: &mut Context<Self>) {
         let snapshot = self.snapshot.clone();
         let command_error = self.command_error.clone();
         let output = self.popup.current().map(|session| session.output);
+        let power_rates = output.and_then(|output| self.matched_power_rates(output));
         let overflow_panel = output.and_then(|output| {
             self.bars.get(&output).map(|slot| {
                 let screen = Self::effective_screen(slot);
@@ -362,6 +375,13 @@ impl Shell {
         let outcome = self.popup.sync_snapshot(move |key| {
             if overflow::is_overflow_key(key) {
                 overflow_panel.clone()
+            } else if key == "power" {
+                content::panel_for_key_with_error_and_rates(
+                    &snapshot,
+                    key,
+                    command_error.as_deref(),
+                    power_rates.as_deref(),
+                )
             } else {
                 content::panel_for_key_with_error(&snapshot, key, command_error.as_deref())
             }
@@ -391,7 +411,17 @@ impl Shell {
                 &idle_status,
             ));
         }
-        content::panel_for_key_with_error(&self.snapshot, key, self.command_error.as_deref())
+        if key == "power" {
+            let power_rates = self.matched_power_rates(output);
+            content::panel_for_key_with_error_and_rates(
+                &self.snapshot,
+                key,
+                self.command_error.as_deref(),
+                power_rates.as_deref(),
+            )
+        } else {
+            content::panel_for_key_with_error(&self.snapshot, key, self.command_error.as_deref())
+        }
     }
 
     fn capture_window_menu_context(&mut self, session: &PopupSession) {
@@ -854,6 +884,9 @@ impl Shell {
                 command,
             } => {
                 let verb = command.verb.clone();
+                let close_tray_menu = self.popup.current().is_some_and(|session| {
+                    closes_tray_menu_after_queue(Some(&session.key), &command)
+                });
                 if close_window_menu_first && self.popup.dismiss().is_some() {
                     self.close_popup_window(cx);
                     // Let the deferred window drop run and the Wayland loop flush
@@ -868,6 +901,14 @@ impl Shell {
                         });
                     });
                     join.detach();
+                } else if close_tray_menu {
+                    // Queue the leaf action once, then dismiss the menu. Submenu
+                    // rows use Action::Open and never take this path.
+                    let sent = self.frontend.send(command);
+                    if sent && self.popup.dismiss().is_some() {
+                        self.close_popup_window(cx);
+                    }
+                    self.report_command_result(sent, &verb, cx);
                 } else {
                     let sent = self.frontend.send(command);
                     self.report_command_result(sent, &verb, cx);
@@ -1757,6 +1798,28 @@ mod tests {
         );
         assert_eq!(normal.left, 710.0);
         assert_eq!(normal.width, 380.0);
+    }
+
+    #[test]
+    fn tray_menu_popup_passes_through_panel_width_and_height() {
+        let panel = Panel {
+            title: "Example App".into(),
+            radio: None,
+            rows: vec![Row::Buttons(vec![Item {
+                id: "tray-menu-row".into(),
+                text: "Lock".into(),
+                ..Default::default()
+            }])],
+        };
+        let max_height = layout::popup_max_height(1125.0, 30.0);
+        for key in ["tray-menu-7", "tray-menu-7-1_2"] {
+            let width = crate::panels::popup_width(key);
+            let height = crate::panels::popup_height(key, &panel, max_height);
+            let rect = layout::popup_rect_for(key, 1800.0, 1125.0, 30.0, 900.0, width, height);
+            assert_eq!(rect.width, width.max(1.0));
+            assert_eq!(rect.height, height.clamp(1.0, max_height.max(1.0)));
+            assert_eq!(rect.top, 36.0);
+        }
     }
 
     #[test]

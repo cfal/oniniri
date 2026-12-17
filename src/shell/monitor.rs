@@ -1,6 +1,6 @@
 //! Pure monitor/output matching and placeholder screen construction.
 
-use crate::model::{Item, Screen};
+use crate::model::Screen;
 use std::collections::HashMap;
 
 const GEOMETRY_TOLERANCE: f32 = 32.0;
@@ -60,7 +60,7 @@ pub fn placeholder_screen(display: &DisplayInfo) -> Screen {
         height: display.height.round().max(0.0) as u32,
         tasks: Vec::new(),
         workspace: None,
-        rate: Item::default(),
+        rates: Vec::new(),
     }
 }
 

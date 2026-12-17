@@ -6,6 +6,7 @@ pub const DEFAULT_BAR_BG: u32 = 0x10141b;
 pub const DEFAULT_TEXT: u32 = 0xffffff;
 pub const DEFAULT_ERROR_FG: u32 = 0xff3333;
 pub const DEFAULT_ERROR_BG: u32 = 0x000000;
+pub const INDICATOR_ON_GREEN: u32 = 0x63e1a2;
 
 fn module_defaults(module: &str) -> (u32, u32) {
     match module {
@@ -13,12 +14,9 @@ fn module_defaults(module: &str) -> (u32, u32) {
         "sound" => (0xc19d0c, 0xffffff),
         "network" => (0x23435b, 0xffffff),
         "bluetooth" => (0x263d59, 0xdeecff),
-        "cpu" => (0x214f37, 0xf5f7fa),
         "brightness" => (0x35494b, 0xffffff),
         "tray" => (0x23435b, 0xffffff),
-        "profile" => (0x216694, 0xffffff),
-        "refresh_rate" => (0x2c3e50, 0xffffff),
-        "battery" => (0x353a41, 0xffffff),
+        "power" => (0x216694, 0xffffff),
         "clock" => (0x000000, 0xffffff),
         "speed" => (0x142836, 0xffffff),
         _ => (0x171b22, 0xffffff),
@@ -157,6 +155,20 @@ mod tests {
         };
         assert_eq!(item_background(&config, "tray", &tray_item), 0x778899);
         assert_eq!(item_foreground(&config, "tray", &tray_item), 0x010203);
+
+        config.colors.insert("power".into(), 0x203040);
+        config.colors.insert("power_fg".into(), 0xddeeff);
+        let power = Item {
+            id: "power".into(),
+            ..Default::default()
+        };
+        assert_eq!(item_background(&config, "power", &power), 0x203040);
+        assert_eq!(item_foreground(&config, "power", &power), 0xddeeff);
+        let defaults = Config::default();
+        assert_ne!(
+            item_background(&defaults, "power", &power),
+            module_defaults("unknown").0
+        );
     }
 
     #[test]

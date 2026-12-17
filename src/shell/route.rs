@@ -2,6 +2,7 @@
 
 use crate::model::{Action, Command};
 use crate::shell::controller::TriggerKind;
+use crate::shell::layout;
 
 #[derive(Clone, PartialEq, Eq)]
 pub enum Route {
@@ -43,6 +44,12 @@ pub fn route_action(action: Action, window_menu_open: bool) -> Route {
 
 pub fn command_error_message(verb: &str) -> String {
     format!("Command '{verb}' unavailable (service busy or disconnected); try again")
+}
+
+/// A leaf activation inside a tray menu closes the popup after its command is
+/// queued once. Tray submenu opens (`menu-open`) keep the popup open.
+pub fn closes_tray_menu_after_queue(popup_key: Option<&str>, command: &Command) -> bool {
+    popup_key.is_some_and(layout::is_tray_menu) && command.verb == "menu-click"
 }
 
 #[cfg(test)]
@@ -116,6 +123,28 @@ mod tests {
                 assert_eq!(command.target, cmd.target);
             }
             _ => panic!("expected Trigger route"),
+        }
+    }
+
+    #[test]
+    fn tray_menu_leaf_click_closes_after_queue_while_submenus_stay_open() {
+        let click = Command::new(Service::Tray, "menu-click", "tray-7").value(42);
+        let open = Command::new(Service::Tray, "menu-open", "tray-7").value(42);
+        assert!(closes_tray_menu_after_queue(Some("tray-menu-7"), &click));
+        assert!(closes_tray_menu_after_queue(Some("tray-menu-7-42"), &click));
+        assert!(!closes_tray_menu_after_queue(Some("tray-menu-7"), &open));
+        assert!(!closes_tray_menu_after_queue(Some("audio"), &click));
+        assert!(!closes_tray_menu_after_queue(None, &click));
+
+        // Right-click DBusMenu opening remains an Open trigger.
+        let route = route_action(Action::Open("tray-menu-7".into(), open.clone()), false);
+        match route {
+            Route::Trigger { kind, key, command } => {
+                assert_eq!(kind, TriggerKind::Open);
+                assert_eq!(key, "tray-menu-7");
+                assert_eq!(command.expect("menu-open command").verb, "menu-open");
+            }
+            _ => panic!("expected tray menu trigger"),
         }
     }
 

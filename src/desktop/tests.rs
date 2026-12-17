@@ -280,7 +280,13 @@ async fn run_publishes_full_view_watches_settings_and_exits_on_closed_channel() 
     .expect("view with tasks was not published");
     assert_eq!(view.screens[0].name, "eDP-1");
     assert_eq!(view.screens[0].tasks[0].title, "Title 1");
-    assert!(view.items.contains_key("refresh_rate"));
+    assert!(view.items.is_empty());
+    assert!(
+        view.screens[0]
+            .rates
+            .iter()
+            .any(|item| item.text == "60 Hz")
+    );
     assert!(view.panels.contains_key("window-1"));
     assert!(view.error.is_none());
 
@@ -1498,6 +1504,166 @@ async fn refresh_rate_cycles_at_current_resolution_and_sets_specific_rate() {
         .current_mode = Some(1);
     exec::handle_command(&path, &mut state, desktop_cmd("resume", "")).await;
     assert_eq!(state.outputs["eDP-1"].current_mode, Some(1));
+    server.abort();
+}
+
+#[tokio::test]
+async fn power_rate_buttons_target_exact_fractional_modes_and_reject_stale_or_missing() {
+    let mut model = LayoutModel::new();
+    {
+        let edp = model.outputs.get_mut("eDP-1").unwrap();
+        edp.modes = vec![
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 59940,
+                is_preferred: true,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 119880,
+                is_preferred: false,
+            },
+            Mode {
+                width: 1280,
+                height: 720,
+                refresh_rate: 90000,
+                is_preferred: false,
+            },
+        ];
+        edp.current_mode = Some(0);
+    }
+    let mut hdmi = output_named("HDMI-A-1", 1000, 1920);
+    hdmi.modes = vec![
+        Mode {
+            width: 2560,
+            height: 1440,
+            refresh_rate: 59940,
+            is_preferred: true,
+        },
+        Mode {
+            width: 2560,
+            height: 1440,
+            refresh_rate: 119880,
+            is_preferred: false,
+        },
+        Mode {
+            width: 1920,
+            height: 1080,
+            refresh_rate: 60000,
+            is_preferred: false,
+        },
+    ];
+    hdmi.current_mode = Some(1);
+    model.add_output(hdmi);
+    let (_dir, path, shared, server) = start_layout_mock(model).await;
+    let mut state = state_for(&shared.lock().unwrap());
+    state.epoch = 9;
+    let view = super::view::build_view_for_panel(&state, &[], None);
+    assert!(view.items.is_empty());
+    let edp = view.screens.iter().find(|s| s.name == "eDP-1").unwrap();
+    assert_eq!(
+        edp.rates
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["60 Hz", "120 Hz"]
+    );
+    let hdmi = view.screens.iter().find(|s| s.name == "HDMI-A-1").unwrap();
+    assert_eq!(
+        hdmi.rates
+            .iter()
+            .map(|item| item.text.as_str())
+            .collect::<Vec<_>>(),
+        vec!["60 Hz", "120 Hz"]
+    );
+    assert_eq!(edp.rates[0].background, Some(0x63e1a2));
+    assert_eq!(hdmi.rates[1].background, Some(0x63e1a2));
+
+    // Exact fractional refresh target includes the connector and stream epoch.
+    let choose_120 = match &edp.rates[1].left {
+        crate::model::Action::Send(command) => command.clone(),
+        _ => panic!("rate button command"),
+    };
+    assert_eq!(choose_120.service, Service::Desktop);
+    assert_eq!(choose_120.verb, "set-rate");
+    assert_eq!(choose_120.target, "eDP-1,119880");
+    assert_eq!(choose_120.epoch, 9);
+    exec::handle_command(&path, &mut state, choose_120).await;
+    {
+        let model = shared.lock().unwrap();
+        assert_eq!(model.output_requests.len(), 1);
+        assert_eq!(model.output_requests[0].0, "eDP-1");
+        match &model.output_requests[0].1 {
+            OutputAction::Mode {
+                mode: ModeToSet::Specific(configured),
+            } => {
+                assert_eq!((configured.width, configured.height), (1920, 1080));
+                assert!((configured.refresh.unwrap() - 119.88).abs() < 1e-9);
+            }
+            other => panic!("unexpected output request {other:?}"),
+        }
+        assert_eq!(model.outputs["eDP-1"].current_mode, Some(1));
+    }
+
+    // The other output keeps its own exact rate choices and connector target.
+    let choose_hdmi_60 = match &hdmi.rates[0].left {
+        crate::model::Action::Send(command) => command.clone(),
+        _ => panic!("rate button command"),
+    };
+    assert_eq!(choose_hdmi_60.target, "HDMI-A-1,59940");
+    assert_eq!(choose_hdmi_60.epoch, 9);
+    exec::handle_command(&path, &mut state, choose_hdmi_60.clone()).await;
+    {
+        let model = shared.lock().unwrap();
+        assert_eq!(model.output_requests.len(), 2);
+        assert_eq!(model.output_requests[1].0, "HDMI-A-1");
+        match &model.output_requests[1].1 {
+            OutputAction::Mode {
+                mode: ModeToSet::Specific(configured),
+            } => {
+                assert_eq!((configured.width, configured.height), (2560, 1440));
+                assert!((configured.refresh.unwrap() - 59.94).abs() < 1e-9);
+            }
+            other => panic!("unexpected output request {other:?}"),
+        }
+        assert_eq!(model.outputs["HDMI-A-1"].current_mode, Some(0));
+    }
+
+    // Missing mode or connector are rejected safely against fresh outputs.
+    shared
+        .lock()
+        .unwrap()
+        .outputs
+        .get_mut("HDMI-A-1")
+        .unwrap()
+        .modes
+        .retain(|mode| mode.refresh_rate != 59940);
+    let requests_before = shared.lock().unwrap().output_requests.len();
+    exec::handle_command(&path, &mut state, choose_hdmi_60.clone()).await;
+    assert_eq!(
+        shared.lock().unwrap().output_requests.len(),
+        requests_before,
+        "removed mode must not be sent"
+    );
+    exec::handle_command(&path, &mut state, desktop_cmd("set-rate", "DP-9,60000")).await;
+    exec::handle_command(&path, &mut state, desktop_cmd("set-rate", "eDP-1")).await;
+    exec::handle_command(&path, &mut state, desktop_cmd("set-rate", "eDP-1,bad")).await;
+    assert_eq!(
+        shared.lock().unwrap().output_requests.len(),
+        requests_before
+    );
+
+    // Stale epoch commands from a previous compositor stream are ignored.
+    let mut stale = desktop_cmd("set-rate", "eDP-1,119880");
+    stale.epoch = 9;
+    state.epoch = 10;
+    exec::handle_command(&path, &mut state, stale).await;
+    assert_eq!(
+        shared.lock().unwrap().output_requests.len(),
+        requests_before
+    );
     server.abort();
 }
 

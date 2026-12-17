@@ -190,10 +190,27 @@ wlrctl pointer click
 sleep .35
 wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 echo 'Pointer opens and dismisses the clock panel'
-for page in main wifi mobile bluetooth audio power brightness cpu; do
+# Wait for two CPU samples and the actual meter tracks below the controls.
+# Either portion of a track can be empty, even on a fully idle or busy host.
+power_meters() {
+    grim -s 1 -g '1390,390 410x640' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"410", b"640"] and s.readline().strip() == b"255"
+pixels = s.read()
+width = 410 * 3
+colors = (bytes.fromhex("39485c"), bytes.fromhex("63e1a2"))
+minimum = 240 if int(sys.argv[1]) >= 2 else 120
+rows = [pixels[i:i+width] for i in range(0, len(pixels), width)]
+sys.exit(0 if sum(sum(row.count(c) for c in colors) >= minimum for row in rows) >= 3 else 1)
+' "$(grep -c '^cpu[0-9]' /proc/stat)"
+}
+for page in main wifi mobile bluetooth audio power brightness; do
     "$app" ctl panel "$page"
     echo "Testing $page"
     wait_for popup_content
+    if [[ $page == power ]]; then wait_for power_meters; fi
     wtype -k Escape
     wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 done

@@ -16,7 +16,7 @@ use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Entity, FocusHandle, Focusable, KeyBinding,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render, Role,
     ScrollDelta, ScrollEvent, ScrollHandle, SharedString, Stateful, Window, actions, canvas, div,
-    point, prelude::*, px, quad, rgb, size,
+    point, prelude::*, px, quad, relative, rgb, size,
 };
 
 use crate::model::*;
@@ -25,6 +25,7 @@ mod calendar;
 mod menu;
 mod password;
 mod slider;
+mod tray_menu;
 
 use calendar::{CalendarMode, CalendarState, WEEKDAYS, format_full_date};
 use menu::{
@@ -35,6 +36,11 @@ use password::PasswordField;
 use slider::{
     SliderIdentity, SliderModel, active_drag_matches, command_with_value, fraction_from_value,
     keyboard_adjust, normalize_range, value_from_x,
+};
+use tray_menu::{
+    TRAY_MENU_PADDING, TRAY_MENU_ROW_HEIGHT, TRAY_MENU_SEPARATOR_HEIGHT,
+    TRAY_MENU_SEPARATOR_MARGIN, TRAY_MENU_WIDTH, TrayMenuRow, build_tray_menu, is_tray_menu_key,
+    tray_menu_height, tray_menu_layout,
 };
 
 actions!(
@@ -73,6 +79,13 @@ const PASSWORD_HEIGHT: f32 = 58.0;
 const CALENDAR_HEIGHT: f32 = 296.0;
 const SEPARATOR_HEIGHT: f32 = 1.0;
 const CALENDAR_PADDING: f32 = 10.0;
+const TILE_HEIGHT: f32 = 60.0;
+const TILE_ICON_SIZE: f32 = 20.0;
+const TILE_BG: u32 = 0x222b37;
+const TILE_HOVER: u32 = 0x314156;
+const TILE_BORDER: u32 = 0x334150;
+const CPU_CARD_HEIGHT: f32 = 52.0;
+const CPU_GRID_GAP: f32 = 8.0;
 
 pub(crate) const BACKGROUND: u32 = 0x191f29;
 pub(crate) const SURFACE: u32 = 0x222b37;
@@ -153,13 +166,57 @@ fn button_columns(item_count: usize) -> usize {
     if item_count <= 1 { 1 } else { 2 }
 }
 
-fn buttons_row_height(item_count: usize) -> f32 {
+fn buttons_row_height_kind(item_count: usize, tall: bool) -> f32 {
     if item_count == 0 {
         return 0.0;
     }
     let cols = button_columns(item_count);
     let rows = item_count.div_ceil(cols);
-    rows as f32 * BUTTON_HEIGHT + (rows.saturating_sub(1)) as f32 * BUTTON_GAP
+    let height = if tall { TILE_HEIGHT } else { BUTTON_HEIGHT };
+    rows as f32 * height + (rows.saturating_sub(1)) as f32 * BUTTON_GAP
+}
+
+#[cfg(test)]
+fn buttons_row_height(item_count: usize) -> f32 {
+    buttons_row_height_kind(item_count, false)
+}
+
+fn is_tile_row(items: &[Item]) -> bool {
+    items.iter().any(item_shows_detail)
+}
+
+fn is_brightness_stepper(items: &[Item]) -> bool {
+    items.len() == 3 && items.iter().any(|item| item.id == "link-brightness")
+}
+
+fn is_profile_row(items: &[Item]) -> bool {
+    items.len() == 3 && items.iter().all(|item| item.id.starts_with("profile-"))
+}
+
+fn is_rate_button(item: &Item) -> bool {
+    item.id.starts_with("rate-")
+}
+
+fn profile_row_tile_width() -> f32 {
+    (CONTENT_WIDTH - 2.0 * BUTTON_GAP) / 3.0
+}
+
+fn buttons_row_height_for_items(items: &[Item]) -> f32 {
+    if is_brightness_stepper(items) {
+        BUTTON_HEIGHT
+    } else if is_profile_row(items) {
+        TILE_HEIGHT
+    } else {
+        buttons_row_height_kind(items.len(), is_tile_row(items))
+    }
+}
+
+fn cpu_grid_height(cells: &[(usize, u32)]) -> f32 {
+    if cells.is_empty() {
+        return TEXT_LINE_HEIGHT;
+    }
+    let rows = cells.len().div_ceil(2);
+    rows as f32 * CPU_CARD_HEIGHT + (rows.saturating_sub(1)) as f32 * CPU_GRID_GAP
 }
 
 fn row_natural_height(row: &Row) -> f32 {
@@ -170,7 +227,8 @@ fn row_natural_height(row: &Row) -> f32 {
         Row::Heading(text) => {
             wrapped_line_count(text, CONTENT_WIDTH, TITLE_FONT_SIZE) as f32 * HEADING_LINE_HEIGHT
         }
-        Row::Buttons(items) => buttons_row_height(items.len()),
+        Row::Buttons(items) => buttons_row_height_for_items(items),
+        Row::CpuGrid(cells) => cpu_grid_height(cells),
         Row::Slider { .. } => SLIDER_HEIGHT,
         Row::Password { .. } => PASSWORD_HEIGHT,
         Row::Separator => SEPARATOR_HEIGHT,
@@ -205,6 +263,8 @@ pub fn height(panel: &Panel, max_height: f32) -> f32 {
 pub fn popup_width(key: &str) -> f32 {
     if is_window_menu_key(key) {
         menu::WINDOW_MENU_WIDTH
+    } else if is_tray_menu_key(key) {
+        TRAY_MENU_WIDTH
     } else {
         WIDTH
     }
@@ -216,6 +276,8 @@ pub fn popup_width(key: &str) -> f32 {
 pub fn popup_height(key: &str, panel: &Panel, max_height: f32) -> f32 {
     if is_window_menu_key(key) {
         menu::menu_height(panel, max_height)
+    } else if is_tray_menu_key(key) {
+        tray_menu_height(panel, max_height)
     } else {
         height(panel, max_height)
     }
@@ -274,10 +336,48 @@ pub(crate) fn scroll_delta_y(delta: &ScrollDelta) -> f32 {
 /// Accessible description shown to assistive technology. Disabled rows keep
 /// their state/tooltip text alongside the disabled status instead of losing
 /// it to a generic overwrite.
+fn indicator_label(indicator: Indicator) -> &'static str {
+    match indicator {
+        Indicator::On => "On",
+        Indicator::Off => "Off",
+        Indicator::Unknown => "Unknown",
+    }
+}
+
 pub(crate) fn accessible_description(item: &Item) -> Option<String> {
-    let status = (!item.tooltip.is_empty()).then_some(item.tooltip.as_str());
-    match (status, item_enabled(item)) {
-        (Some(status), true) => Some(status.to_string()),
+    let detail = if item_shows_detail(item) {
+        item.detail.trim()
+    } else {
+        ""
+    };
+    let tooltip = item.tooltip.trim();
+    let mut state = match (detail.is_empty(), tooltip.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(detail.to_string()),
+        (true, false) => Some(tooltip.to_string()),
+        (false, false) if tooltip == detail || tooltip.contains(detail) => {
+            Some(tooltip.to_string())
+        }
+        (false, false) if detail.contains(tooltip) => Some(detail.to_string()),
+        (false, false) => Some(format!("{detail}. {tooltip}")),
+    };
+    if let Some(indicator) = item.indicator {
+        let label = indicator_label(indicator);
+        match state.as_mut() {
+            Some(text) => {
+                let mentioned = text
+                    .split(|ch: char| !ch.is_alphanumeric())
+                    .any(|word| word.eq_ignore_ascii_case(label));
+                if !mentioned {
+                    text.push_str("; ");
+                    text.push_str(label);
+                }
+            }
+            None => state = Some(label.to_string()),
+        }
+    }
+    match (state, item_enabled(item)) {
+        (Some(status), true) => Some(status),
         (Some(status), false) => Some(format!("{status}. Disabled")),
         (None, true) => None,
         (None, false) => Some("Disabled".to_string()),
@@ -303,6 +403,7 @@ fn hash_service(service: Service, state: &mut DefaultHasher) {
 
 fn hash_command(command: &Command, state: &mut DefaultHasher) {
     hash_service(command.service, state);
+    command.epoch.hash(state);
     command.verb.hash(state);
     command.target.hash(state);
     command.value.hash(state);
@@ -328,6 +429,49 @@ fn hash_action(action: &Action, state: &mut DefaultHasher) {
         Action::Close => 4u8.hash(state),
         Action::Inhibit => 5u8.hash(state),
     }
+}
+
+/// Hash of button/control layout and actions, excluding live values such as
+/// CPU grid percentages, slider values and text updates. A stable signature
+/// keeps unrelated pointer gestures alive across periodic state refreshes.
+pub(crate) fn panel_button_layout_signature(panel: &Panel) -> u64 {
+    let mut state = DefaultHasher::new();
+    for row in &panel.rows {
+        match row {
+            Row::Text(_) => 0u8.hash(&mut state),
+            Row::Heading(_) => 1u8.hash(&mut state),
+            Row::Buttons(items) => {
+                2u8.hash(&mut state);
+                items.len().hash(&mut state);
+                for item in items {
+                    item.id.hash(&mut state);
+                    item_semantic_hash(item).hash(&mut state);
+                }
+            }
+            Row::Slider {
+                label,
+                min,
+                max,
+                command,
+                ..
+            } => {
+                3u8.hash(&mut state);
+                label.hash(&mut state);
+                hash_command(command, &mut state);
+                min.hash(&mut state);
+                max.hash(&mut state);
+            }
+            Row::Password { label, submit } => {
+                4u8.hash(&mut state);
+                label.hash(&mut state);
+                hash_command(submit, &mut state);
+            }
+            Row::Separator => 5u8.hash(&mut state),
+            Row::Calendar => 6u8.hash(&mut state),
+            Row::CpuGrid(_) => 7u8.hash(&mut state),
+        }
+    }
+    state.finish()
 }
 
 /// Semantic hash of a button item's identity and all of its gesture actions.
@@ -394,6 +538,34 @@ fn menu_row_specs(generation: u64, model: &WindowMenuModel) -> Vec<MenuRowSpec> 
                 child_index,
             });
             row_ordinal += 1;
+        }
+    }
+    specs
+}
+
+fn tray_menu_row_specs(generation: u64, model: &tray_menu::TrayMenuModel) -> Vec<MenuRowSpec> {
+    let layout = tray_menu_layout(model);
+    let mut occurrences: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut specs = Vec::new();
+    for (row_index, row) in model.rows.iter().enumerate() {
+        if let TrayMenuRow::Item {
+            item,
+            enabled: true,
+        } = row
+        {
+            let identity = button_identity(generation, item.as_ref());
+            let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
+            occurrences.insert(identity.action_hash, occurrence + 1);
+            let child_index = layout
+                .get(row_index)
+                .map_or(row_index, |row| row.child_index);
+            specs.push(MenuRowSpec {
+                key: MenuSemanticKey {
+                    action_hash: identity.action_hash,
+                    occurrence,
+                },
+                child_index,
+            });
         }
     }
     specs
@@ -531,6 +703,24 @@ fn status_marker_element(marker: StatusMarker) -> AnyElement {
     }
 }
 
+pub(crate) fn indicator_marker(indicator: Indicator) -> StatusMarker {
+    match indicator {
+        Indicator::On => StatusMarker::Enabled,
+        Indicator::Off => StatusMarker::Disabled,
+        Indicator::Unknown => StatusMarker::Unknown,
+    }
+}
+
+fn indicator_element(indicator: Indicator) -> AnyElement {
+    status_marker_element(indicator_marker(indicator))
+}
+
+/// Radio panel controls carry dashboard detail on their first button; keep
+/// those subpanel controls compact rather than duplicating the state there.
+fn item_shows_detail(item: &Item) -> bool {
+    !item.detail.is_empty() && !item.id.ends_with("-radio")
+}
+
 pub(crate) fn clipped_bounds_contains(
     bounds: Bounds<gpui::Pixels>,
     clip: Bounds<gpui::Pixels>,
@@ -594,6 +784,25 @@ struct MenuRowFocus {
     focus_handle: FocusHandle,
 }
 
+#[derive(Clone, Copy)]
+enum ButtonSpan {
+    Full,
+    Half,
+    Fixed(f32),
+    Flex,
+}
+
+#[derive(Clone, Copy)]
+struct ButtonPresentation {
+    span: ButtonSpan,
+    tall: bool,
+    inline_detail: bool,
+    vertical: bool,
+    identity: ButtonIdentity,
+    occurrence: usize,
+    hover_enabled: bool,
+}
+
 /// Persistent popup view. The shell creates one per popup surface and calls
 /// [`Popup::sync`] whenever the active panel key or content changes.
 pub struct Popup {
@@ -611,6 +820,8 @@ pub struct Popup {
     menu_selected: Option<MenuSemanticKey>,
     restore_menu_focus: bool,
     generation: u64,
+    buttons_generation: u64,
+    button_signature: u64,
 }
 
 struct PanelBindingsInstalled;
@@ -647,6 +858,7 @@ impl Popup {
         cx: &mut Context<Self>,
     ) -> Self {
         install_key_bindings(cx);
+        let button_signature = panel_button_layout_signature(&panel);
         let mut popup = Self {
             key,
             panel,
@@ -662,6 +874,8 @@ impl Popup {
             menu_selected: None,
             restore_menu_focus: false,
             generation: 0,
+            buttons_generation: 0,
+            button_signature,
         };
         popup.sync_controls(cx);
         popup
@@ -669,6 +883,7 @@ impl Popup {
 
     pub fn sync(&mut self, key: String, panel: Panel, cx: &mut Context<Self>) {
         let panel_changed = panel != self.panel;
+        let button_signature = panel_button_layout_signature(&panel);
         if key != self.key {
             // The sensitive entities are dropped when switching panels; any
             // remaining references are cleared as well.
@@ -676,12 +891,17 @@ impl Popup {
             self.reset_non_sensitive();
             self.key = key;
             self.generation = self.generation.wrapping_add(1);
+            self.buttons_generation = self.buttons_generation.wrapping_add(1);
         } else {
             if panel_changed {
                 self.generation = self.generation.wrapping_add(1);
             }
+            if button_signature != self.button_signature {
+                self.buttons_generation = self.buttons_generation.wrapping_add(1);
+            }
             self.calendar.refresh_today();
         }
+        self.button_signature = button_signature;
         self.panel = panel;
         self.sync_controls(cx);
         cx.notify();
@@ -764,14 +984,21 @@ impl Popup {
 
     fn sync_menu_focus(&mut self, cx: &mut Context<Self>) {
         let old = std::mem::take(&mut self.menu_focus);
-        if !is_window_menu_key(&self.key) {
+        let window_menu = is_window_menu_key(&self.key);
+        let tray_menu = is_tray_menu_key(&self.key);
+        if !window_menu && !tray_menu {
             if self.menu_selected.take().is_some() {
                 self.restore_menu_focus = true;
             }
             return;
         }
-        let model = build_window_menu(&self.panel);
-        let specs = menu_row_specs(self.generation, &model);
+        let specs = if window_menu {
+            let model = build_window_menu(&self.panel);
+            menu_row_specs(self.generation, &model)
+        } else {
+            let model = build_tray_menu(&self.panel);
+            tray_menu_row_specs(self.generation, &model)
+        };
         let old_handles: Vec<(MenuSemanticKey, FocusHandle)> = old
             .into_iter()
             .map(|row| (row.key, row.focus_handle))
@@ -892,7 +1119,7 @@ impl Popup {
             };
             if let Some(direction) = direction {
                 cx.stop_propagation();
-                if is_window_menu_key(&self.key) {
+                if is_window_menu_key(&self.key) || is_tray_menu_key(&self.key) {
                     let _ = self.move_menu_focus(direction, window, cx);
                 } else {
                     match direction {
@@ -903,7 +1130,7 @@ impl Popup {
             }
             return;
         }
-        if is_window_menu_key(&self.key)
+        if (is_window_menu_key(&self.key) || is_tray_menu_key(&self.key))
             && !modifiers.modified()
             && let Some(direction) = menu_arrow_direction(key)
         {
@@ -1223,6 +1450,278 @@ impl Popup {
             .into_any_element()
     }
 
+    fn render_tray_menu(
+        &self,
+        panel: &Panel,
+        hover_enabled: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let model = build_tray_menu(panel);
+        let mut scroll_children: Vec<AnyElement> = Vec::new();
+        let mut occurrences: BTreeMap<u64, usize> = BTreeMap::new();
+        let mut focus_ordinal = 0usize;
+
+        if let Some(placeholder) = &model.placeholder {
+            scroll_children.push(
+                div()
+                    .id("tray-menu-placeholder")
+                    .role(Role::Status)
+                    .aria_label(SharedString::from(placeholder.clone()))
+                    .flex()
+                    .flex_row()
+                    .flex_shrink_0()
+                    .items_center()
+                    .w_full()
+                    .h(px(TRAY_MENU_ROW_HEIGHT))
+                    .px(px(10.))
+                    .text_size(px(13.))
+                    .line_height(px(18.))
+                    .text_color(rgb(MUTED))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(placeholder.clone()),
+                    )
+                    .into_any_element(),
+            );
+        }
+
+        for (row_index, row) in model.rows.iter().enumerate() {
+            match row {
+                TrayMenuRow::Separator => {
+                    scroll_children.push(
+                        div()
+                            .id(("tray-menu-separator", row_index))
+                            .w_full()
+                            .flex_shrink_0()
+                            .py(px(TRAY_MENU_SEPARATOR_MARGIN))
+                            .child(
+                                div()
+                                    .h(px(TRAY_MENU_SEPARATOR_HEIGHT))
+                                    .w_full()
+                                    .flex_shrink_0()
+                                    .bg(rgb(BORDER)),
+                            )
+                            .into_any_element(),
+                    );
+                }
+                TrayMenuRow::Label { text, heading } => {
+                    let mut label = div()
+                        .id(("tray-menu-label", row_index))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(text.clone()))
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .w_full()
+                        .h(px(TRAY_MENU_ROW_HEIGHT))
+                        .px(px(10.))
+                        .text_color(rgb(MUTED));
+                    if *heading {
+                        label = label.text_size(px(12.)).font_weight(gpui::FontWeight::BOLD);
+                    } else {
+                        label = label.text_size(px(13.)).line_height(px(18.));
+                    }
+                    scroll_children.push(
+                        label
+                            .child(div().flex_1().min_w_0().truncate().child(text.clone()))
+                            .into_any_element(),
+                    );
+                }
+                TrayMenuRow::Item {
+                    item,
+                    enabled: false,
+                } => {
+                    let mut row_el = div()
+                        .id(("tray-menu-row", row_index))
+                        .role(Role::Label)
+                        .aria_label(SharedString::from(item.text.clone()))
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .h(px(TRAY_MENU_ROW_HEIGHT))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .text_size(px(BODY_FONT_SIZE))
+                        .line_height(px(TEXT_LINE_HEIGHT))
+                        .text_color(rgb(MUTED));
+                    if let Some(description) = accessible_description(item.as_ref()) {
+                        row_el = row_el.aria_description(SharedString::from(description));
+                    }
+                    scroll_children.push(
+                        row_el
+                            .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
+                            .into_any_element(),
+                    );
+                }
+                TrayMenuRow::Item {
+                    item,
+                    enabled: true,
+                } => {
+                    let identity = button_identity(self.generation, item.as_ref());
+                    let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
+                    occurrences.insert(identity.action_hash, occurrence + 1);
+                    let key = MenuSemanticKey {
+                        action_hash: identity.action_hash,
+                        occurrence,
+                    };
+                    let focus_handle = self
+                        .menu_focus
+                        .get(focus_ordinal)
+                        .filter(|row| row.key == key)
+                        .map(|row| &row.focus_handle);
+                    focus_ordinal += 1;
+
+                    let left = item_primary_action(item.as_ref(), PointerButton::Left)
+                        .unwrap_or(Action::None);
+                    let right = item_primary_action(item.as_ref(), PointerButton::Right)
+                        .unwrap_or(Action::None);
+                    let middle = item_primary_action(item.as_ref(), PointerButton::Middle)
+                        .unwrap_or(Action::None);
+                    let scroll_item = item.as_ref().clone();
+                    let click_listener =
+                        cx.listener(move |this, event: &ClickEvent, window, cx| {
+                            if event.is_right_click() || event.is_middle_click() {
+                                return;
+                            }
+                            if !button_activation_is_current(this.generation, identity) {
+                                return;
+                            }
+                            if !matches!(left, Action::None) {
+                                let x = f32::from(event.position().x);
+                                this.dispatch_action(left.clone(), x, window, cx);
+                            }
+                        });
+                    let aux_listener = cx.listener(move |this, event: &ClickEvent, window, cx| {
+                        if !button_activation_is_current(this.generation, identity) {
+                            return;
+                        }
+                        let action = if event.is_middle_click() {
+                            middle.clone()
+                        } else if event.is_right_click() {
+                            right.clone()
+                        } else {
+                            return;
+                        };
+                        if !matches!(action, Action::None) {
+                            let x = f32::from(event.position().x);
+                            this.dispatch_action(action, x, window, cx);
+                        }
+                    });
+                    let scroll_listener =
+                        cx.listener(move |this, event: &ScrollEvent, window, cx| {
+                            if !button_activation_is_current(this.generation, identity) {
+                                return;
+                            }
+                            let dy = scroll_delta_y(&event.delta);
+                            if let Some(action) = item_scroll_action(&scroll_item, dy) {
+                                let x = f32::from(event.position.x);
+                                this.dispatch_action(action, x, window, cx);
+                                cx.stop_propagation();
+                            }
+                        });
+
+                    let element_id = format!(
+                        "tray-menu-item-{:x}-{:016x}-{occurrence}",
+                        identity.generation, identity.action_hash
+                    );
+                    let foreground = item.foreground.map(rgb).unwrap_or_else(|| rgb(TEXT));
+                    let background = item.background.map(rgb).unwrap_or_else(|| rgb(SURFACE));
+                    let mut row_el = div()
+                        .id(element_id)
+                        .role(Role::MenuItem)
+                        .aria_label(SharedString::from(item.text.clone()))
+                        .focusable()
+                        .tab_stop(true)
+                        .when_some(focus_handle, |el, handle| el.track_focus(handle))
+                        .cursor_pointer()
+                        .flex()
+                        .flex_row()
+                        .flex_shrink_0()
+                        .items_center()
+                        .gap(px(8.))
+                        .w_full()
+                        .h(px(TRAY_MENU_ROW_HEIGHT))
+                        .px(px(10.))
+                        .rounded(px(6.))
+                        .bg(background)
+                        .text_color(foreground)
+                        .text_size(px(BODY_FONT_SIZE))
+                        .line_height(px(TEXT_LINE_HEIGHT))
+                        .border_1()
+                        .border_color(rgb(SURFACE))
+                        .when(hover_enabled, move |el| {
+                            el.hover(move |style| {
+                                style.bg(rgb(BUTTON_HOVER)).border_color(rgb(ACCENT))
+                            })
+                        })
+                        .focus(|style| style.border_color(rgb(ACCENT)))
+                        .on_click(click_listener)
+                        .on_aux_click(aux_listener)
+                        .on_scroll(scroll_listener);
+                    if let Some(description) = accessible_description(item.as_ref()) {
+                        row_el = row_el.aria_description(SharedString::from(description));
+                    }
+                    if let Some(icon) = &item.icon {
+                        if let Some(marker) = decode_status_marker(icon) {
+                            row_el = row_el.child(status_marker_element(marker));
+                        } else {
+                            row_el = row_el.child((self.icons)(icon, 16.0, cx));
+                        }
+                    }
+                    scroll_children.push(
+                        row_el
+                            .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
+                            .into_any_element(),
+                    );
+                }
+            }
+        }
+
+        let label = if panel.title.trim().is_empty() {
+            "Menu".to_string()
+        } else {
+            panel.title.clone()
+        };
+        div()
+            .id("popup-root")
+            .key_context(POPUP_KEY_CONTEXT)
+            .track_focus(&self.focus_handle)
+            .tab_stop(false)
+            .role(Role::Menu)
+            .aria_label(SharedString::from(label))
+            .on_key_down(cx.listener(Self::on_key_down))
+            .w(px(TRAY_MENU_WIDTH))
+            .h_full()
+            .flex()
+            .flex_col()
+            .p(px(TRAY_MENU_PADDING))
+            .bg(rgb(SURFACE))
+            .text_color(rgb(TEXT))
+            .font_family("Noto Sans")
+            .text_size(px(BODY_FONT_SIZE))
+            .line_height(px(TEXT_LINE_HEIGHT))
+            .child(
+                div()
+                    .id("tray-menu-scroll")
+                    .flex()
+                    .flex_col()
+                    .w_full()
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll_handle)
+                    .children(scroll_children),
+            )
+            .into_any_element()
+    }
+
     fn render_header(&self, hover_enabled: bool, cx: &mut Context<Self>) -> AnyElement {
         let title = if self.panel.title.is_empty() && self.key == "main" {
             "Quick Settings".to_string()
@@ -1283,7 +1782,6 @@ impl Popup {
                             .role(Role::Heading)
                             .aria_level(2)
                             .aria_label(title.clone())
-                            .flex_1()
                             .min_w_0()
                             .truncate()
                             .text_size(px(TITLE_FONT_SIZE))
@@ -1320,12 +1818,18 @@ impl Popup {
     fn render_button(
         &self,
         item: &Item,
-        columns: usize,
-        identity: ButtonIdentity,
-        occurrence: usize,
-        hover_enabled: bool,
+        presentation: ButtonPresentation,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let ButtonPresentation {
+            span,
+            tall,
+            inline_detail,
+            vertical,
+            identity,
+            occurrence,
+            hover_enabled,
+        } = presentation;
         let enabled = item_enabled(item);
         let left = item_primary_action(item, PointerButton::Left).unwrap_or(Action::None);
         let right = item_primary_action(item, PointerButton::Right).unwrap_or(Action::None);
@@ -1336,7 +1840,7 @@ impl Popup {
             if event.is_right_click() || event.is_middle_click() {
                 return;
             }
-            if !button_activation_is_current(this.generation, identity) {
+            if !button_activation_is_current(this.buttons_generation, identity) {
                 return;
             }
             if !matches!(left, Action::None) {
@@ -1345,7 +1849,7 @@ impl Popup {
             }
         });
         let aux_listener = cx.listener(move |this, event: &ClickEvent, window, cx| {
-            if !button_activation_is_current(this.generation, identity) {
+            if !button_activation_is_current(this.buttons_generation, identity) {
                 return;
             }
             let action = if event.is_middle_click() {
@@ -1361,7 +1865,7 @@ impl Popup {
             }
         });
         let scroll_listener = cx.listener(move |this, event: &ScrollEvent, window, cx| {
-            if !button_activation_is_current(this.generation, identity) {
+            if !button_activation_is_current(this.buttons_generation, identity) {
                 return;
             }
             let dy = scroll_delta_y(&event.delta);
@@ -1372,10 +1876,23 @@ impl Popup {
             }
         });
 
-        let background = item.background.map(rgb).unwrap_or_else(|| rgb(BUTTON_BG));
+        let card_tile = tall || vertical;
+        let default_bg = if card_tile { TILE_BG } else { BUTTON_BG };
+        let default_border = if card_tile { TILE_BORDER } else { default_bg };
+        let default_hover = if card_tile { TILE_HOVER } else { BUTTON_HOVER };
+        let background = item.background.map(rgb).unwrap_or_else(|| rgb(default_bg));
+        let border_color = item
+            .background
+            .map(rgb)
+            .unwrap_or_else(|| rgb(default_border));
         let foreground = item.foreground.map(rgb).unwrap_or_else(|| rgb(TEXT));
         let hover_background = item.background.is_none();
         let tile_width = (CONTENT_WIDTH - BUTTON_GAP) / 2.0;
+        let height = if card_tile {
+            TILE_HEIGHT
+        } else {
+            BUTTON_HEIGHT
+        };
         let element_id = format!(
             "panel-button-{:x}-{:016x}-{occurrence}",
             identity.generation, identity.action_hash
@@ -1398,19 +1915,39 @@ impl Popup {
                 el.tooltip(Self::tooltip_view(item.tooltip.clone()))
             })
             .flex()
-            .flex_row()
+            .when(vertical, |el| el.flex_col().justify_center())
+            .when(!vertical, |el| el.flex_row())
             .items_center()
-            .gap(px(8.))
-            .px(px(10.))
-            .h(px(BUTTON_HEIGHT))
-            .min_w_0()
-            .when(columns <= 1, |el| el.w_full())
-            .when(columns > 1, |el| el.w(px(tile_width)))
+            .gap(px(if vertical {
+                4.
+            } else if card_tile {
+                10.
+            } else {
+                8.
+            }))
+            .px(px(if vertical {
+                6.
+            } else if tall {
+                12.
+            } else {
+                10.
+            }))
+            .h(px(height))
+            .min_w_0();
+        button = match span {
+            ButtonSpan::Full => button.w_full(),
+            ButtonSpan::Half => button.w(px(tile_width)),
+            ButtonSpan::Fixed(width) => button.w(px(width)).flex_shrink_0(),
+            ButtonSpan::Flex => button.flex_1().min_w_0(),
+        };
+        let centered = matches!(span, ButtonSpan::Fixed(_)) && !vertical;
+        let rate_centered = is_rate_button(item);
+        let mut button = button
             .bg(background)
             .text_color(foreground)
             .border_1()
-            .border_color(background)
-            .rounded(px(9.))
+            .border_color(border_color)
+            .rounded(px(if card_tile { 10. } else { 9. }))
             .when(enabled, |el| {
                 el.focusable()
                     .tab_stop(true)
@@ -1419,7 +1956,7 @@ impl Popup {
                         el.hover(move |style| {
                             let style = style.border_color(rgb(ACCENT));
                             if hover_background {
-                                style.bg(rgb(BUTTON_HOVER))
+                                style.bg(rgb(default_hover))
                             } else {
                                 style
                             }
@@ -1436,12 +1973,96 @@ impl Popup {
             if let Some(marker) = decode_status_marker(icon) {
                 button = button.child(status_marker_element(marker));
             } else {
-                button = button.child((self.icons)(icon, 18.0, cx));
+                let size = if card_tile { TILE_ICON_SIZE } else { 18.0 };
+                button = button.child((self.icons)(icon, size, cx));
             }
         }
-        button
-            .child(div().flex_1().min_w_0().truncate().child(item.text.clone()))
-            .into_any_element()
+
+        let content = if vertical {
+            let mut heading = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .min_w_0()
+                .w_full()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .child(item.text.clone()),
+                );
+            heading = heading.when_some(item.indicator, |el, indicator| {
+                el.child(indicator_element(indicator))
+            });
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(4.))
+                .min_w_0()
+                .w_full()
+                .child(heading)
+        } else {
+            let detail_visible = item_shows_detail(item);
+            let mut heading = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .w_full();
+            if centered || rate_centered {
+                heading = heading.justify_center();
+            } else if inline_detail && detail_visible {
+                heading = heading.justify_between();
+            }
+            let label_el = div().min_w_0().truncate().child(item.text.clone());
+            let label_el = if inline_detail && detail_visible {
+                label_el.flex_1()
+            } else {
+                label_el
+            };
+            heading = heading.child(label_el);
+            if inline_detail && detail_visible {
+                heading = heading.child(
+                    div()
+                        .flex_shrink_0()
+                        .whitespace_nowrap()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(MUTED))
+                        .child(item.detail.clone()),
+                );
+            }
+            heading = heading.when_some(item.indicator, |el, indicator| {
+                el.child(indicator_element(indicator))
+            });
+            let mut content = div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .flex_1()
+                .min_w_0()
+                .child(heading);
+            if !inline_detail && detail_visible {
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .line_height(px(16.))
+                        .text_color(rgb(MUTED))
+                        .child(item.detail.clone()),
+                );
+            }
+            content
+        };
+        button.child(content).into_any_element()
     }
 
     fn render_slider(&self, row_ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -1685,6 +2306,93 @@ impl Popup {
             )
             .child(canvas)
             .into_any_element()
+    }
+
+    fn render_cpu_grid(&self, row_ix: usize, cells: &[(usize, u32)]) -> AnyElement {
+        if cells.is_empty() {
+            return div()
+                .id(("panel-cpu-empty", row_ix))
+                .role(Role::Status)
+                .aria_label("Measuring per-core CPU load")
+                .w_full()
+                .text_size(px(BODY_FONT_SIZE))
+                .line_height(px(TEXT_LINE_HEIGHT))
+                .text_color(rgb(MUTED))
+                .child("Measuring per-core CPU load\u{2026}")
+                .into_any_element();
+        }
+        let mut grid = div()
+            .id(("panel-cpu-grid", row_ix))
+            .role(Role::List)
+            .aria_label("Per-core CPU usage")
+            .grid()
+            .grid_cols(2)
+            .gap(px(CPU_GRID_GAP))
+            .w_full();
+        for &(core, usage) in cells {
+            let percent = usage.min(100);
+            let fraction = percent as f32 / 100.0;
+            let bar = div()
+                .h(px(6.))
+                .w_full()
+                .rounded(px(3.))
+                .bg(rgb(TRACK))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .h(px(6.))
+                        .w(relative(fraction))
+                        .rounded(px(3.))
+                        .bg(rgb(ACCENT)),
+                );
+            grid = grid.child(
+                div()
+                    .id(format!("panel-cpu-core-{row_ix}-{core}"))
+                    .role(Role::ListItem)
+                    .aria_label(format!("Core {core}: {percent}%"))
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .h(px(CPU_CARD_HEIGHT))
+                    .px(px(10.))
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .rounded(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .w_full()
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .text_color(rgb(MUTED))
+                                    .child(format!("Core {core}")),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.))
+                                    .line_height(px(16.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("{percent}%")),
+                            ),
+                    )
+                    .child(bar),
+            );
+        }
+        grid.into_any_element()
     }
 
     fn render_calendar(
@@ -2015,6 +2723,9 @@ impl Render for Popup {
         if is_window_menu_key(&self.key) {
             return self.render_window_menu(&panel, hover_enabled, cx);
         }
+        if is_tray_menu_key(&self.key) {
+            return self.render_tray_menu(&panel, hover_enabled, cx);
+        }
         let header = self.render_header(hover_enabled, cx);
         let mut children: Vec<AnyElement> = Vec::new();
         let mut occurrences: BTreeMap<u64, usize> = BTreeMap::new();
@@ -2057,6 +2768,71 @@ impl Render for Popup {
                     if items.is_empty() {
                         continue;
                     }
+                    if is_profile_row(items) {
+                        let profile_width = profile_row_tile_width();
+                        let mut row_el = div()
+                            .id(("panel-profile-row", ix))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(BUTTON_GAP))
+                            .w_full();
+                        for item in items {
+                            let identity = button_identity(self.buttons_generation, item);
+                            let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
+                            occurrences.insert(identity.action_hash, occurrence + 1);
+                            row_el = row_el.child(self.render_button(
+                                item,
+                                ButtonPresentation {
+                                    span: ButtonSpan::Fixed(profile_width),
+                                    tall: false,
+                                    inline_detail: false,
+                                    vertical: true,
+                                    identity,
+                                    occurrence,
+                                    hover_enabled,
+                                },
+                                cx,
+                            ));
+                        }
+                        children.push(row_el.into_any_element());
+                        continue;
+                    }
+                    if is_brightness_stepper(items) {
+                        let mut row_el = div()
+                            .id(("panel-brightness-stepper", ix))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(BUTTON_GAP))
+                            .w_full();
+                        for item in items {
+                            let identity = button_identity(self.buttons_generation, item);
+                            let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
+                            occurrences.insert(identity.action_hash, occurrence + 1);
+                            let (span, inline_detail) = if item.id == "link-brightness" {
+                                (ButtonSpan::Flex, true)
+                            } else {
+                                (ButtonSpan::Fixed(40.0), false)
+                            };
+                            row_el = row_el.child(self.render_button(
+                                item,
+                                ButtonPresentation {
+                                    span,
+                                    tall: false,
+                                    inline_detail,
+                                    vertical: false,
+                                    identity,
+                                    occurrence,
+                                    hover_enabled,
+                                },
+                                cx,
+                            ));
+                        }
+                        children.push(row_el.into_any_element());
+                        continue;
+                    }
+                    let tall = is_tile_row(items);
                     let columns = button_columns(items.len());
                     let mut row_el = div()
                         .id(("panel-buttons", ix))
@@ -2067,19 +2843,32 @@ impl Render for Popup {
                         .gap(px(BUTTON_GAP))
                         .w_full();
                     for item in items {
-                        let identity = button_identity(self.generation, item);
+                        let identity = button_identity(self.buttons_generation, item);
                         let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
                         occurrences.insert(identity.action_hash, occurrence + 1);
+                        let span = if columns <= 1 {
+                            ButtonSpan::Full
+                        } else {
+                            ButtonSpan::Half
+                        };
                         row_el = row_el.child(self.render_button(
                             item,
-                            columns,
-                            identity,
-                            occurrence,
-                            hover_enabled,
+                            ButtonPresentation {
+                                span,
+                                tall,
+                                inline_detail: false,
+                                vertical: false,
+                                identity,
+                                occurrence,
+                                hover_enabled,
+                            },
                             cx,
                         ));
                     }
                     children.push(row_el.into_any_element());
+                }
+                Row::CpuGrid(cells) => {
+                    children.push(self.render_cpu_grid(ix, cells));
                 }
                 Row::Slider { .. } => {
                     children.push(self.render_slider(ix, row, cx));
@@ -2591,6 +3380,37 @@ mod tests {
     }
 
     #[test]
+    fn action_identity_includes_command_epoch() {
+        let base = Command::new(Service::Desktop, "rate", "eDP-1");
+        let mut reconnected = base.clone();
+        reconnected.epoch = 7;
+        let item_before = item("rate-eDP-1-60000", "60 Hz", Action::Send(base));
+        let item_after = item("rate-eDP-1-60000", "60 Hz", Action::Send(reconnected));
+        assert_ne!(
+            button_identity(1, &item_before).action_hash,
+            button_identity(1, &item_after).action_hash
+        );
+        assert_ne!(
+            item_semantic_hash(&item_before),
+            item_semantic_hash(&item_after)
+        );
+        let panel_before = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![Row::Buttons(vec![item_before])],
+        };
+        let panel_after = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![Row::Buttons(vec![item_after])],
+        };
+        assert_ne!(
+            panel_button_layout_signature(&panel_before),
+            panel_button_layout_signature(&panel_after)
+        );
+    }
+
+    #[test]
     fn radio_header_shows_unknown_question_for_radio_panels() {
         for key in ["wifi", "mobile", "bluetooth"] {
             assert_eq!(
@@ -2848,5 +3668,204 @@ mod tests {
         // The remaining Close row keeps its stable handle even though focus
         // must return to the popup root because the selected Focus row vanished.
         assert_eq!(removed_rebind.handles, vec![Some("stable-handle")]);
+    }
+
+    #[test]
+    fn tray_menu_sizing_and_compact_width_are_keyed() {
+        for key in ["tray-menu-7", "tray-menu-7-3_4"] {
+            assert_eq!(popup_width(key), 320.0);
+        }
+        assert_eq!(popup_width("tray-7"), WIDTH);
+        assert_eq!(popup_width("window-42"), 232.0);
+        let panel = Panel {
+            title: "Tray".into(),
+            radio: None,
+            rows: vec![
+                Row::Buttons(vec![item("a", "Lock", Action::Close)]),
+                Row::Separator,
+                Row::Buttons(vec![item("b", "Unavailable", Action::None)]),
+            ],
+        };
+        let tray_height = popup_height("tray-menu-7", &panel, 1000.0);
+        assert!(tray_height > 0.0);
+        assert_eq!(popup_height("tray-menu-7", &panel, 40.0), 40.0);
+        assert_eq!(
+            popup_height("audio", &panel, 1000.0),
+            height(&panel, 1000.0)
+        );
+        let empty = Panel {
+            title: "Tray".into(),
+            radio: None,
+            rows: vec![],
+        };
+        assert_eq!(tray_menu_height(&empty, 1000.0), 38.0);
+    }
+
+    #[test]
+    fn cpu_grid_is_compact_two_columns_and_sizes_height() {
+        let empty = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![Row::CpuGrid(Vec::new())],
+        };
+        assert_eq!(cpu_grid_height(&[]), TEXT_LINE_HEIGHT);
+        let cells = vec![(0, 12), (1, 34), (2, 56), (3, 78)];
+        let grid = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![Row::CpuGrid(cells.clone())],
+        };
+        let expected = 2.0 * CPU_CARD_HEIGHT + CPU_GRID_GAP;
+        assert_eq!(cpu_grid_height(&cells), expected);
+        let natural = natural_height(&grid);
+        assert_eq!(
+            natural,
+            2.0 * PADDING + HEADER_HEIGHT + HEADER_GAP + expected
+        );
+        assert_eq!(height(&grid, expected), natural.min(expected));
+        assert_eq!(popup_height("power", &grid, 1000.0), natural);
+        assert_eq!(popup_height("power", &grid, 30.0), 30.0);
+        assert!(natural_height(&empty) > 0.0);
+    }
+
+    #[test]
+    fn button_layout_signature_ignores_cpu_updates_but_tracks_action_changes() {
+        let profile = item("profile-balanced", "Balanced", Action::Send(command()));
+        let session = item("session-lock", "Lock", Action::Close);
+        let mut panel = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![
+                Row::Text("25% Discharging".into()),
+                Row::Buttons(vec![profile.clone()]),
+                Row::Separator,
+                Row::Buttons(vec![session.clone()]),
+                Row::CpuGrid(vec![(0, 10), (1, 20)]),
+            ],
+        };
+        let signature = panel_button_layout_signature(&panel);
+
+        panel.rows[4] = Row::CpuGrid(vec![(0, 95), (1, 80), (2, 5), (3, 30)]);
+        panel.rows[0] = Row::Text("24% Discharging".into());
+        if let Row::Buttons(items) = &mut panel.rows[1] {
+            items[0].detail = "Active".into();
+            items[0].indicator = Some(Indicator::On);
+        }
+        assert_eq!(panel_button_layout_signature(&panel), signature);
+
+        let second = item("profile-performance", "Performance", Action::Close);
+        if let Row::Buttons(items) = &mut panel.rows[1] {
+            items.push(second);
+        }
+        let extended = panel_button_layout_signature(&panel);
+        assert_ne!(extended, signature);
+        if let Row::Buttons(items) = &mut panel.rows[1] {
+            items.swap(0, 1);
+        }
+        assert_ne!(panel_button_layout_signature(&panel), extended);
+
+        let baseline = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![
+                Row::Text("25% Discharging".into()),
+                Row::Buttons(vec![profile]),
+                Row::Separator,
+                Row::Buttons(vec![session]),
+                Row::CpuGrid(vec![(0, 10), (1, 20)]),
+            ],
+        };
+        let baseline_signature = panel_button_layout_signature(&baseline);
+        if let Row::Buttons(items) = &mut panel.rows[1] {
+            items.truncate(1);
+            items[0].left = Action::Inhibit;
+        }
+        assert_ne!(panel_button_layout_signature(&panel), baseline_signature);
+    }
+
+    #[test]
+    fn indicator_markers_and_detail_keep_accessibility_descriptions_unique() {
+        assert_eq!(indicator_marker(Indicator::On), StatusMarker::Enabled);
+        assert_eq!(indicator_marker(Indicator::Off), StatusMarker::Disabled);
+        assert_eq!(indicator_marker(Indicator::Unknown), StatusMarker::Unknown);
+        let mut tile = item("link-wifi", "Wi-Fi", Action::Panel("wifi".into()));
+        tile.detail = "Home \u{b7} 80%".into();
+        tile.tooltip = "Wi-Fi \u{b7} Home \u{b7} 80% \u{b7} On".into();
+        tile.indicator = Some(Indicator::On);
+        let description = accessible_description(&tile).unwrap();
+        assert_eq!(description.matches("Home").count(), 1);
+        assert_eq!(description.matches("On").count(), 1);
+
+        let mut radio = item("wifi-radio", "Turn Wi-Fi Off", Action::Close);
+        radio.detail = "Home \u{b7} 80%".into();
+        radio.tooltip = "Disable Wi-Fi".into();
+        assert!(!item_shows_detail(&radio));
+        assert_eq!(
+            accessible_description(&radio).as_deref(),
+            Some("Disable Wi-Fi")
+        );
+        let mut button = item("plain", "Plain", Action::Close);
+        button.detail = "Detail".into();
+        assert!(item_shows_detail(&button));
+        assert_eq!(accessible_description(&button).as_deref(), Some("Detail"));
+    }
+
+    #[test]
+    fn tile_height_grows_only_for_visible_details() {
+        let mut detail = item("link-wifi", "Wi-Fi", Action::Panel("wifi".into()));
+        detail.detail = "Home".into();
+        let tall =
+            buttons_row_height_for_items(&[detail.clone(), item("other", "Other", Action::Close)]);
+        assert_eq!(tall, TILE_HEIGHT);
+        let compact = buttons_row_height_for_items(&[
+            item("link-brightness", "Brightness", Action::Close),
+            item("other", "Other", Action::Close),
+        ]);
+        assert_eq!(compact, BUTTON_HEIGHT);
+        detail.id = "link-brightness".into();
+        let brightness_row = buttons_row_height_for_items(&[
+            item("brightness-down", "\u{2212}", Action::Close),
+            detail,
+            item("brightness-up", "+", Action::Close),
+        ]);
+        assert_eq!(brightness_row, BUTTON_HEIGHT);
+    }
+
+    #[test]
+    fn profile_tiles_share_one_row_and_rate_labels_are_centered() {
+        let profiles = vec![
+            item("profile-power-saver", "Saver", Action::Close),
+            item("profile-balanced", "Balanced", Action::Close),
+            item("profile-performance", "Performance", Action::Close),
+        ];
+        assert!(is_profile_row(&profiles));
+        assert_eq!(buttons_row_height_for_items(&profiles), TILE_HEIGHT);
+        assert!(!is_profile_row(&[
+            item("profile-balanced", "Balanced", Action::Close),
+            item("session-lock", "Lock", Action::Close),
+            item("other", "Other", Action::Close),
+        ]));
+        assert_eq!(
+            profile_row_tile_width(),
+            (CONTENT_WIDTH - 2.0 * BUTTON_GAP) / 3.0
+        );
+        assert!(is_rate_button(&item(
+            "rate-eDP-1-60000",
+            "60 Hz",
+            Action::Close
+        )));
+        assert!(is_rate_button(&item(
+            "rate-next-eDP-1",
+            "Next",
+            Action::Close
+        )));
+        assert!(!is_rate_button(&item("brightness-up", "+", Action::Close)));
+        assert_eq!(
+            buttons_row_height_for_items(&[
+                item("rate-eDP-1-60000", "60 Hz", Action::Close),
+                item("rate-eDP-1-120000", "120 Hz", Action::Close),
+            ]),
+            BUTTON_HEIGHT
+        );
     }
 }

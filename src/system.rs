@@ -5,7 +5,9 @@
 //! bounded timers, and detailed CPU data is sampled only while its panel is
 //! visible. Backlight writes happen only in response to an explicit command.
 
-use crate::model::{Action, Command, Config, Context, Item, Panel, Row, Service, Settings, View};
+use crate::model::{
+    Action, Command, Config, Context, Icon, Indicator, Item, Panel, Row, Service, Settings, View,
+};
 use chrono::{DateTime, Local, Timelike};
 use futures::{Stream, StreamExt};
 use std::collections::HashMap;
@@ -23,7 +25,6 @@ use tokio::time::{Instant, sleep_until};
 use zbus::zvariant::OwnedValue;
 
 const INFINITE_SLEEP: Duration = Duration::from_secs(24 * 60 * 60);
-const MAX_CPUS: usize = 256;
 const MAX_BATTERY_SECONDS: i64 = 30 * 24 * 60 * 60;
 
 // ---------------------------------------------------------------------------
@@ -103,10 +104,7 @@ fn parse_proc_stat(text: &str, include_cores: bool) -> ProcStat {
             continue;
         }
         out.core_count = out.core_count.saturating_add(1);
-        if include_cores
-            && out.cores.len() < MAX_CPUS
-            && let Ok(id) = rest.parse::<u32>()
-        {
+        if include_cores && let Ok(id) = rest.parse::<u32>() {
             out.cores.push((id, times));
         }
     }
@@ -490,39 +488,27 @@ async fn write_sysfs_brightness(path: PathBuf, units: u64) -> Result<(), String>
 }
 
 struct CpuDetailSample {
-    cores: Option<Vec<(u32, CpuTimes)>>,
+    stat: Option<ProcStat>,
     temp: Option<f64>,
     loadavg: Option<[f64; 3]>,
 }
 
-async fn read_cpu_aggregate_async(paths: Paths) -> Option<ProcStat> {
-    let path = paths.cpu_stat;
-    tokio::task::spawn_blocking(move || {
-        let text = fs::read_to_string(path).ok()?;
-        Some(parse_proc_stat(&text, false))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
 async fn read_cpu_detail_async(paths: Paths) -> CpuDetailSample {
     tokio::task::spawn_blocking(move || {
-        let cores = fs::read_to_string(&paths.cpu_stat).ok().map(|text| {
-            let stat = parse_proc_stat(&text, true);
-            stat.cores
-        });
+        let stat = fs::read_to_string(&paths.cpu_stat)
+            .ok()
+            .map(|text| parse_proc_stat(&text, true));
         let loadavg = read_loadavg(&paths.cpu_loadavg);
         let temp = read_temperature(&paths.hwmon);
         CpuDetailSample {
-            cores,
+            stat,
             temp,
             loadavg,
         }
     })
     .await
     .unwrap_or(CpuDetailSample {
-        cores: None,
+        stat: None,
         temp: None,
         loadavg: None,
     })
@@ -880,8 +866,9 @@ impl Subscriptions {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Demand {
+    /// True only while the power panel is visible; it is the sole consumer of
+    /// CPU data (both aggregate and per-core).
     cpu: bool,
-    detail: bool,
     brightness: bool,
     battery: bool,
     profile: bool,
@@ -893,14 +880,13 @@ impl Demand {
         let right = &settings.config.bar.right;
         let has = |name: &str| right.iter().any(|module| module == name);
         let panel = settings.panel.as_deref();
-        let panel_cpu = panel == Some("cpu");
-        let panel_power = panel == Some("power");
+        let power_panel = panel == Some("power");
+        let main_panel = panel == Some("main");
         Self {
-            cpu: has("cpu") || panel_cpu,
-            detail: panel_cpu,
-            brightness: has("brightness") || panel == Some("brightness"),
-            battery: has("battery") || panel_power,
-            profile: has("profile") || panel_power,
+            cpu: power_panel,
+            brightness: has("brightness") || panel == Some("brightness") || main_panel,
+            battery: has("power") || power_panel || main_panel,
+            profile: has("power") || power_panel || main_panel,
             clock: has("clock"),
         }
     }
@@ -1060,23 +1046,19 @@ async fn build_signal_streams(
 
 #[derive(Clone, Debug)]
 struct Timers {
-    cpu_initial: Duration,
     cpu: Duration,
     brightness: Duration,
     brightness_absent: Duration,
     battery: Duration,
-    detail: Duration,
 }
 
 impl Timers {
     fn system() -> Self {
         Self {
-            cpu_initial: Duration::from_millis(250),
-            cpu: Duration::from_secs(2),
+            cpu: Duration::from_secs(1),
             brightness: Duration::from_secs(2),
             brightness_absent: Duration::from_secs(10),
             battery: Duration::from_secs(30),
-            detail: Duration::from_secs(1),
         }
     }
 }
@@ -1188,6 +1170,15 @@ impl SessionAction {
             Self::Suspend => "suspend",
             Self::Reboot => "restart",
             Self::Shutdown => "shut down",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::Logout => "system-log-out-symbolic",
+            Self::Suspend => "weather-clear-night-symbolic",
+            Self::Reboot => "system-reboot-symbolic",
+            Self::Shutdown => "system-shutdown-symbolic",
         }
     }
 
@@ -1341,13 +1332,6 @@ fn color_or(cfg: &Config, key: &str, default: u32) -> u32 {
     cfg.colors.get(key).copied().unwrap_or(default)
 }
 
-fn icon_or(cfg: &Config, key: &str, default: &str) -> String {
-    cfg.icons
-        .get(key)
-        .cloned()
-        .unwrap_or_else(|| default.to_string())
-}
-
 fn profile_display(profile: &str) -> &str {
     match profile {
         "power-saver" => "Saver",
@@ -1401,35 +1385,6 @@ fn moon_glyph(cfg: &Config, percent: u32) -> String {
     } else {
         "\u{f0ca0}"
     };
-    default.to_string()
-}
-
-fn battery_glyph(cfg: &Config, reading: &BatteryReading) -> String {
-    if let Some(custom) = cfg.icons.get("battery") {
-        return custom.clone();
-    }
-    let (key, default) = match reading.status {
-        BatteryStatus::Charging => ("battery.charging", "\u{f1e7}"),
-        BatteryStatus::NotCharging => ("battery.plugged", "\u{f1e6}"),
-        BatteryStatus::Full => ("battery.full", "\u{f0a0}"),
-        _ => {
-            let glyph = if reading.percent < 20 {
-                "\u{f09c}"
-            } else if reading.percent < 40 {
-                "\u{f09d}"
-            } else if reading.percent < 60 {
-                "\u{f09e}"
-            } else if reading.percent < 80 {
-                "\u{f09f}"
-            } else {
-                "\u{f0a0}"
-            };
-            return glyph.to_string();
-        }
-    };
-    if let Some(custom) = cfg.icons.get(key) {
-        return custom.clone();
-    }
     default.to_string()
 }
 
@@ -1525,15 +1480,15 @@ fn brightness_panel(state: &EngineState) -> Panel {
     }
 }
 
-fn cpu_panel(state: &EngineState) -> Panel {
+fn cpu_rows(state: &EngineState) -> Vec<Row> {
     let mut rows = Vec::new();
     match state.cpu_usage {
         Some(usage) => rows.push(Row::Heading(format!(
-            "{}% total \u{b7} {} logical CPUs",
+            "CPU {}% total \u{b7} {} logical CPUs",
             cpu_percent(usage),
             state.cpu_count
         ))),
-        None => rows.push(Row::Heading("Measuring CPU usage\u{2026}".to_string())),
+        None => rows.push(Row::Heading("CPU measuring\u{2026}".to_string())),
     }
     let temp_text = match state.detail_temp {
         Some(temp) => format!("Temperature: {temp:.0} \u{b0}C"),
@@ -1545,20 +1500,18 @@ fn cpu_panel(state: &EngineState) -> Panel {
         None => "Load average: \u{2014}".to_string(),
     };
     rows.push(Row::Text(load_text));
-    rows.push(Row::Separator);
-    match &state.detail_usage {
-        Some(usages) if !usages.is_empty() => {
-            for (index, usage) in usages.iter().take(MAX_CPUS) {
-                rows.push(Row::Text(format!("Core {index}: {}%", cpu_percent(*usage))));
-            }
-        }
-        _ => rows.push(Row::Text("Per-core load: measuring\u{2026}".to_string())),
-    }
-    Panel {
-        title: "CPU".to_string(),
-        radio: None,
-        rows,
-    }
+    let grid: Vec<(usize, u32)> = state
+        .detail_usage
+        .as_ref()
+        .map(|usages| {
+            usages
+                .iter()
+                .map(|(index, usage)| (*index as usize, cpu_percent(*usage)))
+                .collect::<Vec<(usize, u32)>>()
+        })
+        .unwrap_or_default();
+    rows.push(Row::CpuGrid(grid));
+    rows
 }
 
 fn profile_buttons(state: &EngineState) -> Vec<Item> {
@@ -1573,9 +1526,16 @@ fn profile_buttons(state: &EngineState) -> Vec<Item> {
         .map(|(id, label)| {
             let available = state.profiles.available.iter().any(|p| p == id);
             let active = state.profiles.active.as_deref() == Some(id);
+            let icon = match id {
+                "power-saver" => "power-profile-power-saver-symbolic",
+                "balanced" => "power-profile-balanced-symbolic",
+                "performance" => "power-profile-performance-symbolic",
+                _ => "power-profile-balanced-symbolic",
+            };
             let mut item = Item {
                 id: format!("profile-{id}"),
                 text: label.to_string(),
+                icon: Some(Icon::Name(icon.to_string())),
                 tooltip: if active {
                     format!("Active power profile: {label}")
                 } else if available {
@@ -1607,6 +1567,7 @@ fn session_buttons() -> Vec<Item> {
         .map(|action| Item {
             id: format!("session-{}", action.id()),
             text: action.label().to_string(),
+            icon: Some(Icon::Name(action.icon().to_string())),
             tooltip: format!("Open confirmation for {}", action.failure_label()),
             left: Action::Panel(format!("confirm-{}", action.id())),
             ..Item::default()
@@ -1623,11 +1584,14 @@ fn power_panel(state: &EngineState) -> Panel {
     {
         rows.push(Row::Text(format!("Power profiles unavailable: {error}")));
     }
-    rows.push(Row::Separator);
-    rows.push(Row::Buttons(session_buttons()));
     if let Some(notice) = state.notice_for("power") {
         rows.push(Row::Text(notice.to_string()));
     }
+    // The first separator is the insertion point for the shell's refresh-rate
+    // switch.
+    rows.push(Row::Separator);
+    rows.push(Row::Buttons(session_buttons()));
+    rows.extend(cpu_rows(state));
     Panel {
         title: "Power".to_string(),
         radio: None,
@@ -1642,6 +1606,7 @@ fn confirm_panel(state: &EngineState, action: SessionAction) -> Panel {
             Item {
                 id: format!("confirm-cancel-{}", action.id()),
                 text: "Cancel".to_string(),
+                icon: Some(Icon::Name("process-stop-symbolic".to_string())),
                 tooltip: "Cancel".to_string(),
                 left: Action::Close,
                 ..Item::default()
@@ -1649,6 +1614,7 @@ fn confirm_panel(state: &EngineState, action: SessionAction) -> Panel {
             Item {
                 id: format!("confirm-ok-{}", action.id()),
                 text: "Confirm".to_string(),
+                icon: Some(Icon::Name(action.icon().to_string())),
                 tooltip: action.confirm_title().to_string(),
                 left: Action::Send(Command::new(Service::System, "session", action.id())),
                 ..Item::default()
@@ -1665,28 +1631,132 @@ fn confirm_panel(state: &EngineState, action: SessionAction) -> Panel {
     }
 }
 
-fn cpu_item(state: &EngineState) -> Item {
-    let cfg = &state.config;
-    let chip = icon_or(cfg, "cpu", "\u{f2db}");
-    let mut item = Item {
-        id: "cpu".to_string(),
-        tooltip: String::new(),
-        left: Action::Panel("cpu".to_string()),
-        ..Item::default()
-    };
-    item.background = Some(color_or(cfg, "cpu", 0x214f37));
-    item.foreground = Some(color_or(cfg, "cpu.foreground", 0xf5f7fa));
-    match state.cpu_usage {
-        Some(usage) => {
-            let pct = cpu_percent(usage);
-            item.text = format!("{pct} {chip}");
-            item.tooltip = format!("CPU load {pct}%\nClick for per-core load and temperature");
-        }
-        None => {
-            item.text = format!("\u{2014} {chip}");
-            item.tooltip = "Measuring CPU load".to_string();
+fn power_detail_text(state: &EngineState) -> String {
+    let profile = state
+        .profiles
+        .active
+        .as_deref()
+        .map(profile_display)
+        .map(str::to_string);
+    match (&state.battery, profile) {
+        (Some(reading), Some(profile)) => format!("{}% \u{b7} {profile}", reading.percent),
+        (Some(reading), None) => format!("{}%", reading.percent),
+        (None, profile) => {
+            let fallback = state
+                .battery_error
+                .clone()
+                .unwrap_or_else(|| "No battery".to_string());
+            match profile {
+                Some(profile) => format!("{fallback} \u{b7} {profile}"),
+                None => fallback,
+            }
         }
     }
+}
+
+fn power_item(state: &EngineState) -> Item {
+    let cfg = &state.config;
+    let active = state.profiles.active.as_deref();
+    let profile_icon = profile_glyph(cfg, active);
+    let base_fg = cfg
+        .colors
+        .get("power.foreground")
+        .copied()
+        .or_else(|| cfg.colors.get("profile.foreground").copied())
+        .unwrap_or(0xffffff);
+    let base_bg = cfg.colors.get("power").copied().unwrap_or(0x353a41);
+    let mut item = Item {
+        id: "power".to_string(),
+        left: Action::Panel("power".to_string()),
+        right: Action::Send(Command::new(Service::System, "profile", "cycle-back")),
+        ..Item::default()
+    };
+    item.detail = power_detail_text(state);
+    item.background = Some(match active {
+        Some(profile) => profile_color(cfg, profile),
+        None => base_bg,
+    });
+
+    let mut tooltip = String::new();
+    let mut foreground = base_fg;
+    match &state.battery {
+        Some(reading) => {
+            let value = if state.battery_show_time {
+                reading
+                    .seconds
+                    .filter(|_| {
+                        matches!(
+                            reading.status,
+                            BatteryStatus::Discharging | BatteryStatus::Charging
+                        )
+                    })
+                    .map(format_remaining)
+                    .unwrap_or_else(|| "\u{2014}".to_string())
+            } else {
+                format!("{}%", reading.percent)
+            };
+            item.text = format!("{value} {profile_icon}");
+            item.indicator = (reading.status == BatteryStatus::Charging).then_some(Indicator::On);
+            item.middle = Action::Send(Command::new(Service::System, "battery", "toggle-time"));
+            tooltip.push_str(&format!(
+                "Battery {}% \u{b7} {}",
+                reading.percent,
+                reading.status.label()
+            ));
+            if let Some(seconds) = reading.seconds {
+                match reading.status {
+                    BatteryStatus::Discharging => {
+                        tooltip
+                            .push_str(&format!(" \u{b7} {} remaining", format_remaining(seconds)));
+                    }
+                    BatteryStatus::Charging => {
+                        tooltip
+                            .push_str(&format!(" \u{b7} {} until full", format_remaining(seconds)));
+                    }
+                    _ => {}
+                }
+            }
+            if !reading.plugged && reading.percent <= 15 {
+                tooltip.push_str(" \u{b7} Critical");
+                foreground = cfg
+                    .colors
+                    .get("power.critical")
+                    .or_else(|| cfg.colors.get("battery.critical"))
+                    .copied()
+                    .unwrap_or(0xff6464);
+            } else if !reading.plugged && reading.percent <= 30 {
+                tooltip.push_str(" \u{b7} Low");
+                foreground = cfg
+                    .colors
+                    .get("power.warning")
+                    .or_else(|| cfg.colors.get("battery.warning"))
+                    .copied()
+                    .unwrap_or(0xffc864);
+            }
+        }
+        None => {
+            item.text = format!("\u{2014} {profile_icon}");
+            item.indicator = None;
+            item.middle = Action::None;
+            tooltip.push_str(state.battery_error.as_deref().unwrap_or("No battery"));
+        }
+    }
+
+    tooltip.push('\n');
+    if let Some(profile) = active {
+        tooltip.push_str(&format!("Power profile: {}", profile_display(profile)));
+    } else if state.profiles_error.is_some() {
+        tooltip.push_str("Power profiles unavailable");
+    } else {
+        tooltip.push_str("Power profile unavailable");
+    }
+    tooltip.push_str("\nRight-click cycles profiles backwards");
+    if state.battery.is_some() {
+        tooltip.push_str("\nMiddle-click toggles remaining time");
+    }
+    tooltip.push_str("\nLeft-click opens power controls");
+    item.tooltip = tooltip;
+    item.foreground = Some(foreground);
     item
 }
 
@@ -1703,118 +1773,15 @@ fn brightness_item(state: &EngineState) -> Item {
         Some(device) => {
             item.text = format!("{} {}", device.percent, moon_glyph(cfg, device.percent));
             item.tooltip = format!("Brightness {}%", device.percent);
+            item.detail = format!("{}%", device.percent);
             item.up = Action::Send(Command::new(Service::System, "brightness", "step").value(5));
             item.down = Action::Send(Command::new(Service::System, "brightness", "step").value(-5));
         }
         None => {
             item.text = format!("\u{2014} {}", moon_glyph(cfg, 50));
             item.tooltip = "No backlight device".to_string();
+            item.detail = "No backlight device".to_string();
         }
-    }
-    item
-}
-
-fn battery_item(state: &EngineState) -> Item {
-    let cfg = &state.config;
-    let mut item = Item {
-        id: "battery".to_string(),
-        right: Action::Panel("power".to_string()),
-        ..Item::default()
-    };
-    item.background = Some(color_or(cfg, "battery", 0x353a41));
-    let base_fg = color_or(cfg, "battery.foreground", 0xffffff);
-    match &state.battery {
-        Some(reading) => {
-            let glyph = battery_glyph(cfg, reading);
-            if state.battery_show_time {
-                let value = reading
-                    .seconds
-                    .filter(|_| {
-                        matches!(
-                            reading.status,
-                            BatteryStatus::Discharging | BatteryStatus::Charging
-                        )
-                    })
-                    .map(format_remaining)
-                    .unwrap_or_else(|| "\u{2014}".to_string());
-                item.text = format!("{value} {glyph}");
-            } else {
-                item.text = format!("{} {glyph}", reading.percent);
-            }
-            let mut tooltip = format!(
-                "Battery {}% \u{b7} {}",
-                reading.percent,
-                reading.status.label()
-            );
-            if let Some(seconds) = reading.seconds {
-                match reading.status {
-                    BatteryStatus::Discharging => {
-                        tooltip
-                            .push_str(&format!(" \u{b7} {} remaining", format_remaining(seconds)));
-                    }
-                    BatteryStatus::Charging => {
-                        tooltip
-                            .push_str(&format!(" \u{b7} {} until full", format_remaining(seconds)));
-                    }
-                    _ => {}
-                }
-            }
-            tooltip.push_str("\nLeft-click toggles remaining time");
-            item.tooltip = tooltip;
-            item.left = Action::Send(Command::new(Service::System, "battery", "toggle-time"));
-            item.foreground = Some(if !reading.plugged && reading.percent <= 15 {
-                cfg.colors
-                    .get("battery.critical")
-                    .copied()
-                    .unwrap_or(0xff6464)
-            } else if !reading.plugged && reading.percent <= 30 {
-                cfg.colors
-                    .get("battery.warning")
-                    .copied()
-                    .unwrap_or(0xffc864)
-            } else {
-                base_fg
-            });
-        }
-        None => {
-            item.text = format!("\u{2014} {}", icon_or(cfg, "battery", "\u{f09c}"));
-            item.tooltip = state
-                .battery_error
-                .clone()
-                .unwrap_or_else(|| "No battery".to_string());
-            item.left = Action::None;
-            item.foreground = Some(base_fg);
-        }
-    }
-    item
-}
-
-fn profile_item(state: &EngineState) -> Item {
-    let cfg = &state.config;
-    let active = state.profiles.active.as_deref();
-    let mut item = Item {
-        id: "profile".to_string(),
-        text: profile_glyph(cfg, active),
-        left: Action::Panel("power".to_string()),
-        ..Item::default()
-    };
-    item.background = Some(match active {
-        Some(profile) => profile_color(cfg, profile),
-        None => color_or(cfg, "profile", 0x353a41),
-    });
-    item.foreground = Some(color_or(cfg, "profile.foreground", 0xffffff));
-    if let Some(profile) = active {
-        item.tooltip = format!(
-            "Power profile: {}\nRight-click cycles profiles backwards",
-            profile_display(profile)
-        );
-    } else if state.profiles_error.is_some() {
-        item.tooltip = "Power profiles unavailable\nClick to open power controls".to_string();
-    } else {
-        item.tooltip = "Power profile unavailable\nClick to open power controls".to_string();
-    }
-    if !state.profiles.available.is_empty() {
-        item.right = Action::Send(Command::new(Service::System, "profile", "cycle-back"));
     }
     item
 }
@@ -1841,13 +1808,10 @@ fn clock_item(state: &EngineState, now: DateTime<Local>) -> Item {
 
 fn build_view(state: &EngineState, now: DateTime<Local>) -> View {
     let mut view = View::default();
-    view.item(cpu_item(state));
+    view.item(power_item(state));
     view.item(brightness_item(state));
-    view.item(battery_item(state));
-    view.item(profile_item(state));
     view.item(clock_item(state, now));
 
-    view.panels.insert("cpu".to_string(), cpu_panel(state));
     view.panels
         .insert("brightness".to_string(), brightness_panel(state));
     view.panels.insert("power".to_string(), power_panel(state));
@@ -2205,21 +2169,12 @@ impl EngineState {
         let now = Instant::now();
         if new.cpu && !old.cpu {
             self.clear_cpu_aggregate();
-            if let Some(stat) = read_cpu_aggregate_async(env.paths.clone()).await {
-                self.cpu_count = stat.core_count;
-                self.cpu_prev = stat.aggregate;
-            }
-            timers.cpu = now + env.timers.cpu_initial;
+            self.clear_detail();
+            timers.cpu = now;
         } else if !new.cpu && old.cpu {
             self.clear_cpu_aggregate();
+            self.clear_detail();
             timers.cpu = now + INFINITE_SLEEP;
-        }
-        if new.detail && !old.detail {
-            self.clear_detail();
-            timers.detail = now;
-        } else if !new.detail && old.detail {
-            self.clear_detail();
-            timers.detail = now + INFINITE_SLEEP;
         }
         if new.brightness && !old.brightness {
             self.backlight = None;
@@ -2295,22 +2250,13 @@ impl EngineState {
             let _ = self.refresh_profiles(env, bus).await;
         }
         if demand.cpu {
-            if let Some(stat) = read_cpu_aggregate_async(env.paths.clone()).await {
-                self.cpu_count = stat.core_count;
-                self.cpu_prev = stat.aggregate;
-            } else {
-                self.cpu_prev = None;
-            }
-            timers.cpu = now + env.timers.cpu_initial;
+            // Re-baseline with one fresh sample on the next CPU tick.
+            self.clear_cpu_aggregate();
+            self.clear_detail();
+            timers.cpu = now;
         } else {
             timers.cpu = now + INFINITE_SLEEP;
         }
-        self.clear_detail();
-        timers.detail = if demand.detail {
-            now
-        } else {
-            now + INFINITE_SLEEP
-        };
         timers.battery = if demand.periodic_battery() {
             now + env.timers.battery
         } else {
@@ -2324,46 +2270,58 @@ impl EngineState {
     }
 
     async fn sample_cpu(&mut self, env: &EngineEnv) {
-        let Some(stat) = read_cpu_aggregate_async(env.paths.clone()).await else {
-            return;
-        };
-        self.cpu_count = stat.core_count;
-        if let Some(aggregate) = stat.aggregate {
-            if let Some(previous) = self.cpu_prev {
-                if aggregate.total > previous.total {
-                    self.cpu_usage = Some(cpu_utilization(previous, aggregate));
-                } else if aggregate.total < previous.total {
-                    // Counter reset: re-baseline without showing a spike.
-                    self.cpu_prev = Some(aggregate);
-                    return;
-                }
-            } else if self.cpu_usage.is_none() {
-                // First sample establishes the baseline.
-            }
-            self.cpu_prev = Some(aggregate);
-        }
-    }
-
-    async fn sample_cpu_detail(&mut self, env: &EngineEnv) {
         let sample = read_cpu_detail_async(env.paths.clone()).await;
-        if let Some(cores) = sample.cores {
-            let usage = self.detail_times.as_ref().and_then(|previous| {
-                if previous.len() == cores.len()
-                    && previous
+        if let Some(stat) = sample.stat {
+            self.cpu_count = stat.core_count;
+            if let Some(aggregate) = stat.aggregate {
+                if let Some(previous) = self.cpu_prev {
+                    if aggregate.total > previous.total {
+                        self.cpu_usage = Some(cpu_utilization(previous, aggregate));
+                    } else if aggregate.total < previous.total {
+                        self.cpu_usage = None;
+                    }
+                }
+                self.cpu_prev = Some(aggregate);
+            }
+            let cores = stat.cores;
+            let previous_usage = self.detail_usage.as_ref();
+            let usage: Option<Vec<(u32, f64)>> = self.detail_times.as_ref().and_then(|previous| {
+                if previous.len() != cores.len()
+                    || previous
                         .iter()
                         .zip(cores.iter())
-                        .all(|((old_id, _), (new_id, _))| old_id == new_id)
+                        .any(|((old_id, _), (new_id, _))| old_id != new_id)
                 {
-                    Some(
-                        previous
-                            .iter()
-                            .zip(cores.iter())
-                            .map(|((id, old), (_, new))| (*id, cpu_utilization(*old, *new)))
-                            .collect(),
-                    )
-                } else {
-                    None
+                    return None;
                 }
+                if previous
+                    .iter()
+                    .zip(cores.iter())
+                    .any(|((_, old), (_, new))| new.total < old.total)
+                {
+                    return None;
+                }
+                Some(
+                    previous
+                        .iter()
+                        .zip(cores.iter())
+                        .map(|((id, old), (_, new))| {
+                            let usage = if new.total > old.total {
+                                cpu_utilization(*old, *new)
+                            } else {
+                                previous_usage
+                                    .and_then(|usages| {
+                                        usages
+                                            .iter()
+                                            .find(|(old_id, _)| old_id == id)
+                                            .map(|(_, usage)| *usage)
+                                    })
+                                    .unwrap_or(0.0)
+                            };
+                            (*id, usage)
+                        })
+                        .collect::<Vec<(u32, f64)>>(),
+                )
             });
             self.detail_usage = usage;
             self.detail_times = Some(cores);
@@ -2379,7 +2337,6 @@ struct TimerDeadlines {
     cpu: Instant,
     brightness: Instant,
     battery: Instant,
-    detail: Instant,
 }
 
 fn publish_view(ctx: &Context, state: &EngineState) {
@@ -2430,12 +2387,6 @@ async fn run_engine_loop(
     if initial_demand.profile {
         let _ = state.refresh_profiles(&env, &bus).await;
     }
-    if initial_demand.cpu
-        && let Some(stat) = read_cpu_aggregate_async(env.paths.clone()).await
-    {
-        state.cpu_count = stat.core_count;
-        state.cpu_prev = stat.aggregate;
-    }
     publish_view(&ctx, &state);
 
     let start = Instant::now();
@@ -2446,7 +2397,7 @@ async fn run_engine_loop(
             start + INFINITE_SLEEP
         },
         cpu: if initial_demand.cpu {
-            start + env.timers.cpu_initial
+            start
         } else {
             start + INFINITE_SLEEP
         },
@@ -2465,11 +2416,6 @@ async fn run_engine_loop(
         } else {
             start + INFINITE_SLEEP
         },
-        detail: if initial_demand.detail {
-            start
-        } else {
-            start + INFINITE_SLEEP
-        },
     };
 
     let mut watch_settings = true;
@@ -2484,7 +2430,6 @@ async fn run_engine_loop(
             CpuTick,
             BrightnessTick,
             BatteryTick,
-            DetailTick,
             None,
         }
 
@@ -2512,7 +2457,6 @@ async fn run_engine_loop(
             _ = sleep_until(timers.cpu) => LoopEvent::CpuTick,
             _ = sleep_until(timers.brightness) => LoopEvent::BrightnessTick,
             _ = sleep_until(timers.battery) => LoopEvent::BatteryTick,
-            _ = sleep_until(timers.detail) => LoopEvent::DetailTick,
         };
 
         match event {
@@ -2583,6 +2527,8 @@ async fn run_engine_loop(
                     state.sample_cpu(&env).await;
                     timers.cpu = Instant::now() + env.timers.cpu;
                 } else {
+                    state.clear_cpu_aggregate();
+                    state.clear_detail();
                     timers.cpu = Instant::now() + INFINITE_SLEEP;
                 }
             }
@@ -2612,15 +2558,6 @@ async fn run_engine_loop(
                     Instant::now() + INFINITE_SLEEP
                 };
             }
-            LoopEvent::DetailTick => {
-                if state.demand.detail {
-                    state.sample_cpu_detail(&env).await;
-                    timers.detail = Instant::now() + env.timers.detail;
-                } else {
-                    state.clear_detail();
-                    timers.detail = Instant::now() + INFINITE_SLEEP;
-                }
-            }
         }
 
         publish_view(&ctx, &state);
@@ -2639,7 +2576,6 @@ async fn run_engine_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Settings;
     use chrono::TimeZone;
     use std::sync::atomic::{AtomicBool, Ordering};
     use tempfile::TempDir;
@@ -2657,6 +2593,45 @@ mod tests {
 
     fn same_command(got: &Command, expected: &Command) -> bool {
         got == expected
+    }
+
+    fn clock_only_config() -> Arc<Config> {
+        let mut config = Config::default();
+        config.bar.right = vec!["clock".to_string()];
+        Arc::new(config)
+    }
+
+    fn power_config(extra: &[&str]) -> Arc<Config> {
+        let mut config = Config::default();
+        config.bar.right = std::iter::once("power".to_string())
+            .chain(extra.iter().map(|module| module.to_string()))
+            .collect();
+        Arc::new(config)
+    }
+
+    fn row_cpu_grid(panel: &Panel) -> Vec<(usize, u32)> {
+        panel
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::CpuGrid(grid) => Some(grid.clone()),
+                _ => None,
+            })
+            .expect("CpuGrid row")
+    }
+
+    fn panel_has_text(panel: &Panel, needle: &str) -> bool {
+        panel
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Text(text) if text.contains(needle)))
+    }
+
+    fn panel_heading_contains(panel: &Panel, needle: &str) -> bool {
+        panel
+            .rows
+            .iter()
+            .any(|row| matches!(row, Row::Heading(text) if text.contains(needle)))
     }
 
     #[test]
@@ -2690,15 +2665,16 @@ mod tests {
     }
 
     #[test]
-    fn cpu_parser_bounds_core_rows() {
+    fn cpu_parser_keeps_all_logical_cores() {
         let mut text = String::from("cpu 1 0 0 1 0 0 0 0\n");
-        for i in 0..400 {
+        for i in 0..300 {
             text.push_str(&format!("cpu{i} 1 0 0 1 0 0 0 0\n"));
         }
         let parsed = parse_proc_stat(&text, true);
-        assert_eq!(parsed.core_count, 400);
-        assert_eq!(parsed.cores.len(), MAX_CPUS);
+        assert_eq!(parsed.core_count, 300);
+        assert_eq!(parsed.cores.len(), 300);
         assert_eq!(parsed.cores[0].0, 0);
+        assert_eq!(parsed.cores[299].0, 299);
     }
 
     #[test]
@@ -2841,69 +2817,6 @@ mod tests {
     }
 
     #[test]
-    fn demand_is_derived_from_configured_modules_and_panels() {
-        let mut config = Config::default();
-        config.bar.right = vec!["clock".to_string()];
-        let settings = Settings {
-            panel_epoch: 0,
-            config: Arc::new(config),
-            panel: None,
-        };
-        let demand = Demand::from_settings(&settings);
-        assert!(demand.clock);
-        assert!(!demand.cpu && !demand.detail);
-        assert!(!demand.brightness && !demand.battery && !demand.profile);
-        assert!(demand.subscriptions().is_empty());
-
-        let cpu_panel = Settings {
-            panel_epoch: 0,
-            config: settings.config.clone(),
-            panel: Some("cpu".to_string()),
-        };
-        let demand = Demand::from_settings(&cpu_panel);
-        assert!(demand.cpu && demand.detail);
-        assert!(!demand.brightness && !demand.battery && !demand.profile);
-        assert!(demand.subscriptions().is_empty());
-
-        let brightness_panel = Settings {
-            panel_epoch: 0,
-            config: settings.config.clone(),
-            panel: Some("brightness".to_string()),
-        };
-        let demand = Demand::from_settings(&brightness_panel);
-        assert!(demand.brightness);
-        assert!(!demand.cpu && !demand.battery && !demand.profile);
-
-        let power_panel = Settings {
-            panel_epoch: 0,
-            config: settings.config.clone(),
-            panel: Some("power".to_string()),
-        };
-        let demand = Demand::from_settings(&power_panel);
-        assert!(demand.battery && demand.profile);
-        assert!(!demand.cpu && !demand.brightness);
-        assert_eq!(
-            demand.subscriptions(),
-            Subscriptions {
-                battery: true,
-                profiles: true
-            }
-        );
-
-        let all = Demand::from_settings(&Settings::default());
-        assert!(
-            all.cpu && !all.detail && all.brightness && all.battery && all.profile && all.clock
-        );
-        assert_eq!(
-            all.subscriptions(),
-            Subscriptions {
-                battery: true,
-                profiles: true
-            }
-        );
-    }
-
-    #[test]
     fn clock_formatting_and_tick_alignment() {
         let afternoon = local_time(2026, 12, 17, 14, 5);
         assert_eq!(format_clock_time(afternoon), "02:05 PM");
@@ -2922,6 +2835,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn demand_is_derived_from_configured_modules_and_panels() {
+        let base = Settings {
+            panel_epoch: 0,
+            config: clock_only_config(),
+            panel: None,
+        };
+        let demand = Demand::from_settings(&base);
+        assert!(demand.clock);
+        assert!(!demand.cpu && !demand.brightness && !demand.battery && !demand.profile);
+        assert!(demand.subscriptions().is_empty());
+
+        let power_module = Settings {
+            panel_epoch: 0,
+            config: power_config(&["clock"]),
+            panel: None,
+        };
+        let demand = Demand::from_settings(&power_module);
+        assert!(demand.battery && demand.profile);
+        assert!(!demand.cpu, "bar power module must not sample CPU");
+        assert!(!demand.brightness);
+        assert_eq!(
+            demand.subscriptions(),
+            Subscriptions {
+                battery: true,
+                profiles: true
+            }
+        );
+
+        let power_panel = Settings {
+            panel_epoch: 0,
+            config: base.config.clone(),
+            panel: Some("power".to_string()),
+        };
+        let demand = Demand::from_settings(&power_panel);
+        assert!(demand.cpu && demand.battery && demand.profile);
+        assert!(!demand.brightness);
+        assert!(demand.subscriptions().battery && demand.subscriptions().profiles);
+
+        let brightness_panel = Settings {
+            panel_epoch: 0,
+            config: base.config.clone(),
+            panel: Some("brightness".to_string()),
+        };
+        let demand = Demand::from_settings(&brightness_panel);
+        assert!(demand.brightness);
+        assert!(!demand.cpu && !demand.battery && !demand.profile);
+        assert!(demand.subscriptions().is_empty());
+
+        let main_panel = Settings {
+            panel_epoch: 0,
+            config: base.config.clone(),
+            panel: Some("main".to_string()),
+        };
+        let demand = Demand::from_settings(&main_panel);
+        assert!(demand.brightness && demand.battery && demand.profile);
+        assert!(!demand.cpu, "dashboard must not wake hidden CPU sampling");
+        assert!(demand.clock);
+
+        let all = Demand::from_settings(&Settings::default());
+        assert!(all.brightness && all.battery && all.profile && all.clock);
+        assert!(!all.cpu);
+        assert!(all.subscriptions().battery && all.subscriptions().profiles);
+    }
+
     fn base_state() -> EngineState {
         EngineState {
             config: Arc::new(Config::default()),
@@ -2933,12 +2911,17 @@ mod tests {
     fn initial_view_contains_full_service_contract() {
         let state = base_state();
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        for key in ["cpu", "brightness", "battery", "profile", "clock"] {
+        assert_eq!(view.items.len(), 3);
+        for key in ["power", "brightness", "clock"] {
             let items = view.items.get(key).expect("module item");
             assert_eq!(items.len(), 1);
             assert_eq!(items[0].id, key);
         }
-        for key in ["cpu", "brightness", "power", "calendar"] {
+        for key in ["cpu", "battery", "profile"] {
+            assert!(!view.items.contains_key(key), "module {key} removed");
+            assert!(!view.panels.contains_key(key), "panel {key} removed");
+        }
+        for key in ["brightness", "power", "calendar"] {
             assert!(view.panels.contains_key(key), "panel {key}");
         }
         let calendar = &view.panels["calendar"];
@@ -2953,22 +2936,193 @@ mod tests {
             &Action::Send(Command::new(Service::System, "clock", "toggle-date"))
         ));
         assert_eq!(view.items["clock"][0].background, Some(0x000000));
-        assert!(same_action(
-            &view.items["cpu"][0].left,
-            &Action::Panel("cpu".to_string())
-        ));
-        assert!(same_action(
-            &view.items["brightness"][0].left,
-            &Action::Panel("brightness".to_string())
-        ));
-        assert!(same_action(
-            &view.items["profile"][0].left,
-            &Action::Panel("power".to_string())
-        ));
         assert_eq!(
             view.items["clock"][0].tooltip,
             format_clock_tooltip(local_time(2026, 12, 17, 14, 5))
         );
+
+        let power = &view.items["power"][0];
+        assert_eq!(power.text, "\u{2014} \u{2014}");
+        assert!(same_action(
+            &power.left,
+            &Action::Panel("power".to_string())
+        ));
+        assert!(same_action(
+            &power.right,
+            &Action::Send(Command::new(Service::System, "profile", "cycle-back"))
+        ));
+        assert!(!power.detail.is_empty());
+        assert!(same_action(
+            &view.items["brightness"][0].left,
+            &Action::Panel("brightness".to_string())
+        ));
+    }
+
+    #[test]
+    fn power_item_combines_battery_and_profile_without_battery_glyph() {
+        let mut state = base_state();
+        state.profiles = ProfileState {
+            available: vec![
+                "power-saver".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
+            active: Some("balanced".to_string()),
+        };
+        state.battery = Some(BatteryReading {
+            percent: 80,
+            status: BatteryStatus::Discharging,
+            plugged: false,
+            seconds: Some(5400),
+        });
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        let item = &view.items["power"][0];
+        // Percentage with a percent sign then the active profile glyph only.
+        assert_eq!(item.text, "80% \u{f24e}");
+        assert!(!item.text.contains('\u{f09f}') && !item.text.contains('\u{f0a0}'));
+        assert_eq!(item.indicator, None);
+        assert!(same_action(&item.left, &Action::Panel("power".to_string())));
+        assert!(same_action(
+            &item.right,
+            &Action::Send(Command::new(Service::System, "profile", "cycle-back"))
+        ));
+        assert!(same_action(
+            &item.middle,
+            &Action::Send(Command::new(Service::System, "battery", "toggle-time"))
+        ));
+        assert_eq!(item.background, Some(0x216694));
+        assert_eq!(item.foreground, Some(0xffffff));
+        assert_eq!(item.detail, "80% \u{b7} Balanced");
+        assert!(item.tooltip.contains("Battery 80%"));
+        assert!(item.tooltip.contains("Discharging"));
+        assert!(item.tooltip.contains("1:30 remaining"));
+        assert!(item.tooltip.contains("Power profile: Balanced"));
+        assert!(item.tooltip.contains("Middle-click toggles remaining time"));
+
+        state.battery_show_time = true;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert!(view.items["power"][0].text.starts_with("1:30 "));
+        state.battery_show_time = false;
+        state.profiles.active = None;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].detail, "80%");
+        state.profiles.active = Some("balanced".to_string());
+
+        // Indicator is only shown while the battery is actually charging.
+        state.battery_show_time = false;
+        for (status, expected) in [
+            (BatteryStatus::Charging, Some(Indicator::On)),
+            (BatteryStatus::Discharging, None),
+            (BatteryStatus::Full, None),
+            (BatteryStatus::NotCharging, None),
+            (BatteryStatus::Empty, None),
+            (BatteryStatus::Unknown, None),
+        ] {
+            state.battery.as_mut().unwrap().status = status;
+            state.battery.as_mut().unwrap().plugged = status.implies_plugged().unwrap_or(false);
+            let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+            assert_eq!(view.items["power"][0].indicator, expected);
+        }
+
+        // Warning and critical thresholds keep their foreground colours.
+        state.battery = Some(BatteryReading {
+            percent: 25,
+            status: BatteryStatus::Discharging,
+            plugged: false,
+            seconds: None,
+        });
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].foreground, Some(0xffc864));
+        assert!(view.items["power"][0].tooltip.contains("Low"));
+        state.battery.as_mut().unwrap().percent = 15;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].foreground, Some(0xff6464));
+        assert!(view.items["power"][0].tooltip.contains("Critical"));
+        state.battery.as_mut().unwrap().status = BatteryStatus::Charging;
+        state.battery.as_mut().unwrap().plugged = true;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].foreground, Some(0xffffff));
+        assert_eq!(view.items["power"][0].indicator, Some(Indicator::On));
+
+        // No battery: fallback dash, controls and profile buttons stay usable.
+        state.battery = None;
+        state.battery_error = None;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        let item = &view.items["power"][0];
+        assert_eq!(item.text, "\u{2014} \u{f24e}");
+        assert_eq!(item.indicator, None);
+        assert!(same_action(&item.left, &Action::Panel("power".to_string())));
+        assert!(same_action(
+            &item.right,
+            &Action::Send(Command::new(Service::System, "profile", "cycle-back"))
+        ));
+        assert!(same_action(&item.middle, &Action::None));
+        assert_eq!(item.detail, "No battery \u{b7} Balanced");
+        assert!(item.tooltip.contains("No battery"));
+        let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
+            panic!("profile buttons");
+        };
+        assert!(matches!(&buttons[1].left, Action::Send(cmd) if cmd.verb == "profile"));
+    }
+
+    #[test]
+    fn power_panel_orders_sections_and_includes_cpu_grid() {
+        let mut state = base_state();
+        state.profiles = ProfileState {
+            available: vec![
+                "power-saver".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
+            active: Some("balanced".to_string()),
+        };
+        state.battery = Some(BatteryReading {
+            percent: 80,
+            status: BatteryStatus::Discharging,
+            plugged: false,
+            seconds: Some(5400),
+        });
+        state.cpu_usage = Some(0.2);
+        state.cpu_count = 2;
+        state.detail_temp = Some(45.0);
+        state.detail_loadavg = Some([0.42, 0.31, 0.25]);
+        state.detail_usage = Some(vec![(0, 0.1), (1, 0.3)]);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        let panel = &view.panels["power"];
+        assert!(matches!(&panel.rows[0], Row::Text(text) if text.contains("Battery: 80%")));
+        let Row::Buttons(profiles) = &panel.rows[1] else {
+            panic!("profile buttons");
+        };
+        assert!(matches!(
+            profiles[1].icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
+        let separator = panel
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Separator))
+            .expect("first separator");
+        assert_eq!(separator, 2);
+        let Row::Buttons(session) = &panel.rows[separator + 1] else {
+            panic!("session actions");
+        };
+        assert!(
+            session
+                .iter()
+                .all(|item| matches!(item.icon.as_ref(), Some(Icon::Name(_))))
+        );
+        assert!(matches!(&session[3].left, Action::Panel(id) if id == "confirm-shutdown"));
+        assert!(panel_heading_contains(panel, "CPU 20% total"));
+        assert!(panel_heading_contains(panel, "2 logical CPUs"));
+        assert!(panel_has_text(panel, "Temperature: 45"));
+        assert!(panel_has_text(panel, "Load average: 0.42 / 0.31 / 0.25"));
+        assert!(
+            panel
+                .rows
+                .last()
+                .is_some_and(|row| row == &Row::CpuGrid(vec![(0, 10), (1, 30)]))
+        );
+        assert!(!view.panels.contains_key("cpu"));
     }
 
     #[test]
@@ -2994,12 +3148,26 @@ mod tests {
         ));
         assert!(matches!(find("profile-balanced").left, Action::Send(_)));
         assert_eq!(find("profile-balanced").background, Some(0x216694));
+        assert!(matches!(
+            find("profile-balanced").icon.as_ref(),
+            Some(Icon::Name(name)) if name == "power-profile-balanced-symbolic"
+        ));
 
-        let Row::Buttons(session) = &power.rows[3] else {
-            panic!("session buttons row");
-        };
+        let session = power
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Buttons(buttons)
+                    if buttons.iter().any(|item| item.id.starts_with("session-")) =>
+                {
+                    Some(buttons)
+                }
+                _ => None,
+            })
+            .expect("session buttons");
         for item in session {
             assert!(matches!(item.left, Action::Panel(ref id) if id.starts_with("confirm-")));
+            assert!(matches!(item.icon.as_ref(), Some(Icon::Name(_))));
             let Action::Panel(panel_id) = &item.left else {
                 unreachable!()
             };
@@ -3008,7 +3176,9 @@ mod tests {
                 panic!("confirm buttons");
             };
             assert!(same_action(&buttons[0].left, &Action::Close));
-            assert!(matches!(buttons[1].left, Action::Send(ref cmd) if cmd.verb == "session"));
+            assert!(matches!(&buttons[1].left, Action::Send(cmd) if cmd.verb == "session"));
+            assert!(matches!(buttons[0].icon.as_ref(), Some(Icon::Name(_))));
+            assert!(matches!(buttons[1].icon.as_ref(), Some(Icon::Name(_))));
         }
         // Suspend goes through systemctl so configured logind before-sleep
         // hooks (such as swayidle/swaylock) still run, without guaranteeing one.
@@ -3026,7 +3196,7 @@ mod tests {
         let Row::Buttons(ref buttons) = brightness.rows[1] else {
             panic!("brightness buttons");
         };
-        assert!(buttons.iter().all(|b| b.left == Action::None));
+        assert!(buttons.iter().all(|b| same_action(&b.left, &Action::None)));
         assert!(
             brightness
                 .rows
@@ -3034,36 +3204,16 @@ mod tests {
                 .all(|row| !matches!(row, Row::Slider { .. }))
         );
 
-        // No battery: left click disabled, right still reaches power panel.
-        assert!(same_action(&view.items["battery"][0].left, &Action::None));
+        // The sole power item always opens the power panel, even with no
+        // battery and no profiles.
         assert!(same_action(
-            &view.items["battery"][0].right,
+            &view.items["power"][0].left,
             &Action::Panel("power".to_string())
         ));
-    }
-
-    #[test]
-    fn battery_thresholds_and_time_toggle_render() {
-        let mut state = base_state();
-        state.battery = Some(BatteryReading {
-            percent: 25,
-            status: BatteryStatus::Discharging,
-            plugged: false,
-            seconds: Some(5400),
-        });
-        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["battery"][0].foreground, Some(0xffc864));
-        assert!(view.items["battery"][0].text.starts_with("25"));
-        state.battery.as_mut().unwrap().percent = 10;
-        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["battery"][0].foreground, Some(0xff6464));
-        state.battery.as_mut().unwrap().status = BatteryStatus::Charging;
-        state.battery.as_mut().unwrap().plugged = true;
-        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert_eq!(view.items["battery"][0].foreground, Some(0xffffff));
-        state.battery_show_time = true;
-        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
-        assert!(view.items["battery"][0].text.starts_with("1:30"));
+        assert!(same_action(
+            &view.items["power"][0].right,
+            &Action::Send(Command::new(Service::System, "profile", "cycle-back"))
+        ));
     }
 
     #[test]
@@ -3094,6 +3244,7 @@ mod tests {
             &Command::new(Service::System, "brightness", "set")
         ));
         assert_eq!(view.items["brightness"][0].text, "50 \u{f0c9f}");
+        assert_eq!(view.items["brightness"][0].detail, "50%");
         assert!(matches!(view.items["brightness"][0].up, Action::Send(_)));
         assert!(matches!(view.items["brightness"][0].down, Action::Send(_)));
     }
@@ -3165,12 +3316,10 @@ mod tests {
                     power_supply: battery_dir.clone(),
                 },
                 timers: Timers {
-                    cpu_initial: Duration::from_millis(15),
                     cpu: Duration::from_millis(20),
                     brightness: Duration::from_millis(20),
                     brightness_absent: Duration::from_millis(20),
                     battery: Duration::from_secs(3600),
-                    detail: Duration::from_millis(15),
                 },
                 backend: Backend {
                     brightness: BrightnessWriter::Recording {
@@ -3262,6 +3411,29 @@ mod tests {
         commands.try_send(command).expect("send command");
     }
 
+    fn settings_with(config: Arc<Config>, panel: Option<&str>) -> Settings {
+        Settings {
+            panel_epoch: 0,
+            config,
+            panel: panel.map(str::to_string),
+        }
+    }
+
+    async fn wait_brightness_writes(test: &TestEnv, count: usize) -> Vec<BrightnessWrite> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let writes = test.brightness_writes.lock().unwrap().clone();
+            if writes.len() >= count {
+                return writes;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {count} brightness writes"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn zero_brightness_is_never_written_by_reads_or_resume() {
         let test = TestEnv::new();
@@ -3273,13 +3445,14 @@ mod tests {
                 .is_some_and(|items| items[0].text.starts_with('0'))
         })
         .await;
-        assert!(view.panels.contains_key("cpu"));
-        assert!(view.panels.contains_key("calendar"));
+        assert!(view.panels.contains_key("power"));
+        assert!(!view.panels.contains_key("cpu"));
 
         // Let several brightness poll timers run.
         tokio::time::sleep(Duration::from_millis(90)).await;
-        // UI refresh via settings change and explicit resume command.
-        settings.send(Settings::default()).unwrap();
+        settings
+            .send(settings_with(Arc::new(Config::default()), None))
+            .unwrap();
         send(&commands, Command::new(Service::System, "resume", ""));
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(
@@ -3292,19 +3465,11 @@ mod tests {
             &commands,
             Command::new(Service::System, "brightness", "step").value(-20),
         );
-        let written = tokio::time::timeout(Duration::from_secs(2), async {
-            loop {
-                if let Some(write) = test.brightness_writes.lock().unwrap().first().cloned() {
-                    break write;
-                }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        })
-        .await
-        .expect("explicit brightness write");
-        assert_eq!(written.percent, 1);
-        assert_eq!(written.units, 1);
-        assert_eq!(written.device, "intel_backlight");
+        let writes = wait_brightness_writes(&test, 1).await;
+        let write = writes[0].clone();
+        assert_eq!(write.percent, 1);
+        assert_eq!(write.units, 1);
+        assert_eq!(write.device, "intel_backlight");
 
         drop(commands);
         tokio::time::timeout(Duration::from_secs(2), handle)
@@ -3334,17 +3499,12 @@ mod tests {
         })
         .await;
 
-        // Slider command carries value.
         send(
             &commands,
             Command::new(Service::System, "brightness", "set").value(150),
         );
-        let first = loop {
-            if let Some(write) = test.brightness_writes.lock().unwrap().first().cloned() {
-                break write;
-            }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
+        let writes = wait_brightness_writes(&test, 1).await;
+        let first = writes[0].clone();
         assert_eq!(first.percent, 100);
         assert_eq!(first.units, 1000);
 
@@ -3352,15 +3512,7 @@ mod tests {
             &commands,
             Command::new(Service::System, "brightness", "step").value(20),
         );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            if test.brightness_writes.lock().unwrap().len() >= 2 {
-                break;
-            }
-            assert!(Instant::now() < deadline, "second brightness write");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-        let writes = test.brightness_writes.lock().unwrap().clone();
+        let writes = wait_brightness_writes(&test, 2).await;
         // The mock does not change the device file, so the confirm re-read still
         // reports 50 and a +20 step targets 70.
         assert_eq!(writes[1].percent, 70);
@@ -3371,14 +3523,76 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn relative_brightness_rereads_device_and_skips_unavailable() {
+        let mut test = TestEnv::new();
+        test.env.timers.brightness = Duration::from_secs(3600);
+        test.env.timers.brightness_absent = Duration::from_secs(3600);
+        fs::write(
+            test.env
+                .paths
+                .backlight
+                .join("intel_backlight/max_brightness"),
+            "1000\n",
+        )
+        .unwrap();
+        fs::write(&test.backlight_file, "500\n").unwrap();
+        let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
+        wait_view(&mut updates, "initial 50", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with("50"))
+        })
+        .await;
+
+        // Change the level between polls. Cached state still says 50%, but the
+        // relative step must re-read 20% and write 40% (not 70%).
+        fs::write(&test.backlight_file, "200\n").unwrap();
+        send(
+            &commands,
+            Command::new(Service::System, "brightness", "step").value(20),
+        );
+        let writes = wait_brightness_writes(&test, 1).await;
+        let write = writes[0].clone();
+        assert_eq!(write.percent, 40);
+        assert_eq!(write.units, 400);
+        wait_view(&mut updates, "fresh cached level", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with("20"))
+        })
+        .await;
+
+        // Device disappears between polls: the gesture is skipped, not sent
+        // against a stale device or cached level.
+        fs::remove_file(&test.backlight_file).unwrap();
+        send(
+            &commands,
+            Command::new(Service::System, "brightness", "step").value(20),
+        );
+        wait_view(&mut updates, "brightness unavailable", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(test.brightness_writes.lock().unwrap().len(), 1);
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn profile_commands_and_disabled_buttons() {
         let test = TestEnv::new();
         let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
 
         wait_view(&mut updates, "profiles loaded", |v| {
-            v.items
-                .get("profile")
-                .is_some_and(|items| !matches!(items[0].right, Action::None))
+            v.panels.get("power").is_some_and(|p| {
+                p.rows.iter().any(|r| matches!(
+                    r,
+                    Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-balanced" && b.background == Some(0x216694))
+                ))
+            })
         })
         .await;
 
@@ -3403,7 +3617,10 @@ mod tests {
         );
         wait_view(&mut updates, "performance active", |v| {
             v.panels.get("power").is_some_and(|p| {
-                p.rows.iter().any(|r| matches!(r, Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-performance" && b.background == Some(0xc43030))))
+                p.rows.iter().any(|r| matches!(
+                    r,
+                    Row::Buttons(bs) if bs.iter().any(|b| b.id == "profile-performance" && b.background == Some(0xc43030))
+                ))
             })
         })
         .await;
@@ -3460,10 +3677,75 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn profile_refresh_failure_clears_stale_state_and_recovers() {
+        let mut test = TestEnv::new();
+        test.env.timers.battery = Duration::from_millis(25);
+        let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
+        wait_view(&mut updates, "profile success", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                p.rows.iter().any(|r| matches!(
+                    r,
+                    Row::Buttons(buttons) if buttons.iter().any(|b| b.id == "profile-balanced" && b.background == Some(0x216694))
+                ))
+            })
+        })
+        .await;
+
+        test.profiles.lock().unwrap().fail_read = true;
+        let failed = wait_view(&mut updates, "profile failure cleared", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                p.rows.iter().any(|r| {
+                    matches!(
+                        r,
+                        Row::Text(text) if text.contains("Power profiles unavailable")
+                    )
+                }) && p.rows.iter().any(|r| {
+                    matches!(
+                        r,
+                        Row::Buttons(buttons)
+                            if buttons.iter().any(|b| b.id == "profile-balanced")
+                                && buttons
+                                    .iter()
+                                    .all(|b| same_action(&b.left, &Action::None))
+                    )
+                })
+            }) && v
+                .items
+                .get("power")
+                .is_some_and(|items| items[0].text.contains('\u{2014}'))
+        })
+        .await;
+        assert!(panel_has_text(
+            &failed.panels["power"],
+            "Power profiles unavailable"
+        ));
+
+        test.profiles.lock().unwrap().fail_read = false;
+        wait_view(&mut updates, "profile recovered", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                !p.rows.iter().any(|r| matches!(
+                    r,
+                    Row::Text(text) if text.contains("Power profiles unavailable")
+                )) && p.rows.iter().any(|r| matches!(
+                    r,
+                    Row::Buttons(buttons) if buttons.iter().any(|b| b.id == "profile-balanced" && b.background == Some(0x216694))
+                ))
+            }) && v
+                .items
+                .get("power")
+                .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+        })
+        .await;
+
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn session_actions_run_only_after_confirmation_command() {
         let test = TestEnv::new();
         let (commands, settings, mut updates, handle) = start_engine(test.env.clone());
-        let mut view = wait_view(&mut updates, "initial", |v| v.panels.contains_key("power")).await;
+        let view = wait_view(&mut updates, "initial", |v| v.panels.contains_key("power")).await;
         let power = &view.panels["power"];
         // No button in the power panel may execute a session action directly.
         let has_session_send = power.rows.iter().any(|row| match row {
@@ -3473,10 +3755,18 @@ mod tests {
             _ => false,
         });
         assert!(!has_session_send);
-        let Row::Buttons(session_buttons) = &power.rows[3] else {
-            panic!("session row");
-        };
-        // Opening the confirmation panel does not execute anything.
+        let session_buttons = power
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Buttons(buttons)
+                    if buttons.iter().any(|item| item.id.starts_with("session-")) =>
+                {
+                    Some(buttons)
+                }
+                _ => None,
+            })
+            .expect("session row");
         assert!(matches!(
             session_buttons
                 .iter()
@@ -3485,8 +3775,6 @@ mod tests {
                 .left,
             Action::Panel(ref id) if id == "confirm-shutdown"
         ));
-        // Every confirmation panel needs an explicit click on its confirm
-        // button; cancel only closes.
         for action in SessionAction::ALL {
             let panel = &view.panels[&format!("confirm-{}", action.id())];
             let Row::Buttons(buttons) = &panel.rows[1] else {
@@ -3502,7 +3790,6 @@ mod tests {
         }
         assert!(test.session_actions.lock().unwrap().is_empty());
 
-        // Merely opening the confirmation panel still runs nothing.
         settings
             .send(Settings {
                 panel_epoch: 0,
@@ -3522,10 +3809,8 @@ mod tests {
             assert!(Instant::now() < deadline, "session command recorded");
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        assert_eq!(
-            *test.session_actions.lock().unwrap(),
-            vec![SessionAction::Shutdown]
-        );
+        let recorded = test.session_actions.lock().unwrap().clone();
+        assert_eq!(recorded, vec![SessionAction::Shutdown]);
         send(&commands, Command::new(Service::System, "session", "bogus"));
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(test.session_actions.lock().unwrap().len(), 1);
@@ -3537,8 +3822,56 @@ mod tests {
         .await;
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-        view = updates.borrow_and_update().clone();
-        assert!(view.panels.contains_key("confirm-suspend"));
+        let final_view = updates.borrow_and_update().clone();
+        assert!(final_view.panels.contains_key("confirm-suspend"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn failed_session_action_shows_error_on_active_confirmation() {
+        let test = TestEnv::new();
+        let actions = Arc::new(Mutex::new(Vec::new()));
+        let mut env = test.env.clone();
+        env.backend.session = SessionRunner::Recording {
+            actions: actions.clone(),
+            fail: true,
+        };
+        let (commands, settings, mut updates, handle) = start_engine(env);
+        wait_view(&mut updates, "initial confirmation panels", |v| {
+            v.panels.contains_key("confirm-shutdown")
+        })
+        .await;
+
+        settings
+            .send(Settings {
+                panel_epoch: 1,
+                config: Arc::new(Config::default()),
+                panel: Some("confirm-shutdown".to_string()),
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        send(
+            &commands,
+            Command::new(Service::System, "session", "shutdown"),
+        );
+        let view = wait_view(&mut updates, "failure on confirm panel", |v| {
+            v.panels.get("confirm-shutdown").is_some_and(|panel| {
+                panel.rows.iter().any(
+                    |row| matches!(row, Row::Text(text) if text.contains("Could not shut down")),
+                )
+            })
+        })
+        .await;
+        assert_eq!(*actions.lock().unwrap(), vec![SessionAction::Shutdown]);
+        assert!(view.panels.get("power").is_some_and(|panel| {
+            panel
+                .rows
+                .iter()
+                .all(|row| !matches!(row, Row::Text(text) if text.contains("Could not shut down")))
+        }));
+
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3556,28 +3889,37 @@ mod tests {
             Command::new(Service::System, "battery", "toggle-time"),
         );
         wait_view(&mut updates, "toggled", |v| {
-            v.items["clock"][0].text.contains('-') && v.items["battery"][0].text.starts_with("1:30")
+            v.items
+                .get("clock")
+                .is_some_and(|i| i[0].text.contains('-'))
+                && v.items
+                    .get("power")
+                    .is_some_and(|i| i[0].text.starts_with("1:30 "))
         })
         .await;
 
         let mut config = Config::default();
         config.colors.insert("clock".to_string(), 0x112233);
-        config.colors.insert("cpu".to_string(), 0x445566);
+        config.colors.insert("brightness".to_string(), 0x445566);
+        config
+            .colors
+            .insert("profile.balanced".to_string(), 0x778899);
         settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: Arc::new(config),
-                panel: None,
-            })
+            .send(settings_with(Arc::new(config), None))
             .unwrap();
         let view = wait_view(&mut updates, "recolored", |v| {
-            v.items["clock"][0].background == Some(0x112233)
+            v.items
+                .get("clock")
+                .is_some_and(|i| i[0].background == Some(0x112233))
+                && v.items
+                    .get("brightness")
+                    .is_some_and(|i| i[0].background == Some(0x445566))
         })
         .await;
-        assert_eq!(view.items["cpu"][0].background, Some(0x445566));
-        // Toggle states and battery data remain intact across reload.
+        assert_eq!(view.items["power"][0].background, Some(0x778899));
+        // Toggle states and battery/profile data remain intact across reload.
         assert!(view.items["clock"][0].text.contains('-'));
-        assert!(view.items["battery"][0].text.starts_with("1:30"));
+        assert!(view.items["power"][0].text.starts_with("1:30 "));
         assert!(view.panels["calendar"].rows == vec![Row::Calendar]);
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -3589,8 +3931,8 @@ mod tests {
         let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
         wait_view(&mut updates, "initial battery", |v| {
             v.items
-                .get("battery")
-                .is_some_and(|items| items[0].text.starts_with("80"))
+                .get("power")
+                .is_some_and(|items| items[0].text.starts_with("80%"))
         })
         .await;
 
@@ -3617,14 +3959,305 @@ mod tests {
         send(&commands, Command::new(Service::System, "resume", ""));
         let view = wait_view(&mut updates, "resumed state", |v| {
             v.items
-                .get("battery")
-                .is_some_and(|items| items[0].text.starts_with("55"))
+                .get("power")
+                .is_some_and(|items| items[0].text.starts_with("55%"))
                 && v.items
                     .get("brightness")
                     .is_some_and(|items| items[0].text.starts_with("70"))
         })
         .await;
-        assert_eq!(view.items["battery"][0].foreground, Some(0xffffff));
+        assert_eq!(view.items["power"][0].indicator, Some(Indicator::On));
+        assert_eq!(view.items["power"][0].foreground, Some(0xffffff));
+        assert!(test.brightness_writes.lock().unwrap().is_empty());
+        // CPU wasn't demanded (power panel closed), so resume left it idle.
+        assert!(panel_heading_contains(
+            &view.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cpu_sampling_only_while_power_panel_visible() {
+        let test = TestEnv::new();
+        let (commands, settings, mut updates, handle) = start_engine(test.env.clone());
+        wait_view(&mut updates, "initial", |v| {
+            v.items.contains_key("clock") && v.panels.contains_key("power")
+        })
+        .await;
+
+        // Hidden power panel: no aggregate or detailed CPU timers even when
+        // the power bar module is configured, and resume must not wake CPU.
+        fs::write(
+            &test.cpu_file,
+            "cpu  110 0 0 110 0 0 0 0\ncpu0 55 0 0 55 0 0 0 0\ncpu1 55 0 0 55 0 0 0 0\n",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        send(&commands, Command::new(Service::System, "resume", ""));
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let hidden = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &hidden.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(panel_has_text(
+            &hidden.panels["power"],
+            "Temperature: \u{2014}"
+        ));
+        assert!(panel_has_text(
+            &hidden.panels["power"],
+            "Load average: \u{2014}"
+        ));
+        assert!(row_cpu_grid(&hidden.panels["power"]).is_empty());
+
+        // Opening the power panel starts the single CPU sampler immediately.
+        settings
+            .send(settings_with(Arc::new(Config::default()), Some("power")))
+            .unwrap();
+        wait_view(&mut updates, "cpu baseline sample", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_has_text(p, "Temperature: 45")
+                    && panel_has_text(p, "Load average: 0.42 / 0.31 / 0.25")
+            })
+        })
+        .await;
+        // Advance counters after the baseline so aggregate and per-core
+        // utilization become measurable.
+        fs::write(
+            &test.cpu_file,
+            "cpu  130 0 0 150 20 0 0 0\ncpu0 65 0 0 75 10 0 0 0\ncpu1 65 0 0 75 10 0 0 0\n",
+        )
+        .unwrap();
+        let visible = wait_view(&mut updates, "cpu measured", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU 25% total")
+                    && row_cpu_grid(p) == vec![(0, 25), (1, 25)]
+            })
+        })
+        .await;
+        assert!(panel_heading_contains(
+            &visible.panels["power"],
+            "2 logical CPUs"
+        ));
+        assert!(!visible.panels.contains_key("cpu"));
+        assert!(!visible.items.contains_key("cpu"));
+
+        // Closing the power panel stops every CPU timer and clears state.
+        settings
+            .send(settings_with(Arc::new(Config::default()), None))
+            .unwrap();
+        wait_view(&mut updates, "cpu cleared", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU measuring")
+                    && panel_has_text(p, "Temperature: \u{2014}")
+                    && row_cpu_grid(p).is_empty()
+            })
+        })
+        .await;
+        fs::write(
+            &test.cpu_file,
+            "cpu  500 0 0 600 0 0 0 0\ncpu0 250 0 0 300 0 0 0 0\ncpu1 250 0 0 300 0 0 0 0\n",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let cleared = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &cleared.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(row_cpu_grid(&cleared.panels["power"]).is_empty());
+
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn main_dashboard_demands_brightness_and_power_without_cpu() {
+        let test = TestEnv::new();
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        let config = clock_only_config();
+        let (commands, settings, mut updates, handle) =
+            start_engine_with_settings(test.env.clone(), settings_with(config.clone(), None));
+        wait_view(&mut updates, "clock only", |v| {
+            v.items
+                .get("clock")
+                .is_some_and(|items| items[0].text.contains(':'))
+        })
+        .await;
+        let initial = updates.borrow_and_update().clone();
+        assert!(initial.items["brightness"][0].text.starts_with('\u{2014}'));
+        assert_eq!(initial.items["power"][0].text, "\u{2014} \u{2014}");
+
+        settings
+            .send(settings_with(config.clone(), Some("main")))
+            .unwrap();
+        let view = wait_view(&mut updates, "main dashboard demand", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with("50"))
+                && v.items
+                    .get("power")
+                    .is_some_and(|items| items[0].text.starts_with("80%"))
+                && v.items
+                    .get("power")
+                    .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+        })
+        .await;
+        assert!(panel_heading_contains(
+            &view.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+
+        // CPU remains gated off under the dashboard.
+        fs::write(
+            &test.cpu_file,
+            "cpu  130 0 0 150 20 0 0 0\ncpu0 65 0 0 75 10 0 0 0\ncpu1 65 0 0 75 10 0 0 0\n",
+        )
+        .unwrap();
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let view = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &view.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+
+        settings.send(settings_with(config.clone(), None)).unwrap();
+        wait_view(&mut updates, "main closed", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
+                && v.items
+                    .get("power")
+                    .is_some_and(|items| items[0].text == "\u{2014} \u{2014}")
+        })
+        .await;
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clock_only_right_list_gates_polls_and_reads() {
+        let mut test = TestEnv::new();
+        test.env.timers.battery = Duration::from_millis(20);
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        let config = clock_only_config();
+        let (commands, settings, mut updates, handle) =
+            start_engine_with_settings(test.env.clone(), settings_with(config.clone(), None));
+
+        let view = wait_view(&mut updates, "clock only view", |v| {
+            v.items
+                .get("clock")
+                .is_some_and(|items| items[0].text.contains(':'))
+        })
+        .await;
+        let assert_placeholders = |view: &View| {
+            assert!(view.items["power"][0].text == "\u{2014} \u{2014}");
+            assert!(view.items["brightness"][0].text.starts_with('\u{2014}'));
+            let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
+                panic!("profile row");
+            };
+            assert!(
+                buttons
+                    .iter()
+                    .all(|button| same_action(&button.left, &Action::None))
+            );
+            assert!(panel_heading_contains(
+                &view.panels["power"],
+                "CPU measuring"
+            ));
+            assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+        };
+        assert_placeholders(&view);
+
+        // Change every backing source after the initial view; any active poll
+        // would pick these up during the wait below.
+        fs::write(&test.backlight_file, "80\n").unwrap();
+        fs::write(test.battery_dir.join("BAT0/capacity"), "40\n").unwrap();
+        fs::write(
+            &test.cpu_file,
+            "cpu  120 0 0 150 30 0 0 0\ncpu0 60 0 0 75 15 0 0 0\ncpu1 60 0 0 75 15 0 0 0\n",
+        )
+        .unwrap();
+
+        // Let several CPU, brightness and periodic intervals pass.
+        tokio::time::sleep(Duration::from_millis(90)).await;
+        let view = updates.borrow_and_update().clone();
+        assert_placeholders(&view);
+        assert!(test.brightness_writes.lock().unwrap().is_empty());
+
+        // Resume must not wake undemanded modules either.
+        fs::write(&test.backlight_file, "90\n").unwrap();
+        fs::write(test.battery_dir.join("BAT0/capacity"), "30\n").unwrap();
+        send(&commands, Command::new(Service::System, "resume", ""));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let view = updates.borrow_and_update().clone();
+        assert_placeholders(&view);
+
+        // Panel demand activates only that panel's reads.
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        settings
+            .send(settings_with(config.clone(), Some("brightness")))
+            .unwrap();
+        wait_view(&mut updates, "brightness panel demand", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with("50"))
+        })
+        .await;
+        let view = updates.borrow_and_update().clone();
+        assert!(view.items["power"][0].text == "\u{2014} \u{2014}");
+        settings.send(settings_with(config.clone(), None)).unwrap();
+        wait_view(&mut updates, "brightness panel closed", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
+        })
+        .await;
+
+        fs::write(test.battery_dir.join("BAT0/capacity"), "80\n").unwrap();
+        settings
+            .send(settings_with(config.clone(), Some("power")))
+            .unwrap();
+        wait_view(&mut updates, "power baseline", |v| {
+            v.items
+                .get("power")
+                .is_some_and(|items| items[0].text.starts_with("80%"))
+                && v.panels.get("power").is_some_and(|p| {
+                    panel_has_text(p, "Temperature: 45")
+                        && panel_has_text(p, "Load average: 0.42 / 0.31 / 0.25")
+                })
+        })
+        .await;
+        fs::write(
+            &test.cpu_file,
+            "cpu  140 0 0 200 40 0 0 0\ncpu0 70 0 0 95 25 0 0 0\ncpu1 70 0 0 95 25 0 0 0\n",
+        )
+        .unwrap();
+        wait_view(&mut updates, "power cpu grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU 25% total")
+                    && row_cpu_grid(p) == vec![(0, 25), (1, 25)]
+            })
+        })
+        .await;
+        let view = updates.borrow_and_update().clone();
+        assert!(view.items["brightness"][0].text.starts_with('\u{2014}'));
+        settings.send(settings_with(config.clone(), None)).unwrap();
+        wait_view(&mut updates, "power panel closed", |v| {
+            v.items
+                .get("power")
+                .is_some_and(|items| items[0].text == "\u{2014} \u{2014}")
+                && v.panels.get("power").is_some_and(|p| {
+                    panel_heading_contains(p, "CPU measuring") && row_cpu_grid(p).is_empty()
+                })
+        })
+        .await;
         assert!(test.brightness_writes.lock().unwrap().is_empty());
 
         drop(commands);
@@ -3632,95 +4265,99 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cpu_updates_and_detailed_sampling_only_while_panel_visible() {
+    async fn power_demand_follows_config_and_panel_visibility() {
         let test = TestEnv::new();
-        let (commands, settings, mut updates, handle) = start_engine(test.env.clone());
-
-        // Wait for the initial baseline sample and first published view.
-        wait_view(&mut updates, "initial cpu", |v| {
+        let config_clock = clock_only_config();
+        let config_power = power_config(&["clock"]);
+        let (commands, settings, mut updates, handle) =
+            start_engine_with_settings(test.env.clone(), settings_with(config_clock.clone(), None));
+        wait_view(&mut updates, "clock only", |v| {
             v.items
-                .get("cpu")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
+                .get("clock")
+                .is_some_and(|items| items[0].text.contains(':'))
         })
         .await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            updates.borrow_and_update().items["power"][0].text,
+            "\u{2014} \u{2014}"
+        );
 
-        // Advance counters so aggregate usage becomes non-zero.
+        // Enabling the power module starts battery/profile data only, never CPU.
+        settings
+            .send(settings_with(config_power.clone(), None))
+            .unwrap();
+        wait_view(&mut updates, "power module active", |v| {
+            v.items
+                .get("power")
+                .is_some_and(|items| items[0].text.starts_with("80%"))
+                && v.items
+                    .get("power")
+                    .is_some_and(|items| items[0].text.contains('\u{f24e}'))
+        })
+        .await;
         fs::write(
             &test.cpu_file,
-            "cpu  120 0 0 150 30 0 0 0\ncpu0 60 0 0 75 15 0 0 0\ncpu1 60 0 0 75 15 0 0 0\n",
+            "cpu  130 0 0 150 20 0 0 0\ncpu0 65 0 0 75 10 0 0 0\ncpu1 65 0 0 75 10 0 0 0\n",
         )
         .unwrap();
-        let view = wait_view(&mut updates, "cpu usage", |v| {
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let view = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &view.panels["power"],
+            "CPU measuring"
+        ));
+        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+
+        // Disabling the module clears battery/profile state.
+        settings
+            .send(settings_with(config_clock.clone(), None))
+            .unwrap();
+        wait_view(&mut updates, "power module disabled", |v| {
             v.items
-                .get("cpu")
-                .is_some_and(|items| !items[0].text.starts_with('\u{2014}'))
+                .get("power")
+                .is_some_and(|items| items[0].text == "\u{2014} \u{2014}")
         })
         .await;
-        // 100 total delta, 80 idle -> 20%.
-        let cpu_text = &view.items["cpu"][0].text;
-        assert!(cpu_text.starts_with("20"), "cpu text {cpu_text}");
-        // Hidden panel does not show detailed temperature or load averages.
-        let hidden = &view.panels["cpu"];
-        assert!(hidden.rows.iter().all(|row| match row {
-            Row::Text(t) => !t.contains("Temperature: 45") && !t.contains("Load average: 0.42"),
-            _ => true,
-        }));
 
+        // Panel visibility starts CPU sampling even when the module is disabled.
         settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: Arc::new(Config::default()),
-                panel: Some("cpu".to_string()),
-            })
+            .send(settings_with(config_clock.clone(), Some("power")))
             .unwrap();
-        let visible = wait_view(&mut updates, "detailed cpu rows", |v| {
-            v.panels.get("cpu").is_some_and(|p| {
-                p.rows
-                    .iter()
-                    .any(|row| matches!(row, Row::Text(t) if t.contains("Temperature: 45")))
-                    && p.rows.iter().any(|row| {
-                        matches!(row, Row::Text(t) if t.contains("Load average: 0.42 / 0.31 / 0.25"))
-                    })
+        wait_view(&mut updates, "power panel cpu", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_has_text(p, "Temperature: 45")
+                    && panel_has_text(p, "Load average: 0.42 / 0.31 / 0.25")
             })
         })
         .await;
-        assert!(visible.panels.contains_key("cpu"));
-        wait_view(&mut updates, "per-core rows", |v| {
-            v.panels.get("cpu").is_some_and(|p| {
-                p.rows
-                    .iter()
-                    .filter(|row| matches!(row, Row::Text(t) if t.starts_with("Core ")))
-                    .count()
-                    == 2
+        let view = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &view.panels["power"],
+            "CPU measuring"
+        ));
+        // Baseline was read from the changed file; advance it once more so the
+        // next sample measures utilization.
+        fs::write(
+            &test.cpu_file,
+            "cpu  140 0 10 220 30 0 0 0\ncpu0 72 0 3 100 25 0 0 0\ncpu1 72 0 3 100 25 0 0 0\n",
+        )
+        .unwrap();
+        wait_view(&mut updates, "power panel grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU 20% total")
+                    && row_cpu_grid(p) == vec![(0, 20), (1, 20)]
             })
         })
         .await;
 
-        // Detailed data keeps updating while visible.
-        fs::write(test.env.paths.hwmon.join("hwmon0/temp1_input"), "51000\n").unwrap();
-        wait_view(&mut updates, "updated temperature", |v| {
-            v.panels.get("cpu").is_some_and(|p| {
-                p.rows
-                    .iter()
-                    .any(|row| matches!(row, Row::Text(t) if t.contains("Temperature: 51")))
-            })
-        })
-        .await;
-
-        // Closing the panel stops detailed sampling and clears detailed rows.
-        settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: Arc::new(Config::default()),
-                panel: None,
-            })
-            .unwrap();
-        wait_view(&mut updates, "detail cleared", |v| {
-            v.panels.get("cpu").is_some_and(|p| {
-                p.rows.iter().all(|row| match row {
-                    Row::Text(t) => !t.contains("Temperature: 51") && !t.starts_with("Core "),
-                    _ => true,
-                })
+        // Closing the panel stops CPU sampling and clears its state.
+        settings.send(settings_with(config_clock, None)).unwrap();
+        wait_view(&mut updates, "power panel closed", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU measuring")
+                    && row_cpu_grid(p).is_empty()
+                    && panel_has_text(p, "Temperature: \u{2014}")
             })
         })
         .await;
@@ -3783,435 +4420,6 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn relative_brightness_rereads_device_and_skips_unavailable() {
-        let mut test = TestEnv::new();
-        test.env.timers.brightness = Duration::from_secs(3600);
-        test.env.timers.brightness_absent = Duration::from_secs(3600);
-        fs::write(
-            test.env
-                .paths
-                .backlight
-                .join("intel_backlight/max_brightness"),
-            "1000\n",
-        )
-        .unwrap();
-        fs::write(&test.backlight_file, "500\n").unwrap();
-        let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
-        wait_view(&mut updates, "initial 50", |v| {
-            v.items
-                .get("brightness")
-                .is_some_and(|items| items[0].text.starts_with("50"))
-        })
-        .await;
-
-        // Change the level between polls. Cached state still says 50%, but the
-        // relative step must re-read 20% and write 40% (not 70%).
-        fs::write(&test.backlight_file, "200\n").unwrap();
-        send(
-            &commands,
-            Command::new(Service::System, "brightness", "step").value(20),
-        );
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let write = loop {
-            if let Some(write) = test.brightness_writes.lock().unwrap().first().cloned() {
-                break write;
-            }
-            assert!(Instant::now() < deadline, "relative brightness write");
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        };
-        assert_eq!(write.percent, 40);
-        assert_eq!(write.units, 400);
-        wait_view(&mut updates, "fresh cached level", |v| {
-            v.items
-                .get("brightness")
-                .is_some_and(|items| items[0].text.starts_with("20"))
-        })
-        .await;
-
-        // Device disappears between polls: the gesture is skipped, not sent
-        // against a stale device or cached level.
-        fs::remove_file(&test.backlight_file).unwrap();
-        send(
-            &commands,
-            Command::new(Service::System, "brightness", "step").value(20),
-        );
-        wait_view(&mut updates, "brightness unavailable", |v| {
-            v.items
-                .get("brightness")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(40)).await;
-        assert_eq!(test.brightness_writes.lock().unwrap().len(), 1);
-        drop(commands);
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn profile_refresh_failure_clears_stale_state_and_recovers() {
-        let mut test = TestEnv::new();
-        test.env.timers.battery = Duration::from_millis(25);
-        let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
-        wait_view(&mut updates, "profile success", |v| {
-            v.panels.get("power").is_some_and(|p| {
-                p.rows.iter().any(|r| matches!(
-                    r,
-                    Row::Buttons(buttons) if buttons.iter().any(|b| b.id == "profile-balanced" && b.background == Some(0x216694))
-                ))
-            })
-        })
-        .await;
-
-        test.profiles.lock().unwrap().fail_read = true;
-        let failed = wait_view(&mut updates, "profile failure cleared", |v| {
-            v.panels.get("power").is_some_and(|p| {
-                p.rows.iter().any(|r| {
-                    matches!(
-                        r,
-                        Row::Text(text) if text.contains("Power profiles unavailable")
-                    )
-                })
-            }) && v.items.get("profile").is_some_and(|items| {
-                items[0].text == "\u{2014}" && same_action(&items[0].right, &Action::None)
-            })
-        })
-        .await;
-        let Row::Buttons(buttons) = &failed.panels["power"].rows[1] else {
-            panic!("profile row");
-        };
-        assert!(
-            buttons
-                .iter()
-                .all(|button| same_action(&button.left, &Action::None))
-        );
-
-        test.profiles.lock().unwrap().fail_read = false;
-        wait_view(&mut updates, "profile recovered", |v| {
-            v.panels.get("power").is_some_and(|p| {
-                !p.rows.iter().any(|r| matches!(
-                    r,
-                    Row::Text(text) if text.contains("Power profiles unavailable")
-                )) && p.rows.iter().any(|r| matches!(
-                    r,
-                    Row::Buttons(buttons) if buttons.iter().any(|b| b.id == "profile-balanced" && b.background == Some(0x216694))
-                ))
-            }) && v
-                .items
-                .get("profile")
-                .is_some_and(|items| matches!(items[0].right, Action::Send(_)))
-        })
-        .await;
-
-        drop(commands);
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn clock_only_right_list_gates_polls_and_reads() {
-        let mut test = TestEnv::new();
-        test.env.timers.battery = Duration::from_millis(20);
-        fs::write(&test.backlight_file, "50\n").unwrap();
-        let mut config = Config::default();
-        config.bar.right = vec!["clock".to_string()];
-        let config = Arc::new(config);
-        let settings_for = |panel: Option<&str>| Settings {
-            panel_epoch: 0,
-            config: config.clone(),
-            panel: panel.map(str::to_string),
-        };
-        let (commands, settings, mut updates, handle) =
-            start_engine_with_settings(test.env.clone(), settings_for(None));
-
-        let view = wait_view(&mut updates, "clock only view", |v| {
-            v.items
-                .get("clock")
-                .is_some_and(|items| items[0].text.contains(':'))
-        })
-        .await;
-        let assert_placeholders = |view: &View| {
-            assert!(view.items["cpu"][0].text.starts_with('\u{2014}'));
-            assert!(view.items["brightness"][0].text.starts_with('\u{2014}'));
-            assert!(view.items["battery"][0].text.starts_with('\u{2014}'));
-            assert_eq!(view.items["profile"][0].text, "\u{2014}");
-            let Row::Buttons(buttons) = &view.panels["power"].rows[1] else {
-                panic!("profile row");
-            };
-            assert!(
-                buttons
-                    .iter()
-                    .all(|button| same_action(&button.left, &Action::None))
-            );
-        };
-        assert_placeholders(&view);
-
-        // Change every backing source after the initial view; any active poll
-        // would pick these up during the wait below.
-        fs::write(&test.backlight_file, "80\n").unwrap();
-        fs::write(test.battery_dir.join("BAT0/capacity"), "40\n").unwrap();
-        fs::write(
-            &test.cpu_file,
-            "cpu  120 0 0 150 30 0 0 0\ncpu0 60 0 0 75 15 0 0 0\ncpu1 60 0 0 75 15 0 0 0\n",
-        )
-        .unwrap();
-
-        // Let several CPU, brightness, detail and periodic intervals pass.
-        tokio::time::sleep(Duration::from_millis(90)).await;
-        let view = updates.borrow_and_update().clone();
-        assert_placeholders(&view);
-        assert!(test.brightness_writes.lock().unwrap().is_empty());
-
-        // Resume and settings refreshes must not wake undemanded modules.
-        fs::write(&test.backlight_file, "90\n").unwrap();
-        fs::write(test.battery_dir.join("BAT0/capacity"), "30\n").unwrap();
-        send(&commands, Command::new(Service::System, "resume", ""));
-        tokio::time::sleep(Duration::from_millis(60)).await;
-        let view = updates.borrow_and_update().clone();
-        assert_placeholders(&view);
-
-        // Panel demand activates only that panel's reads.
-        fs::write(&test.backlight_file, "50\n").unwrap();
-        settings.send(settings_for(Some("brightness"))).unwrap();
-        wait_view(&mut updates, "brightness panel demand", |v| {
-            v.items
-                .get("brightness")
-                .is_some_and(|items| items[0].text.starts_with("50"))
-        })
-        .await;
-        let view = updates.borrow_and_update().clone();
-        assert!(view.items["cpu"][0].text.starts_with('\u{2014}'));
-        assert!(view.items["battery"][0].text.starts_with('\u{2014}'));
-        assert_eq!(view.items["profile"][0].text, "\u{2014}");
-        settings.send(settings_for(None)).unwrap();
-        wait_view(&mut updates, "brightness panel closed", |v| {
-            v.items
-                .get("brightness")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
-        })
-        .await;
-
-        fs::write(test.battery_dir.join("BAT0/capacity"), "80\n").unwrap();
-        settings.send(settings_for(Some("power"))).unwrap();
-        wait_view(&mut updates, "power panel demand", |v| {
-            v.items
-                .get("battery")
-                .is_some_and(|items| items[0].text.starts_with("80"))
-                && v.items
-                    .get("profile")
-                    .is_some_and(|items| items[0].text != "\u{2014}")
-        })
-        .await;
-        let view = updates.borrow_and_update().clone();
-        assert!(view.items["cpu"][0].text.starts_with('\u{2014}'));
-        assert!(view.items["brightness"][0].text.starts_with('\u{2014}'));
-        settings.send(settings_for(None)).unwrap();
-        wait_view(&mut updates, "power panel closed", |v| {
-            v.items
-                .get("battery")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
-                && v.items
-                    .get("profile")
-                    .is_some_and(|items| items[0].text == "\u{2014}")
-        })
-        .await;
-        assert!(test.brightness_writes.lock().unwrap().is_empty());
-
-        drop(commands);
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn cpu_demand_follows_config_and_panel_visibility() {
-        let test = TestEnv::new();
-        let mut clock_config = Config::default();
-        clock_config.bar.right = vec!["clock".to_string()];
-        let clock_config = Arc::new(clock_config);
-        let mut cpu_config = Config::default();
-        cpu_config.bar.right = vec!["clock".to_string(), "cpu".to_string()];
-        let cpu_config = Arc::new(cpu_config);
-        let (commands, settings, mut updates, handle) = start_engine_with_settings(
-            test.env.clone(),
-            Settings {
-                panel_epoch: 0,
-                config: clock_config.clone(),
-                panel: None,
-            },
-        );
-        wait_view(&mut updates, "clock only", |v| {
-            v.items
-                .get("clock")
-                .is_some_and(|items| items[0].text.contains(':'))
-        })
-        .await;
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        assert!(
-            updates.borrow_and_update().items["cpu"][0]
-                .text
-                .starts_with('\u{2014}')
-        );
-
-        // Enabling the CPU module starts aggregate sampling only.
-        settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: cpu_config.clone(),
-                panel: None,
-            })
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        fs::write(
-            &test.cpu_file,
-            "cpu  120 0 0 150 30 0 0 0\ncpu0 60 0 0 75 15 0 0 0\ncpu1 60 0 0 75 15 0 0 0\n",
-        )
-        .unwrap();
-        let view = wait_view(&mut updates, "cpu module active", |v| {
-            v.items
-                .get("cpu")
-                .is_some_and(|items| items[0].text.starts_with("20"))
-        })
-        .await;
-        assert!(view.panels["cpu"].rows.iter().all(|row| match row {
-            Row::Text(text) => !text.contains("Temperature: 45"),
-            _ => true,
-        }));
-
-        // Disabling the module clears state and stops the timer.
-        settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: clock_config.clone(),
-                panel: None,
-            })
-            .unwrap();
-        wait_view(&mut updates, "cpu disabled", |v| {
-            v.items
-                .get("cpu")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
-        })
-        .await;
-        fs::write(
-            &test.cpu_file,
-            "cpu  200 0 0 400 0 0 0 0\ncpu0 100 0 0 200 0 0 0 0\ncpu1 100 0 0 200 0 0 0 0\n",
-        )
-        .unwrap();
-        tokio::time::sleep(Duration::from_millis(70)).await;
-        assert!(
-            updates.borrow_and_update().items["cpu"][0]
-                .text
-                .starts_with('\u{2014}')
-        );
-
-        // Panel demand alone (module still disabled) starts aggregate + detail.
-        settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: clock_config.clone(),
-                panel: Some("cpu".to_string()),
-            })
-            .unwrap();
-        wait_view(&mut updates, "cpu panel detail", |v| {
-            v.panels.get("cpu").is_some_and(|p| {
-                p.rows
-                    .iter()
-                    .any(|r| matches!(r, Row::Text(t) if t.contains("Temperature: 45")))
-            })
-        })
-        .await;
-        fs::write(
-            &test.cpu_file,
-            "cpu  230 0 0 500 0 0 0 0\ncpu0 115 0 0 250 0 0 0 0\ncpu1 115 0 0 250 0 0 0 0\n",
-        )
-        .unwrap();
-        wait_view(&mut updates, "cpu panel active", |v| {
-            v.items
-                .get("cpu")
-                .is_some_and(|items| !items[0].text.starts_with('\u{2014}'))
-                && v.panels.get("cpu").is_some_and(|p| {
-                    p.rows
-                        .iter()
-                        .filter(|row| matches!(row, Row::Text(t) if t.starts_with("Core ")))
-                        .count()
-                        == 2
-                })
-        })
-        .await;
-
-        // Closing the panel ends all CPU demand and clears detailed rows.
-        settings
-            .send(Settings {
-                panel_epoch: 0,
-                config: clock_config,
-                panel: None,
-            })
-            .unwrap();
-        wait_view(&mut updates, "cpu panel closed", |v| {
-            v.items
-                .get("cpu")
-                .is_some_and(|items| items[0].text.starts_with('\u{2014}'))
-                && v.panels.get("cpu").is_some_and(|p| {
-                    p.rows.iter().all(|row| match row {
-                        Row::Text(text) => {
-                            !text.starts_with("Core ") && !text.contains("Temperature: 45")
-                        }
-                        _ => true,
-                    })
-                })
-        })
-        .await;
-
-        drop(commands);
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn failed_session_action_shows_error_on_active_confirmation() {
-        let test = TestEnv::new();
-        let actions = Arc::new(Mutex::new(Vec::new()));
-        let mut env = test.env.clone();
-        env.backend.session = SessionRunner::Recording {
-            actions: actions.clone(),
-            fail: true,
-        };
-        let (commands, settings, mut updates, handle) = start_engine(env);
-        wait_view(&mut updates, "initial confirmation panels", |v| {
-            v.panels.contains_key("confirm-shutdown")
-        })
-        .await;
-
-        settings
-            .send(Settings {
-                panel_epoch: 1,
-                config: Arc::new(Config::default()),
-                panel: Some("confirm-shutdown".to_string()),
-            })
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(30)).await;
-
-        send(
-            &commands,
-            Command::new(Service::System, "session", "shutdown"),
-        );
-        let view = wait_view(&mut updates, "failure on confirm panel", |v| {
-            v.panels.get("confirm-shutdown").is_some_and(|panel| {
-                panel.rows.iter().any(
-                    |row| matches!(row, Row::Text(text) if text.contains("Could not shut down")),
-                )
-            })
-        })
-        .await;
-        assert_eq!(*actions.lock().unwrap(), vec![SessionAction::Shutdown]);
-        // The active confirmation panel shows the error, not only Power.
-        assert!(view.panels.get("power").is_some_and(|panel| {
-            panel
-                .rows
-                .iter()
-                .all(|row| !matches!(row, Row::Text(text) if text.contains("Could not shut down")))
-        }));
-
-        drop(commands);
-        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn closed_command_channel_exits_even_without_events() {
         let test = TestEnv::new();
         let (commands, _settings, _updates, handle) = start_engine(test.env.clone());
@@ -4236,12 +4444,10 @@ mod tests {
                 power_supply: root.join("missing-power"),
             },
             timers: Timers {
-                cpu_initial: Duration::from_millis(10),
                 cpu: Duration::from_millis(20),
                 brightness: Duration::from_millis(1000),
                 brightness_absent: Duration::from_millis(1000),
                 battery: Duration::from_secs(3600),
-                detail: Duration::from_millis(20),
             },
             backend: Backend {
                 brightness: BrightnessWriter::Recording {
@@ -4261,20 +4467,16 @@ mod tests {
         };
         let (commands, _settings, mut updates, handle) = start_engine(env);
         let view = wait_view(&mut updates, "full view", |v| {
-            v.items.len() == 5 && v.panels.contains_key("power")
+            v.items.len() == 3 && v.panels.contains_key("power")
         })
         .await;
+        assert!(!view.panels.contains_key("cpu"));
+        assert_eq!(view.items["power"][0].text, "\u{2014} \u{2014}");
         assert!(view.items["brightness"][0].text.starts_with('\u{2014}'));
-        assert_eq!(view.items["battery"][0].text, "\u{2014} \u{f09c}");
-        assert_eq!(view.panels["brightness"].title, "Brightness");
-        assert!(
-            view.panels
-                .get("power")
-                .unwrap()
-                .rows
-                .iter()
-                .any(|r| matches!(r, Row::Text(t) if t.contains("unavailable")))
-        );
+        assert!(view.items["power"][0].detail.contains("No battery"));
+        assert!(view.panels["brightness"].title == "Brightness");
+        assert!(panel_has_text(&view.panels["power"], "unavailable"));
+        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }

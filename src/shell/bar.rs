@@ -4,12 +4,15 @@
 use crate::model::{Action, Config, Dispatch, Icon, IconView, Item, Screen, Snapshot};
 use crate::shell::content::{self, collect_errors, visible_modules};
 use crate::shell::layout::{
-    BAR_FONT_PX, ICON_PX, MODULE_PADDING_X, OVERFLOW_KEY, SPEED_FONT_PX, SPEED_LINE_HEIGHT_PX,
-    SPEED_MODULE_WIDTH, SPEED_TEXT_WIDTH_PX,
+    BAR_FONT_PX, INDICATOR_DOT_PX, INDICATOR_GAP_PX, MODULE_PADDING_X, OVERFLOW_KEY, SPEED_FONT_PX,
+    SPEED_LINE_HEIGHT_PX, SPEED_MODULE_WIDTH, SPEED_TEXT_WIDTH_PX, module_icon_width,
 };
-use crate::shell::overflow::{OVERFLOW_BUTTON_TEXT, OverflowPlan, bar_item_shows_text};
+use crate::shell::overflow::{
+    OVERFLOW_BUTTON_TEXT, OverflowPlan, bar_item_shows_text, shows_on_indicator,
+};
 use crate::shell::theme::{
-    bar_background, default_text, error_colors, item_background, item_foreground,
+    INDICATOR_ON_GREEN, bar_background, default_text, error_colors, item_background,
+    item_foreground,
 };
 use gpui::prelude::*;
 use gpui::{
@@ -311,12 +314,6 @@ impl Render for BarSurface {
                         content::idle_bar_item(&self.config, active, self.idle_error.as_deref());
                     children.push(self.render_item("idle", &item, 0, BAR_FONT_PX, cx));
                 }
-                "refresh_rate" => {
-                    let item = &self.screen.rate;
-                    if !item_is_empty(item) {
-                        children.push(self.render_item("refresh_rate", item, 0, BAR_FONT_PX, cx));
-                    }
-                }
                 other => {
                     if let Some(items) = self.modules.get(other) {
                         for (index, item) in items.iter().enumerate() {
@@ -416,7 +413,7 @@ fn render_bar_item(
     let icon_element = item
         .icon
         .as_ref()
-        .map(|icon: &Icon| (icons)(icon, ICON_PX, cx));
+        .map(|icon: &Icon| (icons)(icon, module_icon_width(module), cx));
 
     let mut button: Stateful<Div> = div()
         .id(gpui::ElementId::Name(
@@ -470,6 +467,16 @@ fn render_bar_item(
     }
     if let Some(icon_element) = icon_element {
         button = button.child(icon_element);
+    }
+    if shows_on_indicator(item) {
+        button = button.child(
+            div()
+                .ml(px(INDICATOR_GAP_PX))
+                .size(px(INDICATOR_DOT_PX))
+                .rounded_full()
+                .bg(rgb(INDICATOR_ON_GREEN))
+                .flex_shrink_0(),
+        );
     }
 
     if !item.tooltip.is_empty() {

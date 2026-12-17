@@ -33,7 +33,7 @@ Keep our titled, equal-width buttons and module-specific panels. Skip executable
 ## The bar at a glance
 
 ```text
-[ Editor ][ Browser ][ Files ][ Terminal ]  eye · sound · signal · BT · CPU · moon · tray · profile · Hz · battery · clock · speed
+[ Editor ][ Browser ][ Files ][ Terminal ]  eye · sound · signal · BT · moon · tray · power · clock · speed
 <──────────── flexible width ────────────>  <──────────────────── measured right-hand modules ────────────────────────────────>
 ```
 
@@ -72,7 +72,7 @@ The strip models **order**, not exact visibility. On the current session, tiled 
 
 ## Panels and controls
 
-A module supplies a compact indicator, tooltip, actions and optional panel. All read the same state. The combined Quick Settings view uses the same controls as individual panels. A green dot means the radio is enabled, gray means disabled, and `?` means unknown. Show connection status separately.
+A module supplies a compact indicator, tooltip, actions and optional panel. All read the same state. The combined Quick Settings view uses the same controls as individual panels. A green dot after the name means the radio is enabled, gray means disabled, and `?` means unknown. Show connection status separately.
 
 | Module | Bar and interactions to preserve |
 | --- | --- |
@@ -80,22 +80,21 @@ A module supplies a compact indicator, tooltip, actions and optional panel. All 
 | Sound | Output level and icon only. Left opens input/output device selection, levels and independent mute controls. Scroll adjusts output, right toggles output mute, middle raises GNOME Sound Settings or opens it. Preserve Bluetooth profile changes and show unavailable inputs honestly. |
 | Network | Signal number followed by Wi-Fi or cell icon. Hover shows full SSID and band or carrier and radio technology. Show wired or disconnected states. Left opens Wi-Fi, right opens mobile broadband with saved profiles. Keep nm-applet available through the tray. |
 | Bluetooth | State and connection count. Left opens known devices, connected first, then paired, then other known devices. Right opens all Quick Settings. Keep Blueman for pairing until the replacement is proven. |
-| CPU | Load number and chip icon. Click for per-core load, temperature and load averages. Sample detailed data only while visible. |
 | Brightness | Moon and level. Wide −/+ controls with hover feedback adjust 20 percentage points, clamped to 1–100. Scroll makes smaller changes. Only explicit input may write a level. A zero reading on screen-off, resume or a UI refresh must never write back. |
 | Tray | Keep application activation, menu, secondary-click and scroll behavior. Applets remain independent of Oniniri's device panels. |
-| Power profile / Hz / battery | Preserve this order. Open profiles, battery detail and confirmed session actions from profile. Right-click cycles profiles backwards. Hz cycles advertised rates at the current resolution, temporarily. Battery toggles remaining time, with 30% warning and 15% critical thresholds. |
+| Power | Show the battery percentage, profile icon and a green dot only while charging. Click for battery details, power profiles, refresh rates supported by this display at its current resolution and confirmed session actions. End with aggregate usage, temperature, load averages and per-core meters. Sample CPU only while Power is open. Right-click cycles profiles backwards. Middle-click toggles remaining time. |
 | Clock | Black background, 12-hour time with AM/PM. Left opens a navigable month calendar with Today, right toggles the date. Hover shows the full date. |
 | Speed | Far right. Two compact 10 px lines, download above upload, five-second samples, individual interfaces on hover. Use elapsed time and reset baselines on resume, counter reset or interface replacement. |
 
-Keep percent signs in detailed text and omit them from compact levels. Preserve the current interface list in the local profile.
+Keep the percent sign on the battery level. Omit it for compact signal, sound and brightness readings. Preserve the current interface list in the local profile.
 
 ```toml
 # Proposed ~/.config/oniniri/config.toml
 [bar]
 height = 30
 button_min_width = 80
-right = ["idle", "sound", "network", "bluetooth", "cpu", "brightness",
-         "tray", "profile", "refresh_rate", "battery", "clock", "speed"]
+right = ["idle", "sound", "network", "bluetooth", "brightness",
+         "tray", "power", "clock", "speed"]
 
 [speed]
 interval_seconds = 5
@@ -167,6 +166,6 @@ The tray has one owner for the whole session. Run the initial prototype with tra
 
 **Power and responsiveness.** Compare the whole existing bar, plugins, network helpers and Quick Settings processes against the whole candidate, including any temporary helpers. The earlier 42 MiB and 0.008% of one CPU core measured the hidden Quick Settings service alone. Use matched brightness, output mode, radio state and workload. Repeat idle and active trials at both refresh rates. Record proportional memory, CPU time, wakeups, GPU activity, battery discharge over sufficiently long unplugged runs, and cold/warm click-to-first-frame latency. Compare medians and run-to-run variation. Investigate regressions before switching.
 
-At rest, use signal-driven updates, minute-aligned clock ticks, a shared CPU sampler and the five-second throughput sample. Cancel hidden panel timers, redraw only on visible changes and refresh after resume. No optimistic battery savings are assumed.
+At rest, use signal-driven updates, minute-aligned clock ticks, and the five-second throughput sample. Cancel hidden panel timers, redraw only on visible changes and refresh after resume. No optimistic battery savings are assumed.
 
 **After parity.** Add one-step undo, explicit stack/tab drop targets, multi-window selection and cross-monitor dragging. For a cross-monitor drop, first identify the destination output and active workspace, then compute the insertion index there. Cancel on an ambiguous target. Follow with sharing indicators tied to the actual [Niri cast target](https://niri-wm.github.io/niri/Screencasting.html), display profiles with timed rollback, optional screenshot actions and generalized F1 scratchpads. Keep the strip useful without enabling any of these extras.

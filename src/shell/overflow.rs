@@ -1,8 +1,9 @@
 //! Pure right-side module width planning and overflow-menu grouping.
 
-use crate::model::{Config, Item, Panel, Row, Screen, Snapshot};
+use crate::model::{Config, Indicator, Item, Panel, Row, Screen, Snapshot};
 use crate::shell::layout::{
-    BAR_FONT_PX, ICON_PX, MODULE_PADDING_X, OVERFLOW_KEY, SPEED_MODULE_WIDTH,
+    BAR_FONT_PX, INDICATOR_DOT_PX, INDICATOR_GAP_PX, MODULE_PADDING_X, OVERFLOW_KEY,
+    SPEED_MODULE_WIDTH, module_icon_width,
 };
 
 const EPS: f32 = 0.01;
@@ -45,14 +46,25 @@ pub fn bar_item_shows_text(module: &str, item: &Item) -> bool {
     !(module == "tray" && item.icon.is_some())
 }
 
+/// Only an explicit enabled indicator appends the 7 px green dot with a 4 px
+/// gap to the right of the bar item.
+pub fn shows_on_indicator(item: &Item) -> bool {
+    item.indicator == Some(Indicator::On)
+}
+
+pub fn indicator_extra_width(item: &Item) -> f32 {
+    if shows_on_indicator(item) {
+        INDICATOR_GAP_PX + INDICATOR_DOT_PX
+    } else {
+        0.0
+    }
+}
+
 /// Lower rank collapses earlier when space is tight. Clock is protected separately.
 pub fn collapse_rank(module: &str) -> u8 {
     match module {
         "speed" => 0,
-        "refresh_rate" => 1,
-        "profile" => 2,
-        "battery" => 3,
-        "cpu" => 4,
+        "power" => 2,
         "brightness" => 5,
         "bluetooth" => 6,
         "network" => 7,
@@ -86,8 +98,9 @@ fn item_width(
         content += text_width;
     }
     if item.icon.is_some() {
-        content += ICON_PX;
+        content += module_icon_width(module);
     }
+    content += indicator_extra_width(item);
     content + MODULE_PADDING_X * 2.0
 }
 
@@ -104,7 +117,7 @@ pub fn overflow_button_width(measure: &mut dyn FnMut(&str, f32) -> f32) -> f32 {
 pub fn right_entries(
     snapshot: &Snapshot,
     config: &Config,
-    screen: &Screen,
+    _screen: &Screen,
     idle_enabled: bool,
     measure: &mut dyn FnMut(&str, f32) -> f32,
 ) -> Vec<ModuleEntry> {
@@ -113,13 +126,6 @@ pub fn right_entries(
         let width = match name.as_str() {
             "workspace" => continue,
             "idle" => idle_button_width(idle_enabled, measure),
-            "refresh_rate" => {
-                if item_is_visible(&screen.rate) {
-                    item_width("refresh_rate", &screen.rate, BAR_FONT_PX, measure)
-                } else {
-                    0.0
-                }
-            }
             "speed" => {
                 let visible = snapshot
                     .items("speed")
@@ -232,16 +238,9 @@ pub fn plan_overflow(
     }
 }
 
-pub fn items_for_module(snapshot: &Snapshot, screen: &Screen, module: &str) -> Vec<Item> {
+pub fn items_for_module(snapshot: &Snapshot, _screen: &Screen, module: &str) -> Vec<Item> {
     match module {
         "idle" => Vec::new(),
-        "refresh_rate" => {
-            if item_is_visible(&screen.rate) {
-                vec![screen.rate.clone()]
-            } else {
-                Vec::new()
-            }
-        }
         other => snapshot
             .items(other)
             .iter()
@@ -312,14 +311,14 @@ mod tests {
     fn collapse_order_frees_low_priority_modules_first_and_keeps_clock() {
         let entries = vec![
             entry("sound", 40.0),
-            entry("cpu", 40.0),
+            entry("power", 40.0),
             entry("clock", 50.0),
             entry("speed", 30.0),
         ];
         let plan = plan_overflow(&entries, 0.0, 28.0, 240.0, 120.0);
         assert!(plan.overflow);
         assert_eq!(plan.visible, vec!["sound", "clock"]);
-        assert_eq!(plan.collapsed, vec!["cpu", "speed"]);
+        assert_eq!(plan.collapsed, vec!["power", "speed"]);
     }
 
     #[test]
@@ -327,12 +326,12 @@ mod tests {
         let entries = vec![
             entry("clock", 50.0),
             entry("speed", 30.0),
-            entry("cpu", 40.0),
+            entry("power", 40.0),
         ];
         let plan = plan_overflow(&entries, 30.0, 28.0, 800.0, 120.0);
         assert!(!plan.overflow);
         assert!(plan.collapsed.is_empty());
-        assert_eq!(plan.visible, vec!["clock", "speed", "cpu"]);
+        assert_eq!(plan.visible, vec!["clock", "speed", "power"]);
     }
 
     #[test]
@@ -377,7 +376,7 @@ mod tests {
     }
 
     #[test]
-    fn right_entries_measure_modules_trays_rate_and_idle() {
+    fn right_entries_measure_modules_trays_power_and_idle() {
         let mut snapshot = Snapshot::default();
         let mut view = View::default();
         view.items.insert(
@@ -412,6 +411,15 @@ mod tests {
                 ..Default::default()
             }],
         );
+        view.items.insert(
+            "power".into(),
+            vec![Item {
+                id: "power".into(),
+                text: "85%".into(),
+                indicator: Some(Indicator::On),
+                ..Default::default()
+            }],
+        );
         snapshot.views.insert(Service::Network, Arc::new(view));
 
         let config = Config {
@@ -421,17 +429,9 @@ mod tests {
                     "sound".into(),
                     "tray".into(),
                     "speed".into(),
-                    "refresh_rate".into(),
+                    "power".into(),
                     "clock".into(),
                 ],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let screen = Screen {
-            rate: Item {
-                id: "refresh_rate".into(),
-                text: "60Hz".into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -441,12 +441,9 @@ mod tests {
             fonts.push((text.to_string(), font));
             text.chars().count() as f32 * 7.0
         };
-        let entries = right_entries(&snapshot, &config, &screen, true, &mut measure);
+        let entries = right_entries(&snapshot, &config, &Screen::default(), true, &mut measure);
         let names: Vec<&str> = entries.iter().map(|e| e.module.as_str()).collect();
-        assert_eq!(
-            names,
-            vec!["idle", "sound", "tray", "speed", "refresh_rate"]
-        );
+        assert_eq!(names, vec!["idle", "sound", "tray", "speed", "power"]);
         // Sound: 2 chars text + 16px icon + 14px padding.
         assert_eq!(entries[1].width, 2.0 * 7.0 + 16.0 + 14.0);
         // Tray: two text items.
@@ -454,8 +451,64 @@ mod tests {
         // Speed uses a fixed module width and never measures its changing text.
         assert_eq!(entries[3].width, SPEED_MODULE_WIDTH);
         assert!(!fonts.iter().any(|(text, _)| text == "1K" || text == "2K"));
-        // Clock has no snapshot items in this fixture, so it is omitted; rate is measured.
-        assert_eq!(entries[4].width, 4.0 * 7.0 + 14.0);
+        // Power: 3 chars text + 14px padding + 4px gap + 7px indicator dot.
+        assert_eq!(
+            entries[4].width,
+            3.0 * 7.0 + 14.0 + INDICATOR_GAP_PX + INDICATOR_DOT_PX
+        );
+    }
+
+    #[test]
+    fn power_indicator_dot_is_measured_only_when_on() {
+        let base = Item {
+            id: "power".into(),
+            text: "85%".into(),
+            ..Default::default()
+        };
+        let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
+        let without = item_width("power", &base, BAR_FONT_PX, &mut measure);
+        assert_eq!(without, 3.0 * 7.0 + 14.0);
+
+        for indicator in [Indicator::Off, Indicator::Unknown] {
+            let mut item = base.clone();
+            item.indicator = Some(indicator);
+            assert!(!shows_on_indicator(&item));
+            assert_eq!(
+                item_width("power", &item, BAR_FONT_PX, &mut measure),
+                without
+            );
+        }
+
+        let mut on = base.clone();
+        on.indicator = Some(Indicator::On);
+        assert!(shows_on_indicator(&on));
+        assert_eq!(
+            item_width("power", &on, BAR_FONT_PX, &mut measure),
+            without + INDICATOR_GAP_PX + INDICATOR_DOT_PX
+        );
+    }
+
+    #[test]
+    fn bluetooth_icon_uses_13px_in_width_planner_and_other_modules_keep_16px() {
+        let icon = Some(crate::model::Icon::Name("bluetooth-active-symbolic".into()));
+        let bluetooth = Item {
+            id: "bluetooth".into(),
+            text: "2".into(),
+            icon: icon.clone(),
+            ..Default::default()
+        };
+        let network = Item {
+            id: "network".into(),
+            text: "2".into(),
+            icon,
+            ..Default::default()
+        };
+        let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
+        let bt_width = item_width("bluetooth", &bluetooth, BAR_FONT_PX, &mut measure);
+        let net_width = item_width("network", &network, BAR_FONT_PX, &mut measure);
+        assert_eq!(bt_width, 7.0 + 13.0 + 14.0);
+        assert_eq!(net_width, 7.0 + 16.0 + 14.0);
+        assert_eq!(bt_width, net_width - 3.0);
     }
 
     #[test]
@@ -638,7 +691,10 @@ mod tests {
             text.chars().count() as f32 * 7.0
         };
         let tray_icon_width = item_width("tray", &tray_with_icon, BAR_FONT_PX, &mut measure_icon);
-        assert_eq!(tray_icon_width, ICON_PX + MODULE_PADDING_X * 2.0);
+        assert_eq!(
+            tray_icon_width,
+            crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
+        );
         assert!(!measured_icon.iter().any(|text| text == tray_text));
 
         let mut measured_text = Vec::new();
@@ -657,7 +713,10 @@ mod tests {
             text.chars().count() as f32 * 7.0
         };
         let sound_width = item_width("sound", &sound_with_icon, BAR_FONT_PX, &mut measure_sound);
-        assert_eq!(sound_width, 2.0 * 7.0 + ICON_PX + MODULE_PADDING_X * 2.0);
+        assert_eq!(
+            sound_width,
+            2.0 * 7.0 + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
+        );
         assert!(measured_sound.iter().any(|text| text == "50"));
 
         // The right-side plan uses the same icon-only tray width.
@@ -683,10 +742,13 @@ mod tests {
             &mut |text: &str, _font: f32| text.chars().count() as f32 * 7.0,
         );
         assert_eq!(entries[0].module, "tray");
-        assert_eq!(entries[0].width, ICON_PX + MODULE_PADDING_X * 2.0);
+        assert_eq!(
+            entries[0].width,
+            crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
+        );
         assert_eq!(
             entries[1].width,
-            2.0 * 7.0 + ICON_PX + MODULE_PADDING_X * 2.0
+            2.0 * 7.0 + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
         );
     }
 

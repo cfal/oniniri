@@ -6,8 +6,8 @@ hidden_apps = []
 height = 30
 button_min_width = 80
 right = [
-  "idle", "sound", "network", "bluetooth", "cpu", "brightness",
-  "tray", "profile", "refresh_rate", "battery", "clock", "speed",
+  "idle", "sound", "network", "bluetooth", "brightness",
+  "tray", "power", "clock", "speed",
 ]
 
 [speed]
@@ -20,8 +20,7 @@ interfaces = [
 
 [colors]
 clock = 0x000000
-cpu = 0x214f37
-battery = 0x353a41
+power = 0x353a41
 
 [icons]
 # "org.example.Editor" = "accessories-text-editor"

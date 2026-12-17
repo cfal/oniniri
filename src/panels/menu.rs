@@ -89,7 +89,7 @@ pub(crate) fn build_window_menu(panel: &Panel) -> WindowMenuModel {
                 }
             }
             Row::Heading(_) => {}
-            Row::Slider { .. } | Row::Password { .. } | Row::Calendar => {
+            Row::Slider { .. } | Row::Password { .. } | Row::Calendar | Row::CpuGrid(_) => {
                 has_structural_rows = true;
             }
         }
@@ -337,7 +337,7 @@ mod tests {
         for item in model.sections.iter().flatten() {
             assert!(!item.danger || item.item.id == close.id);
             assert!(item.item.tooltip.is_empty());
-            assert!(!matches!(item.item.left, Action::None));
+            assert!(!matches!(&item.item.left, Action::None));
         }
         for original in [&focus, &maximize, &tab, &undo, &close] {
             let found = model

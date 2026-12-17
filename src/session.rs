@@ -54,7 +54,7 @@ USAGE:
 
   oniniri ctl panel NAME
       Open or toggle a panel. NAME is one of:
-      main, audio, wifi, mobile, bluetooth, cpu, brightness, power, calendar
+      main, audio, wifi, mobile, bluetooth, brightness, power, calendar
 
   oniniri ctl split next
   oniniri ctl split previous
@@ -164,8 +164,8 @@ enum PanelName {
     Wifi,
     Mobile,
     Bluetooth,
-    Cpu,
     Brightness,
+    #[serde(alias = "cpu")]
     Power,
     Calendar,
 }
@@ -178,13 +178,12 @@ impl PanelName {
             "wifi" => Ok(Self::Wifi),
             "mobile" => Ok(Self::Mobile),
             "bluetooth" => Ok(Self::Bluetooth),
-            "cpu" => Ok(Self::Cpu),
             "brightness" => Ok(Self::Brightness),
-            "power" => Ok(Self::Power),
+            "power" | "cpu" => Ok(Self::Power),
             "calendar" => Ok(Self::Calendar),
             _ => Err(format!(
                 "unknown panel name '{value}' (expected main, audio, wifi, mobile, \
-                 bluetooth, cpu, brightness, power or calendar)"
+                 bluetooth, brightness, power or calendar)"
             )),
         }
     }
@@ -196,7 +195,6 @@ impl PanelName {
             Self::Wifi => "wifi",
             Self::Mobile => "mobile",
             Self::Bluetooth => "bluetooth",
-            Self::Cpu => "cpu",
             Self::Brightness => "brightness",
             Self::Power => "power",
             Self::Calendar => "calendar",
@@ -737,13 +735,14 @@ fn load_config(path: &Path) -> Result<Config, String> {
             path.display()
         )
     })?;
-    let config: Config = toml::from_str(&text).map_err(|error| {
+    let mut config: Config = toml::from_str(&text).map_err(|error| {
         format!(
             "invalid configuration {}: {}",
             path.display(),
             describe_toml_error(&text, &error)
         )
     })?;
+    consolidate_power_modules(&mut config.bar.right);
     validate_config(&config)
         .map_err(|error| format!("invalid configuration {}: {error}", path.display()))?;
     Ok(config)
@@ -836,6 +835,20 @@ fn redact_quoted(input: &str) -> String {
         }
     }
     output
+}
+
+/// Older configurations listed battery, profile, CPU and display separately.
+/// Keep the battery position when possible. Never rewrite the user's file.
+fn consolidate_power_modules(right: &mut Vec<String>) {
+    let legacy = ["battery", "profile", "refresh_rate", "cpu"];
+    if !right.iter().any(|name| name == "power")
+        && let Some(slot) = legacy
+            .iter()
+            .find_map(|name| right.iter().position(|id| id == name))
+    {
+        right[slot] = "power".into();
+    }
+    right.retain(|name| !legacy.contains(&name.as_str()));
 }
 
 fn validate_config(config: &Config) -> Result<(), String> {
@@ -1829,7 +1842,7 @@ mod tests {
             "oniniri ctl undo",
             "oniniri ctl scratchpad",
             "oniniri ctl overview",
-            "main, audio, wifi, mobile, bluetooth, cpu, brightness, power, calendar",
+            "main, audio, wifi, mobile, bluetooth, brightness, power, calendar",
         ] {
             assert!(USAGE.contains(needle), "usage is missing {needle:?}");
         }
@@ -1848,7 +1861,6 @@ mod tests {
             "wifi",
             "mobile",
             "bluetooth",
-            "cpu",
             "brightness",
             "power",
             "calendar",
@@ -1856,8 +1868,33 @@ mod tests {
             let panel = PanelName::parse(name).unwrap();
             assert_eq!(panel.as_str(), name);
         }
+        assert_eq!(PanelName::parse("cpu").unwrap(), PanelName::Power);
         assert!(PanelName::parse("network").is_err());
         assert!(PanelName::parse("Audio").is_err());
+    }
+
+    #[test]
+    fn old_power_modules_collapse_to_one_without_altering_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(&dir);
+        for right in [
+            r#""cpu","tray","profile","refresh_rate","battery","clock""#,
+            r#""battery","tray","power","clock","cpu""#,
+            r#""tray","refresh_rate","clock""#,
+            r#""tray","cpu","clock""#,
+        ] {
+            let text = format!("[bar]\nright = [{right}]\n");
+            write_config(&paths, &text);
+            let cfg = load_config(&paths.config).unwrap();
+            assert_eq!(cfg.bar.right, ["tray", "power", "clock"]);
+            assert_eq!(std::fs::read_to_string(&paths.config).unwrap(), text);
+        }
+        write_config(
+            &paths,
+            r#"[bar]
+right = ["power", "power"]"#,
+        );
+        assert!(load_config(&paths.config).is_err());
     }
 
     #[test]

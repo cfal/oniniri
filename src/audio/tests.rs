@@ -618,7 +618,9 @@ fn view_renders_bar_and_panel_with_disabled_states() {
     let item = sound_item(&view);
     assert_eq!(item.id, "sound");
     assert_eq!(item.text, "50");
-    assert!(item.icon == Some(Icon::Name("audio-volume-medium".to_owned())));
+    assert_eq!(item.detail, "50% \u{b7} Speakers");
+    assert!(item.indicator.is_none());
+    assert!(item.icon == Some(Icon::Name("audio-volume-medium-symbolic".to_owned())));
     assert!(item.left == Action::Panel("audio".to_owned()));
     match &item.right {
         Action::Send(command) => {
@@ -733,6 +735,7 @@ fn view_renders_bar_and_panel_with_disabled_states() {
     assert_eq!(slider_command.target, "sink");
     assert_eq!(slider_command.input, SINK_DEFAULT);
     let mute_output = find_button(panel, "Mute output").unwrap();
+    assert!(mute_output.icon == Some(Icon::Name("audio-volume-muted-symbolic".to_owned())));
     match &mute_output.left {
         Action::Send(command) => {
             assert_eq!(command.verb, "set-mute");
@@ -741,6 +744,15 @@ fn view_renders_bar_and_panel_with_disabled_states() {
         }
         _ => panic!("unexpected mute action"),
     }
+    let mute_input = find_button(panel, "Mute input").unwrap();
+    assert!(
+        mute_input.icon
+            == Some(Icon::Name(
+                "microphone-sensitivity-muted-symbolic".to_owned()
+            ))
+    );
+    let settings_button = find_button(panel, "Sound Settings").unwrap();
+    assert!(settings_button.icon == Some(Icon::Name("preferences-system-symbolic".to_owned())));
 
     let mut config = Config::default();
     config
@@ -763,11 +775,15 @@ fn view_renders_bar_and_panel_with_disabled_states() {
         snapshot
     };
     let muted_view = build_view(&muted_snapshot, &Settings::default());
-    assert!(sound_item(&muted_view).icon == Some(Icon::Name("audio-volume-muted".to_owned())));
+    assert!(
+        sound_item(&muted_view).icon == Some(Icon::Name("audio-volume-muted-symbolic".to_owned()))
+    );
+    assert_eq!(sound_item(&muted_view).detail, "Muted \u{b7} Speakers");
     assert_eq!(muted_view.error.as_deref(), Some("audio command failed"));
     let muted_texts = button_texts(audio_panel(&muted_view));
     assert!(muted_texts.iter().any(|text| text == "Unmute output"));
     let unmute_output = find_button(audio_panel(&muted_view), "Unmute output").unwrap();
+    assert!(unmute_output.icon == Some(Icon::Name("audio-volume-high-symbolic".to_owned())));
     match &unmute_output.left {
         Action::Send(command) => {
             assert_eq!(command.verb, "set-mute");
@@ -776,6 +792,20 @@ fn view_renders_bar_and_panel_with_disabled_states() {
         }
         _ => panic!("unexpected unmute action"),
     }
+
+    let muted_input_snapshot = {
+        let mut snapshot = snapshot.clone();
+        snapshot.state.as_mut().unwrap().inputs[0].muted = true;
+        snapshot
+    };
+    let muted_input_view = build_view(&muted_input_snapshot, &Settings::default());
+    let unmute_input = find_button(audio_panel(&muted_input_view), "Unmute input").unwrap();
+    assert!(
+        unmute_input.icon
+            == Some(Icon::Name(
+                "microphone-sensitivity-high-symbolic".to_owned()
+            ))
+    );
 }
 
 #[test]
@@ -799,6 +829,7 @@ fn view_shows_unavailable_inputs_honestly() {
     let panel = audio_panel(&view);
     let empty = find_button(panel, "No input device").unwrap();
     assert!(empty.left == Action::None);
+    assert!(empty.icon == Some(Icon::Name("audio-input-microphone-symbolic".to_owned())));
     assert_eq!(slider_value(panel, "Input volume"), None);
 
     let unavailable_inputs = pactl::parse_devices_json(
@@ -824,7 +855,15 @@ fn view_shows_unavailable_inputs_honestly() {
         crate::panels::accessible_description(microphone).as_deref(),
         Some("Microphone (default device, unavailable). Disabled")
     );
-    assert!(find_button(panel, "Input unavailable").unwrap().left == Action::None);
+    let unavailable_button = find_button(panel, "Input unavailable").unwrap();
+    assert!(unavailable_button.left == Action::None);
+    assert!(
+        unavailable_button.icon == Some(Icon::Name("audio-input-microphone-symbolic".to_owned()))
+    );
+    assert_eq!(
+        decode_status_marker(microphone.icon.as_ref().unwrap()),
+        Some(StatusMarker::Enabled)
+    );
     assert_eq!(slider_value(panel, "Input volume"), None);
 }
 
@@ -1192,7 +1231,7 @@ async fn mute_default_and_profile_commands_update_view() {
                 .any(|row| matches!(row, Row::Buttons(items) if items.iter().any(|item| item.text == "Unmute output")))
         })
         .await;
-    assert!(sound_item(&muted).icon == Some(Icon::Name("audio-volume-muted".to_owned())));
+    assert!(sound_item(&muted).icon == Some(Icon::Name("audio-volume-muted-symbolic".to_owned())));
     assert_eq!(
         harness
             .env
@@ -1220,7 +1259,7 @@ async fn mute_default_and_profile_commands_update_view() {
     let bluetooth = harness
         .wait_view(|view| {
             view.items.get("sound").is_some_and(|items| {
-                items[0].icon == Some(Icon::Name("audio-headset".to_owned()))
+                items[0].icon == Some(Icon::Name("audio-headphones-symbolic".to_owned()))
                     && items[0].text == "70"
             })
         })
@@ -2050,4 +2089,141 @@ async fn graceful_close_is_bounded_and_releases_subscription() {
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
+}
+
+fn snapshot_with_outputs(outputs: Value, default_name: Option<&str>) -> BackendSnapshot {
+    let outputs = pactl::parse_devices_json(
+        &outputs.to_string(),
+        pactl::ChannelKind::Output,
+        default_name,
+    )
+    .unwrap();
+    let inputs = pactl::parse_devices_json("[]", pactl::ChannelKind::Input, None).unwrap();
+    BackendSnapshot {
+        state: Some(AudioState {
+            outputs,
+            inputs,
+            cards: Vec::new(),
+        }),
+        error: None,
+    }
+}
+
+#[test]
+fn bar_icons_and_details_cover_volume_bluetooth_mute_and_overrides() {
+    let cases = [
+        (
+            25,
+            false,
+            false,
+            "audio-volume-low-symbolic",
+            "25% \u{b7} Speakers",
+        ),
+        (
+            50,
+            false,
+            false,
+            "audio-volume-medium-symbolic",
+            "50% \u{b7} Speakers",
+        ),
+        (
+            80,
+            false,
+            false,
+            "audio-volume-high-symbolic",
+            "80% \u{b7} Speakers",
+        ),
+        (
+            50,
+            true,
+            false,
+            "audio-volume-muted-symbolic",
+            "Muted \u{b7} Speakers",
+        ),
+        (
+            0,
+            false,
+            false,
+            "audio-volume-muted-symbolic",
+            "0% \u{b7} Speakers",
+        ),
+    ];
+    for (pct, muted, bluetooth, icon, detail) in cases {
+        let snapshot = snapshot_with_outputs(
+            json!([sink_json(
+                SINK_DEFAULT,
+                "Speakers",
+                pct,
+                muted,
+                true,
+                bluetooth
+            )]),
+            Some(SINK_DEFAULT),
+        );
+        let view = build_view(&snapshot, &Settings::default());
+        let item = sound_item(&view);
+        assert!(item.icon == Some(Icon::Name(icon.to_owned())));
+        assert_eq!(item.detail, detail);
+    }
+
+    let bluetooth = snapshot_with_outputs(
+        json!([sink_json(SINK_BT, "Desk Headset", 70, false, true, true)]),
+        Some(SINK_BT),
+    );
+    let view = build_view(&bluetooth, &Settings::default());
+    let item = sound_item(&view);
+    assert!(item.icon == Some(Icon::Name("audio-headphones-symbolic".to_owned())));
+    assert_eq!(item.detail, "70% \u{b7} Desk Headset");
+
+    let bluetooth_muted = snapshot_with_outputs(
+        json!([sink_json(SINK_BT, "Desk Headset", 70, true, true, true)]),
+        Some(SINK_BT),
+    );
+    let view = build_view(&bluetooth_muted, &Settings::default());
+    let item = sound_item(&view);
+    assert!(item.icon == Some(Icon::Name("audio-volume-muted-symbolic".to_owned())));
+    assert_eq!(item.detail, "Muted \u{b7} Desk Headset");
+
+    let long_name = snapshot_with_outputs(
+        json!([sink_json(
+            SINK_BT,
+            "Very Long Bluetooth Headphones Name",
+            70,
+            false,
+            true,
+            true
+        )]),
+        Some(SINK_BT),
+    );
+    let long_view = build_view(&long_name, &Settings::default());
+    let long_item = sound_item(&long_view);
+    let detail = long_item.detail.clone();
+    assert!(detail.starts_with("70% \u{b7} "));
+    assert!(detail.ends_with('\u{2026}'));
+    assert!(detail.chars().count() <= "70% \u{b7} ".chars().count() + 18 + 1);
+
+    let no_output = BackendSnapshot {
+        state: Some(AudioState::default()),
+        error: None,
+    };
+    let view = build_view(&no_output, &Settings::default());
+    let item = sound_item(&view);
+    assert!(item.icon == Some(Icon::Name("audio-volume-muted-symbolic".to_owned())));
+    assert_eq!(item.detail, "No output");
+    let panel = audio_panel(&view);
+    let empty_output = find_button(panel, "No output device").unwrap();
+    assert!(empty_output.left == Action::None);
+    assert!(empty_output.icon == Some(Icon::Name("audio-speakers-symbolic".to_owned())));
+
+    let mut config = Config::default();
+    config
+        .icons
+        .insert("sound".to_owned(), "user-override-icon".to_owned());
+    let settings = Settings {
+        panel_epoch: 0,
+        config: Arc::new(config),
+        panel: None,
+    };
+    let overridden = build_view(&bluetooth_muted, &settings);
+    assert!(sound_item(&overridden).icon == Some(Icon::Name("user-override-icon".to_owned())));
 }

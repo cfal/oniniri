@@ -172,11 +172,11 @@ fn enabled(key: Service, settings: &Settings) -> bool {
     let page = settings.panel.as_deref().unwrap_or("");
     match key {
         System => {
-            matches!(page, "cpu" | "brightness" | "calendar" | "power")
+            matches!(page, "main" | "brightness" | "calendar" | "power")
                 || page.starts_with("confirm-")
         }
         Network => matches!(page, "main" | "wifi" | "mobile" | "bluetooth"),
-        Audio => page == "audio",
+        Audio => matches!(page, "audio" | "main"),
         Desktop | Tray => false,
     }
 }
@@ -378,8 +378,10 @@ mod tests {
         Arc::make_mut(&mut settings.config).bar.right.clear();
         assert!(!enabled(Service::Tray, &settings));
         assert!(enabled(Service::Network, &settings));
-        assert!(!enabled(Service::Audio, &settings));
+        assert!(enabled(Service::Audio, &settings));
+        assert!(enabled(Service::System, &settings));
         settings.panel = Some("audio".into());
+        assert!(!enabled(Service::System, &settings));
         assert!(enabled(Service::Audio, &settings));
         settings.panel = None;
         assert!(!enabled(Service::Audio, &settings));

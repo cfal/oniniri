@@ -26,12 +26,9 @@ pub const MODULES: &[(&str, Option<Service>)] = &[
     ("sound", Some(Service::Audio)),
     ("network", Some(Service::Network)),
     ("bluetooth", Some(Service::Network)),
-    ("cpu", Some(Service::System)),
     ("brightness", Some(Service::System)),
     ("tray", Some(Service::Tray)),
-    ("profile", Some(Service::System)),
-    ("refresh_rate", Some(Service::Desktop)),
-    ("battery", Some(Service::System)),
+    ("power", Some(Service::System)),
     ("clock", Some(Service::System)),
     ("speed", Some(Service::Network)),
 ];
@@ -122,10 +119,19 @@ pub enum Icon {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Indicator {
+    On,
+    Off,
+    Unknown,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct Item {
     pub id: String,
     pub text: String,
+    pub detail: String,
+    pub indicator: Option<Indicator>,
     pub tooltip: String,
     pub icon: Option<Icon>,
     pub background: Option<u32>,
@@ -141,6 +147,8 @@ pub enum Row {
     Text(String),
     Heading(String),
     Buttons(Vec<Item>),
+    /// Logical CPU index and measured utilization (0–100 percent).
+    CpuGrid(Vec<(usize, u32)>),
     Slider {
         label: String,
         value: i32,
@@ -192,7 +200,8 @@ pub struct Screen {
     pub height: u32,
     pub tasks: Vec<Task>,
     pub workspace: Option<Item>,
-    pub rate: Item,
+    /// Exact, resolution-compatible display modes for the Power popup.
+    pub rates: Vec<Item>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]

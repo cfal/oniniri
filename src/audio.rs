@@ -22,6 +22,7 @@ const MAX_LISTED_CARDS: usize = 8;
 const MAX_LISTED_PROFILES: usize = 8;
 const MAX_LABEL_CHARS: usize = 42;
 const MAX_TOOLTIP_CHARS: usize = 160;
+const MAX_DETAIL_DEVICE_CHARS: usize = 18;
 const MAX_PEER_ARG_CHARS: usize = 512;
 const GRACEFUL_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 
@@ -297,14 +298,33 @@ fn sound_icon(snapshot: &BackendSnapshot, settings: &Settings) -> Icon {
         return Icon::Name(name.clone());
     }
     let name = match snapshot.state.as_ref().and_then(AudioState::default_output) {
-        None => "audio-volume-muted",
-        Some(device) if device.muted || device.volume <= 0 => "audio-volume-muted",
-        Some(device) if device.bluetooth => "audio-headset",
-        Some(device) if device.volume <= 33 => "audio-volume-low",
-        Some(device) if device.volume <= 66 => "audio-volume-medium",
-        Some(_) => "audio-volume-high",
+        None => "audio-volume-muted-symbolic",
+        Some(device) if device.muted || device.volume <= 0 => "audio-volume-muted-symbolic",
+        Some(device) if device.bluetooth => "audio-headphones-symbolic",
+        Some(device) if device.volume <= 33 => "audio-volume-low-symbolic",
+        Some(device) if device.volume <= 66 => "audio-volume-medium-symbolic",
+        Some(_) => "audio-volume-high-symbolic",
     };
     Icon::Name(name.to_owned())
+}
+
+fn sound_detail(output: Option<&Device>) -> String {
+    match output {
+        Some(device) => {
+            let level = if device.muted {
+                "Muted".to_owned()
+            } else {
+                format!("{}%", device.volume.clamp(0, 100))
+            };
+            let device = one_line(&device.label, MAX_DETAIL_DEVICE_CHARS);
+            if device.is_empty() {
+                level
+            } else {
+                format!("{level} \u{b7} {device}")
+            }
+        }
+        None => "No output".to_owned(),
+    }
 }
 
 fn build_sound_item(snapshot: &BackendSnapshot, settings: &Settings) -> Item {
@@ -346,6 +366,8 @@ fn build_sound_item(snapshot: &BackendSnapshot, settings: &Settings) -> Item {
     Item {
         id: MODULE_ID.to_owned(),
         text,
+        detail: sound_detail(output),
+        indicator: None,
         tooltip: tooltip_lines.join("\n"),
         icon: Some(sound_icon(snapshot, settings)),
         background: None,
@@ -368,13 +390,35 @@ fn bound_command(verb: &str, target: &str, device: Option<&Device>) -> Command {
     command
 }
 
-fn disabled_item(id: &str, text: impl Into<String>, tooltip: impl Into<String>) -> Item {
+fn disabled_item(
+    id: &str,
+    text: impl Into<String>,
+    tooltip: impl Into<String>,
+    icon: Option<&str>,
+) -> Item {
     Item {
         id: id.to_owned(),
         text: text.into(),
         tooltip: tooltip.into(),
+        icon: icon.map(|name| Icon::Name(name.to_owned())),
         left: Action::None,
         ..Default::default()
+    }
+}
+
+fn channel_device_icon(channel: ChannelKind) -> &'static str {
+    match channel {
+        ChannelKind::Output => "audio-speakers-symbolic",
+        ChannelKind::Input => "audio-input-microphone-symbolic",
+    }
+}
+
+fn mute_action_icon(channel: ChannelKind, muted: bool) -> &'static str {
+    match (channel, muted) {
+        (ChannelKind::Output, true) => "audio-volume-high-symbolic",
+        (ChannelKind::Output, false) => "audio-volume-muted-symbolic",
+        (ChannelKind::Input, true) => "microphone-sensitivity-high-symbolic",
+        (ChannelKind::Input, false) => "microphone-sensitivity-muted-symbolic",
     }
 }
 
@@ -447,6 +491,9 @@ fn mute_button(channel: ChannelKind, device: &Device) -> Item {
         } else {
             format!("Mute the default {label}")
         },
+        icon: Some(Icon::Name(
+            mute_action_icon(channel, device.muted).to_owned(),
+        )),
         left: Action::Send(command),
         ..Default::default()
     }
@@ -515,11 +562,13 @@ fn push_channel_rows(
         ChannelKind::Output => "output",
         ChannelKind::Input => "input",
     };
+    let device_icon = channel_device_icon(channel);
     if devices.is_empty() {
         rows.push(Row::Buttons(vec![disabled_item(
             &format!("{prefix}-empty"),
             empty_text,
             empty_text,
+            Some(device_icon),
         )]));
         return;
     }
@@ -536,6 +585,7 @@ fn push_channel_rows(
                 &format!("{prefix}-unavailable"),
                 unavailable_text,
                 unavailable_text,
+                Some(device_icon),
             )]));
         }
         None => {
@@ -543,6 +593,7 @@ fn push_channel_rows(
                 &format!("{prefix}-no-default"),
                 format!("No default {prefix}"),
                 format!("Choose a {prefix} device above"),
+                Some(device_icon),
             )]));
         }
     }
@@ -634,6 +685,7 @@ fn build_panel(snapshot: &BackendSnapshot) -> Panel {
         id: "sound-settings".to_owned(),
         text: "Sound Settings".to_owned(),
         tooltip: "Open GNOME Sound Settings".to_owned(),
+        icon: Some(Icon::Name("preferences-system-symbolic".to_owned())),
         left: Action::Send(Command::new(Service::Audio, "open-settings", "")),
         ..Default::default()
     };

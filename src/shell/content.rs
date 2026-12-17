@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Panels that the shell renders itself or that Strip owns.
 fn is_special_module(name: &str) -> bool {
-    matches!(name, "idle" | "workspace" | "refresh_rate")
+    matches!(name, "idle" | "workspace")
 }
 
 /// Collect actionable error text from the snapshot, de-duplicated and non-empty.
@@ -30,7 +30,7 @@ pub fn collect_errors(snapshot: &Snapshot) -> Vec<String> {
 }
 
 /// Items for the right-hand modules listed in config.bar.right.
-/// Tray keeps all of its items; workspace/idle/refresh_rate are handled separately.
+/// Tray keeps all of its items; workspace/idle are handled separately.
 pub fn visible_modules(snapshot: &Snapshot, config: &Config) -> BTreeMap<String, Vec<Item>> {
     let mut modules = BTreeMap::new();
     for name in &config.bar.right {
@@ -49,19 +49,55 @@ pub fn panel_for_key_with_error(
     key: &str,
     extra_error: Option<&str>,
 ) -> Option<Panel> {
-    if key == "main" {
+    panel_for_key_with_error_and_rates(snapshot, key, extra_error, None)
+}
+
+/// Insert the matched output's refresh-rate controls into the Power panel
+/// immediately before its first separator. Unmatched outputs and empty rate
+/// lists leave the snapshot panel unchanged.
+pub fn insert_power_rates(panel: &mut Panel, rates: Option<&[Item]>) {
+    let Some(rates) = rates.filter(|rates| !rates.is_empty()) else {
+        return;
+    };
+    let insert_at = panel
+        .rows
+        .iter()
+        .position(|row| matches!(row, Row::Separator))
+        .unwrap_or(panel.rows.len());
+    panel.rows.splice(
+        insert_at..insert_at,
+        [
+            Row::Heading("Refresh rate".to_string()),
+            Row::Buttons(rates.to_vec()),
+        ],
+    );
+}
+
+/// Resolve a popup key for one output. Only the Power panel consumes the
+/// matched output's rate list; unmatched outputs pass `None`.
+pub fn panel_for_key_with_error_and_rates(
+    snapshot: &Snapshot,
+    key: &str,
+    extra_error: Option<&str>,
+    power_rates: Option<&[Item]>,
+) -> Option<Panel> {
+    let mut panel = if key == "main" {
         if let Some(error) = extra_error.filter(|error| !error.is_empty()) {
             let mut snapshot = snapshot.clone();
             if !snapshot.errors.iter().any(|existing| existing == error) {
                 snapshot.errors.push(error.to_string());
             }
-            Some(crate::dashboard::build(&snapshot))
+            crate::dashboard::build(&snapshot)
         } else {
-            Some(crate::dashboard::build(snapshot))
+            crate::dashboard::build(snapshot)
         }
     } else {
-        snapshot.panel(key).cloned()
+        snapshot.panel(key)?.clone()
+    };
+    if key == "power" {
+        insert_power_rates(&mut panel, power_rates);
     }
+    Some(panel)
 }
 
 pub fn loading_panel() -> Panel {
@@ -262,7 +298,9 @@ mod tests {
         view.items
             .insert("clock".into(), vec![item("clock", "12:00")]);
         view.items
-            .insert("refresh_rate".into(), vec![item("refresh_rate", "60")]);
+            .insert("power".into(), vec![item("power", "85% \u{f0e7}")]);
+        view.items
+            .insert("battery".into(), vec![item("battery", "old")]);
         snapshot.views.insert(Service::System, Arc::new(view));
 
         let mut config = Config::default();
@@ -271,18 +309,19 @@ mod tests {
             "sound".into(),
             "workspace".into(),
             "tray".into(),
-            "refresh_rate".into(),
+            "power".into(),
             "clock".into(),
             "missing".into(),
         ];
         let modules = visible_modules(&snapshot, &config);
         let keys: Vec<&str> = modules.keys().map(String::as_str).collect();
-        assert_eq!(keys, vec!["clock", "missing", "sound", "tray"]);
+        assert_eq!(keys, vec!["clock", "missing", "power", "sound", "tray"]);
         assert_eq!(modules["tray"].len(), 2);
+        assert_eq!(modules["power"].len(), 1);
         assert!(modules["missing"].is_empty());
         assert!(!modules.contains_key("idle"));
-        assert!(!modules.contains_key("refresh_rate"));
         assert!(!modules.contains_key("workspace"));
+        assert!(!modules.contains_key("battery"));
     }
 
     fn panel_contains_text(panel: &Panel, needle: &str) -> bool {
@@ -319,6 +358,114 @@ mod tests {
             "Sound"
         );
         assert!(panel_for_key_with_error(&snapshot, "tray-1", None).is_none());
+    }
+
+    fn rates_panel() -> Panel {
+        Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![
+                Row::Text("Battery 80%".into()),
+                Row::Buttons(vec![item("profile-balanced", "Balanced")]),
+                Row::Separator,
+                Row::Buttons(vec![item("session-lock", "Lock")]),
+            ],
+        }
+    }
+
+    fn rate(id: &str, text: &str) -> Item {
+        Item {
+            id: id.into(),
+            text: text.into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn power_panel_inserts_matched_output_rates_before_first_separator() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.panels.insert("power".into(), rates_panel());
+        snapshot.views.insert(Service::System, Arc::new(view));
+        let rates = vec![
+            rate("rate-eDP-1-60000", "60 Hz"),
+            rate("rate-eDP-1-120000", "120 Hz"),
+        ];
+
+        let panel = panel_for_key_with_error_and_rates(&snapshot, "power", None, Some(&rates))
+            .expect("power panel");
+        assert_eq!(panel.rows.len(), 6);
+        assert!(matches!(&panel.rows[0], Row::Text(text) if text == "Battery 80%"));
+        assert!(matches!(&panel.rows[1], Row::Buttons(items) if items[0].id == "profile-balanced"));
+        assert!(matches!(&panel.rows[2], Row::Heading(text) if text == "Refresh rate"));
+        assert!(matches!(&panel.rows[3], Row::Buttons(items)
+            if items.len() == 2 && items[0].id == "rate-eDP-1-60000" && items[1].id == "rate-eDP-1-120000"));
+        assert!(matches!(&panel.rows[4], Row::Separator));
+        assert!(matches!(&panel.rows[5], Row::Buttons(items) if items[0].id == "session-lock"));
+
+        // The snapshot panel itself is never mutated.
+        let original = snapshot.panel("power").unwrap();
+        assert_eq!(original.rows.len(), 4);
+        assert!(!panel_contains_text(original, "Refresh rate"));
+
+        // With multiple separators, insertion happens before the first one.
+        let mut two_separators = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![
+                Row::Text("Battery".into()),
+                Row::Separator,
+                Row::Text("Middle".into()),
+                Row::Separator,
+            ],
+        };
+        insert_power_rates(&mut two_separators, Some(&rates));
+        assert!(matches!(&two_separators.rows[1], Row::Heading(text) if text == "Refresh rate"));
+        assert!(matches!(&two_separators.rows[2], Row::Buttons(items) if items.len() == 2));
+        assert!(matches!(&two_separators.rows[3], Row::Separator));
+        assert!(matches!(&two_separators.rows[5], Row::Separator));
+    }
+
+    #[test]
+    fn power_panel_skips_empty_or_unmatched_rates_and_only_affects_power() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.panels.insert("power".into(), rates_panel());
+        view.panels.insert(
+            "audio".into(),
+            Panel {
+                title: "Sound".into(),
+                radio: None,
+                rows: vec![Row::Text("Output".into()), Row::Separator],
+            },
+        );
+        snapshot.views.insert(Service::System, Arc::new(view));
+        let rates = vec![rate("rate-eDP-1-60000", "60 Hz")];
+
+        let unmatched = panel_for_key_with_error_and_rates(&snapshot, "power", None, None).unwrap();
+        assert_eq!(unmatched.rows.len(), 4);
+        assert!(!panel_contains_text(&unmatched, "Refresh rate"));
+
+        let empty =
+            panel_for_key_with_error_and_rates(&snapshot, "power", None, Some(&[])).unwrap();
+        assert_eq!(empty.rows.len(), 4);
+        assert!(!panel_contains_text(&empty, "Refresh rate"));
+
+        let audio =
+            panel_for_key_with_error_and_rates(&snapshot, "audio", None, Some(&rates)).unwrap();
+        assert_eq!(audio.rows.len(), 2);
+        assert!(!panel_contains_text(&audio, "Refresh rate"));
+        assert!(matches!(&audio.rows[1], Row::Separator));
+
+        let mut without_separator = Panel {
+            title: "Power".into(),
+            radio: None,
+            rows: vec![Row::Text("Only row".into())],
+        };
+        insert_power_rates(&mut without_separator, Some(&rates));
+        assert_eq!(without_separator.rows.len(), 3);
+        assert!(matches!(&without_separator.rows[1], Row::Heading(text) if text == "Refresh rate"));
+        assert!(matches!(&without_separator.rows[2], Row::Buttons(items) if items.len() == 1));
     }
 
     #[test]

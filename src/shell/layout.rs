@@ -8,7 +8,10 @@ pub const OVERFLOW_KEY: &str = "overflow";
 
 pub const BAR_FONT_PX: f32 = 14.0;
 pub const ICON_PX: f32 = 16.0;
+pub const BLUETOOTH_ICON_PX: f32 = 13.0;
 pub const MODULE_PADDING_X: f32 = 7.0;
+pub const INDICATOR_DOT_PX: f32 = 7.0;
+pub const INDICATOR_GAP_PX: f32 = 4.0;
 pub const SPEED_FONT_PX: f32 = 10.0;
 pub const SPEED_LINE_HEIGHT_PX: f32 = 12.0;
 /// Fixed text column for both network-speed lines. Five tabular columns at
@@ -18,6 +21,15 @@ pub const SPEED_TEXT_WIDTH_PX: f32 = 40.0;
 /// Fixed outer width of the speed button, matching the overflow planner's
 /// hit bounds: text column plus 7 px horizontal padding on both sides.
 pub const SPEED_MODULE_WIDTH: f32 = SPEED_TEXT_WIDTH_PX + MODULE_PADDING_X * 2.0;
+
+/// Icon width used by both the bar renderer and the overflow width planner.
+pub fn module_icon_width(module: &str) -> f32 {
+    if module == "bluetooth" {
+        BLUETOOTH_ICON_PX
+    } else {
+        ICON_PX
+    }
+}
 
 /// Vertical/horizontal edge gap from the design.
 pub const PANEL_GAP: f32 = 6.0;
@@ -233,15 +245,19 @@ pub fn is_tray_key(key: &str) -> bool {
     key.starts_with("tray-")
 }
 
+/// Tray DBusMenu panels are keyed `tray-menu-<slot>` (submenus append path).
+pub fn is_tray_menu(key: &str) -> bool {
+    key.starts_with("tray-menu-")
+}
+
 /// Map a panel key (from a module or `oniniri ctl panel`) to the module whose center anchors it.
 pub fn panel_anchor_module(key: &str) -> Option<&'static str> {
     match key {
         "audio" | "sound" => Some("sound"),
         "wifi" | "mobile" | "network" => Some("network"),
         "bluetooth" => Some("bluetooth"),
-        "cpu" => Some("cpu"),
         "brightness" => Some("brightness"),
-        "power" | "profile" => Some("profile"),
+        "power" => Some("power"),
         "calendar" | "clock" => Some("clock"),
         _ => None,
     }
@@ -320,6 +336,16 @@ mod tests {
     }
 
     #[test]
+    fn bluetooth_icon_width_is_reduced_and_other_modules_unchanged() {
+        assert_eq!(module_icon_width("bluetooth"), 13.0);
+        assert_eq!(module_icon_width("network"), ICON_PX);
+        assert_eq!(module_icon_width("sound"), ICON_PX);
+        assert_eq!(BLUETOOTH_ICON_PX, 13.0);
+        assert_eq!(INDICATOR_DOT_PX, 7.0);
+        assert_eq!(INDICATOR_GAP_PX, 4.0);
+    }
+
+    #[test]
     fn window_menu_popup_is_compact_and_left_aligned_to_click() {
         let rect = popup_rect_for("window-42", 1800.0, 1125.0, 30.0, 900.0, 232.0, 240.0);
         assert_eq!(
@@ -376,6 +402,10 @@ mod tests {
         assert!(!is_window_menu("tray-42"));
         assert!(is_tray_key("tray-42"));
         assert!(!is_tray_key("window-42"));
+        assert!(is_tray_menu("tray-menu-7"));
+        assert!(is_tray_menu("tray-menu-7-1_2"));
+        assert!(!is_tray_menu("tray-7"));
+        assert!(!is_tray_menu("window-7"));
     }
 
     #[test]
@@ -383,9 +413,11 @@ mod tests {
         assert_eq!(panel_anchor_module("audio"), Some("sound"));
         assert_eq!(panel_anchor_module("wifi"), Some("network"));
         assert_eq!(panel_anchor_module("mobile"), Some("network"));
-        assert_eq!(panel_anchor_module("power"), Some("profile"));
+        assert_eq!(panel_anchor_module("power"), Some("power"));
         assert_eq!(panel_anchor_module("calendar"), Some("clock"));
         assert_eq!(panel_anchor_module("main"), None);
+        assert_eq!(panel_anchor_module("cpu"), None);
+        assert_eq!(panel_anchor_module("profile"), None);
     }
 
     #[test]
