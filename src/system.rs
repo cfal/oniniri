@@ -240,7 +240,8 @@ impl BatteryStatus {
 
     fn from_upower(state: u32) -> Self {
         match state {
-            1 | 5 => Self::Charging,
+            1 => Self::Charging,
+            5 => Self::NotCharging,
             2 | 6 => Self::Discharging,
             3 => Self::Empty,
             4 => Self::Full,
@@ -1077,7 +1078,7 @@ enum BrightnessWriter {
     #[cfg(test)]
     Recording {
         writes: Arc<Mutex<Vec<BrightnessWrite>>>,
-        fail: bool,
+        fail: Arc<Mutex<bool>>,
     },
 }
 
@@ -1660,11 +1661,17 @@ fn power_item(state: &EngineState) -> Item {
     let profile_icon = profile_glyph(cfg, active);
     let base_fg = cfg
         .colors
-        .get("power.foreground")
+        .get("power_fg")
         .copied()
+        .or_else(|| cfg.colors.get("power.foreground").copied())
         .or_else(|| cfg.colors.get("profile.foreground").copied())
         .unwrap_or(0xffffff);
-    let base_bg = cfg.colors.get("power").copied().unwrap_or(0x353a41);
+    let explicit_bg = cfg.colors.get("power").copied();
+    let profile_bg = match active {
+        Some(profile) => profile_color(cfg, profile),
+        None => 0x353a41,
+    };
+    let mut background = explicit_bg.unwrap_or(profile_bg);
     let mut item = Item {
         id: "power".to_string(),
         left: Action::Panel("power".to_string()),
@@ -1672,10 +1679,6 @@ fn power_item(state: &EngineState) -> Item {
         ..Item::default()
     };
     item.detail = power_detail_text(state);
-    item.background = Some(match active {
-        Some(profile) => profile_color(cfg, profile),
-        None => base_bg,
-    });
 
     let mut tooltip = String::new();
     let mut foreground = base_fg;
@@ -1721,17 +1724,25 @@ fn power_item(state: &EngineState) -> Item {
                 foreground = cfg
                     .colors
                     .get("power.critical")
+                    .or_else(|| cfg.colors.get("power_critical"))
                     .or_else(|| cfg.colors.get("battery.critical"))
                     .copied()
                     .unwrap_or(0xff6464);
+                if explicit_bg.is_none() {
+                    background = 0x171b22;
+                }
             } else if !reading.plugged && reading.percent <= 30 {
                 tooltip.push_str(" \u{b7} Low");
                 foreground = cfg
                     .colors
                     .get("power.warning")
+                    .or_else(|| cfg.colors.get("power_warning"))
                     .or_else(|| cfg.colors.get("battery.warning"))
                     .copied()
                     .unwrap_or(0xffc864);
+                if explicit_bg.is_none() {
+                    background = 0x171b22;
+                }
             }
         }
         None => {
@@ -1756,6 +1767,7 @@ fn power_item(state: &EngineState) -> Item {
     }
     tooltip.push_str("\nLeft-click opens power controls");
     item.tooltip = tooltip;
+    item.background = Some(background);
     item.foreground = Some(foreground);
     item
 }
@@ -2028,7 +2040,7 @@ impl EngineState {
             #[cfg(test)]
             BrightnessWriter::Recording { writes, fail } => {
                 writes.lock().unwrap().push(write.clone());
-                if *fail {
+                if *fail.lock().unwrap() {
                     Err("simulated brightness failure".to_string())
                 } else {
                     Ok(())
@@ -3033,15 +3045,18 @@ mod tests {
         });
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].foreground, Some(0xffc864));
+        assert_eq!(view.items["power"][0].background, Some(0x171b22));
         assert!(view.items["power"][0].tooltip.contains("Low"));
         state.battery.as_mut().unwrap().percent = 15;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].foreground, Some(0xff6464));
+        assert_eq!(view.items["power"][0].background, Some(0x171b22));
         assert!(view.items["power"][0].tooltip.contains("Critical"));
         state.battery.as_mut().unwrap().status = BatteryStatus::Charging;
         state.battery.as_mut().unwrap().plugged = true;
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         assert_eq!(view.items["power"][0].foreground, Some(0xffffff));
+        assert_eq!(view.items["power"][0].background, Some(0x216694));
         assert_eq!(view.items["power"][0].indicator, Some(Indicator::On));
 
         // No battery: fallback dash, controls and profile buttons stay usable.
@@ -3063,6 +3078,32 @@ mod tests {
             panic!("profile buttons");
         };
         assert!(matches!(&buttons[1].left, Action::Send(cmd) if cmd.verb == "profile"));
+    }
+
+    #[test]
+    fn upower_pending_charge_is_not_charging_for_power_indicator() {
+        let mut state = base_state();
+        state.profiles.active = Some("balanced".to_string());
+
+        let charging = parse_upower_battery(true, 2, 80.0, 1, 0, 1800).unwrap();
+        assert_eq!(charging.status, BatteryStatus::Charging);
+        assert_eq!(charging.seconds, Some(1800));
+        state.battery = Some(charging);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].indicator, Some(Indicator::On));
+
+        // UPower state 5 (pending charge) waits at the threshold and is not
+        // actually charging, so the green indicator must stay off.
+        let pending = parse_upower_battery(true, 2, 80.0, 5, 0, 1800).unwrap();
+        assert_eq!(pending.status, BatteryStatus::NotCharging);
+        assert!(pending.plugged);
+        assert_eq!(pending.seconds, None);
+        state.battery = Some(pending);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].indicator, None);
+        assert!(view.items["power"][0].text.starts_with("80%"));
+        assert!(view.items["power"][0].tooltip.contains("Not charging"));
+        assert!(!view.items["power"][0].tooltip.contains("until full"));
     }
 
     #[test]
@@ -3217,6 +3258,132 @@ mod tests {
     }
 
     #[test]
+    fn power_item_honors_explicit_power_colors_with_active_profile() {
+        let mut state = base_state();
+        state.profiles = ProfileState {
+            available: vec![
+                "power-saver".to_string(),
+                "balanced".to_string(),
+                "performance".to_string(),
+            ],
+            active: Some("balanced".to_string()),
+        };
+        state.battery = Some(BatteryReading {
+            percent: 80,
+            status: BatteryStatus::Discharging,
+            plugged: false,
+            seconds: None,
+        });
+
+        let mut config = Config::default();
+        config.colors.insert("power".to_string(), 0x203040);
+        config.colors.insert("power_fg".to_string(), 0xddeeff);
+        state.config = Arc::new(config);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        let item = &view.items["power"][0];
+        assert_eq!(item.background, Some(0x203040));
+        assert_eq!(item.foreground, Some(0xddeeff));
+
+        // Prior support for the power.foreground key remains.
+        let mut config = Config::default();
+        config.colors.insert("power".to_string(), 0x203040);
+        config
+            .colors
+            .insert("power.foreground".to_string(), 0x123456);
+        state.config = Arc::new(config);
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        let item = &view.items["power"][0];
+        assert_eq!(item.background, Some(0x203040));
+        assert_eq!(item.foreground, Some(0x123456));
+
+        // Warning/critical text still overrides explicit foreground config;
+        // an explicit power background is respected even at low battery.
+        let mut config = Config::default();
+        config.colors.insert("power".to_string(), 0x203040);
+        config.colors.insert("power_fg".to_string(), 0xddeeff);
+        state.config = Arc::new(config);
+        state.battery.as_mut().unwrap().percent = 30;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].background, Some(0x203040));
+        assert_eq!(view.items["power"][0].foreground, Some(0xffc864));
+        state.battery.as_mut().unwrap().percent = 15;
+        let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+        assert_eq!(view.items["power"][0].background, Some(0x203040));
+        assert_eq!(view.items["power"][0].foreground, Some(0xff6464));
+    }
+
+    #[test]
+    fn warning_background_uses_dark_default_across_profiles_and_boundaries() {
+        for profile in ["power-saver", "performance", "balanced"] {
+            let normal_bg: u32 = match profile {
+                "power-saver" => 0x25a35a,
+                "performance" => 0xc43030,
+                _ => 0x216694,
+            };
+            let mut state = base_state();
+            state.profiles = ProfileState {
+                available: vec![profile.to_string()],
+                active: Some(profile.to_string()),
+            };
+            for (percent, expected_bg, expected_fg) in [
+                (31, normal_bg, 0xffffff),
+                (30, 0x171b22, 0xffc864),
+                (16, 0x171b22, 0xffc864),
+                (15, 0x171b22, 0xff6464),
+                (0, 0x171b22, 0xff6464),
+            ] {
+                state.battery = Some(BatteryReading {
+                    percent,
+                    status: BatteryStatus::Discharging,
+                    plugged: false,
+                    seconds: None,
+                });
+                let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+                assert_eq!(
+                    view.items["power"][0].background,
+                    Some(expected_bg),
+                    "{profile} at {percent}%"
+                );
+                assert_eq!(
+                    view.items["power"][0].foreground,
+                    Some(expected_fg),
+                    "{profile} at {percent}%"
+                );
+            }
+
+            // Plugged-in charging at a low percentage is not a warning.
+            state.battery = Some(BatteryReading {
+                percent: 15,
+                status: BatteryStatus::Charging,
+                plugged: true,
+                seconds: Some(60),
+            });
+            let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+            assert_eq!(view.items["power"][0].background, Some(normal_bg));
+            assert_eq!(view.items["power"][0].foreground, Some(0xffffff));
+
+            // Custom warning text colours are retained behind the warning text.
+            let mut config = Config::default();
+            config.colors.insert("power.warning".to_string(), 0xabcdef);
+            config.colors.insert("power.critical".to_string(), 0x123456);
+            state.config = Arc::new(config);
+            state.battery = Some(BatteryReading {
+                percent: 30,
+                status: BatteryStatus::Discharging,
+                plugged: false,
+                seconds: None,
+            });
+            let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+            assert_eq!(view.items["power"][0].background, Some(0x171b22));
+            assert_eq!(view.items["power"][0].foreground, Some(0xabcdef));
+            state.battery.as_mut().unwrap().percent = 15;
+            let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
+            assert_eq!(view.items["power"][0].background, Some(0x171b22));
+            assert_eq!(view.items["power"][0].foreground, Some(0x123456));
+        }
+    }
+
+    #[test]
     fn brightness_panel_has_slider_and_enabled_buttons_with_device() {
         let mut state = base_state();
         state.backlight = Some(BacklightDevice {
@@ -3258,6 +3425,7 @@ mod tests {
         cpu_file: PathBuf,
         battery_dir: PathBuf,
         brightness_writes: Arc<Mutex<Vec<BrightnessWrite>>>,
+        brightness_fail: Arc<Mutex<bool>>,
         profiles: Arc<Mutex<MemoryProfiles>>,
         session_actions: Arc<Mutex<Vec<SessionAction>>>,
     }
@@ -3296,6 +3464,7 @@ mod tests {
             fs::write(bat0.join("time_to_empty_now"), "5400\n").unwrap();
 
             let brightness_writes = Arc::new(Mutex::new(Vec::new()));
+            let brightness_fail = Arc::new(Mutex::new(false));
             let profiles = Arc::new(Mutex::new(MemoryProfiles {
                 available: vec![
                     "power-saver".to_string(),
@@ -3324,7 +3493,7 @@ mod tests {
                 backend: Backend {
                     brightness: BrightnessWriter::Recording {
                         writes: brightness_writes.clone(),
-                        fail: false,
+                        fail: brightness_fail.clone(),
                     },
                     profiles: ProfileBackend::Memory(profiles.clone()),
                     session: SessionRunner::Recording {
@@ -3341,6 +3510,7 @@ mod tests {
                 cpu_file,
                 battery_dir,
                 brightness_writes,
+                brightness_fail,
                 profiles,
                 session_actions,
             }
@@ -4452,7 +4622,7 @@ mod tests {
             backend: Backend {
                 brightness: BrightnessWriter::Recording {
                     writes: Arc::new(Mutex::new(Vec::new())),
-                    fail: false,
+                    fail: Arc::new(Mutex::new(false)),
                 },
                 profiles: ProfileBackend::Memory(Arc::new(Mutex::new(MemoryProfiles {
                     fail_read: true,
@@ -4487,7 +4657,7 @@ mod tests {
         let mut env = test.env.clone();
         env.backend.brightness = BrightnessWriter::Recording {
             writes: Arc::new(Mutex::new(Vec::new())),
-            fail: true,
+            fail: Arc::new(Mutex::new(true)),
         };
         let (commands, _settings, mut updates, handle) = start_engine(env);
         wait_view(&mut updates, "initial", |v| {
@@ -4506,6 +4676,77 @@ mod tests {
             })
         })
         .await;
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dashboard_shows_brightness_failure_notice_and_clears_after_retry() {
+        let test = TestEnv::new();
+        fs::write(&test.backlight_file, "50\n").unwrap();
+        *test.brightness_fail.lock().unwrap() = true;
+        let (commands, _settings, mut updates, handle) = start_engine(test.env.clone());
+        wait_view(&mut updates, "initial brightness", |v| {
+            v.items
+                .get("brightness")
+                .is_some_and(|items| items[0].text.starts_with("50"))
+        })
+        .await;
+
+        send(
+            &commands,
+            Command::new(Service::System, "brightness", "step").value(20),
+        );
+        let failed = wait_view(&mut updates, "brightness write failure", |v| {
+            v.panels.get("brightness").is_some_and(|panel| {
+                panel.rows.iter().any(|row| {
+                    matches!(row, Row::Text(text) if text.contains("Could not set brightness"))
+                })
+            })
+        })
+        .await;
+
+        let mut snapshot = crate::model::Snapshot::default();
+        snapshot.views.insert(Service::System, failed.clone());
+        let main = crate::dashboard::build(&snapshot);
+        let notice = main
+            .rows
+            .iter()
+            .position(
+                |row| matches!(row, Row::Text(text) if text.contains("Could not set brightness")),
+            )
+            .expect("brightness failure notice on dashboard");
+        let controls = main
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row, Row::Buttons(items) if items
+                    .iter()
+                    .any(|item| item.id == "brightness-down" || item.id == "brightness-up"))
+            })
+            .expect("brightness controls row on dashboard");
+        assert!(notice > controls);
+
+        // A successful retry clears the notice from the built view and dashboard.
+        *test.brightness_fail.lock().unwrap() = false;
+        send(
+            &commands,
+            Command::new(Service::System, "brightness", "step").value(20),
+        );
+        let recovered = wait_view(&mut updates, "brightness retry cleared", |v| {
+            v.panels.get("brightness").is_some_and(|panel| {
+                panel.rows.iter().all(|row| {
+                    !matches!(row, Row::Text(text) if text.contains("Could not set brightness"))
+                })
+            })
+        })
+        .await;
+        snapshot.views.insert(Service::System, recovered);
+        let main = crate::dashboard::build(&snapshot);
+        assert!(main.rows.iter().all(|row| {
+            !matches!(row, Row::Text(text) if text.contains("Could not set brightness"))
+        }));
+
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }

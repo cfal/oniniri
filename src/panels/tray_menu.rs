@@ -93,7 +93,7 @@ pub(crate) fn build_tray_menu(panel: &Panel) -> TrayMenuModel {
         }
     }
     let placeholder = if rows.is_empty() {
-        Some("Loading menu\u{2026}".to_string())
+        Some("No menu items".to_string())
     } else {
         None
     };
@@ -281,7 +281,7 @@ mod tests {
         };
         let model = build_tray_menu(&empty);
         assert!(model.rows.is_empty());
-        assert_eq!(model.placeholder.as_deref(), Some("Loading menu\u{2026}"));
+        assert_eq!(model.placeholder.as_deref(), Some("No menu items"));
         assert_eq!(
             tray_menu_natural_height(&model),
             TRAY_MENU_PADDING * 2.0 + TRAY_MENU_ROW_HEIGHT

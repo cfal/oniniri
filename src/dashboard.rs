@@ -206,6 +206,33 @@ fn brightness_row(snapshot: &Snapshot) -> Vec<Item> {
     vec![down, link, up]
 }
 
+/// The brightness panel places action notices as `Row::Text` entries after
+/// its brightness button row. Surface those post-control notices on main
+/// without copying status text that precedes the controls.
+fn brightness_notices(snapshot: &Snapshot) -> Vec<String> {
+    let Some(panel) = snapshot.panel("brightness") else {
+        return Vec::new();
+    };
+    let controls_index = panel.rows.iter().position(|row| match row {
+        Row::Buttons(items) => items
+            .iter()
+            .any(|item| item.id == "brightness-down" || item.id == "brightness-up"),
+        _ => false,
+    });
+    let Some(controls_index) = controls_index else {
+        return Vec::new();
+    };
+    panel
+        .rows
+        .iter()
+        .skip(controls_index + 1)
+        .filter_map(|row| match row {
+            Row::Text(text) if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 pub fn build(snapshot: &Snapshot) -> Panel {
     let mut rows: Vec<Row> = GRID_ROWS
         .iter()
@@ -218,6 +245,7 @@ pub fn build(snapshot: &Snapshot) -> Panel {
         })
         .collect();
     rows.push(Row::Buttons(brightness_row(snapshot)));
+    rows.extend(brightness_notices(snapshot).into_iter().map(Row::Text));
     if !snapshot.errors.is_empty() {
         rows.push(Row::Separator);
         rows.extend(snapshot.errors.iter().cloned().map(Row::Text));
@@ -626,5 +654,93 @@ mod tests {
         assert_eq!(mobile.detail, "Carrier \u{b7} 5G \u{b7} 70%");
         assert_eq!(wifi.indicator, Some(Indicator::On));
         assert_eq!(mobile.indicator, Some(Indicator::On));
+    }
+
+    #[test]
+    fn brightness_post_control_notices_propagate_and_clear() {
+        fn brightness_snapshot(notice: Option<&str>) -> Snapshot {
+            let mut rows = vec![
+                Row::Text("No backlight device".into()),
+                Row::Buttons(vec![
+                    Item {
+                        id: "brightness-down".into(),
+                        text: "\u{2212}".into(),
+                        tooltip: "No backlight device".into(),
+                        left: Action::None,
+                        ..Item::default()
+                    },
+                    Item {
+                        id: "brightness-up".into(),
+                        text: "+".into(),
+                        tooltip: "No backlight device".into(),
+                        left: Action::None,
+                        ..Item::default()
+                    },
+                ]),
+            ];
+            if let Some(notice) = notice {
+                rows.push(Row::Text(notice.to_string()));
+            }
+            let mut system = View::default();
+            system.panels.insert(
+                "brightness".into(),
+                Panel {
+                    title: "Brightness".into(),
+                    radio: None,
+                    rows,
+                },
+            );
+            system.items.insert(
+                "brightness".into(),
+                vec![message_item("brightness", "\u{2014}", "Unavailable")],
+            );
+            let mut snapshot = Snapshot::default();
+            snapshot.views.insert(Service::System, system.into());
+            snapshot
+        }
+
+        let panel = build(&brightness_snapshot(Some("Could not set brightness")));
+        let texts: Vec<&str> = panel
+            .rows
+            .iter()
+            .filter_map(|row| match row {
+                Row::Text(text) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(texts.contains(&"Could not set brightness"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text.contains("No backlight device")),
+            "pre-control status text must not be copied"
+        );
+        let brightness_index = panel
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(
+                    row,
+                    Row::Buttons(items)
+                        if items.len() == 3 && items[1].id == "link-brightness"
+                )
+            })
+            .unwrap();
+        let notice_index = panel
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Text(text) if text == "Could not set brightness"))
+            .unwrap();
+        assert!(notice_index > brightness_index);
+
+        let cleared = build(&brightness_snapshot(None));
+        assert!(!cleared.rows.iter().any(|row| matches!(
+            row,
+            Row::Text(text) if text == "Could not set brightness"
+        )));
+        assert!(!cleared.rows.iter().any(|row| matches!(
+            row,
+            Row::Text(text) if text.contains("No backlight device")
+        )));
     }
 }

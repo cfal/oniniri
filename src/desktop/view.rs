@@ -83,22 +83,47 @@ fn focused_output(state: &NiriState) -> Option<String> {
 const RATE_ACTIVE_BACKGROUND: u32 = 0x63e1a2;
 const RATE_ACTIVE_FOREGROUND: u32 = 0x10151c;
 
+fn precise_hz(mhz: u32) -> String {
+    let whole = mhz / 1000;
+    let fraction = mhz % 1000;
+    if fraction == 0 {
+        format!("{whole}")
+    } else {
+        let mut digits = format!("{fraction:03}");
+        while digits.ends_with('0') {
+            digits.pop();
+        }
+        format!("{whole}.{digits}")
+    }
+}
+
 fn rate_buttons(state: &NiriState, output: &Output) -> Vec<Item> {
     let Some(current) = plan::current_mode(output) else {
         return Vec::new();
     };
-    plan::rates_at_current_resolution(output)
+    let rates = plan::rates_at_current_resolution(output);
+    let mut rounded_counts: BTreeMap<u32, usize> = BTreeMap::new();
+    for &mhz in &rates {
+        *rounded_counts.entry(plan::round_hz(mhz)).or_default() += 1;
+    }
+    rates
         .into_iter()
         .map(|mhz| {
             let active = mhz == current.refresh_rate;
-            let hz = plan::round_hz(mhz);
+            let rounded = plan::round_hz(mhz);
+            let hz = if rounded_counts.get(&rounded).copied().unwrap_or(0) > 1 {
+                precise_hz(mhz)
+            } else {
+                rounded.to_string()
+            };
+            let label = format!("{hz} Hz");
             let mut item = Item {
                 id: format!("rate-{}-{mhz}", output.name),
-                text: format!("{hz} Hz"),
+                text: label.clone(),
                 tooltip: if active {
-                    format!("Active refresh rate on {}: {hz} Hz", output.name)
+                    format!("Active refresh rate on {}: {label}", output.name)
                 } else {
-                    format!("Set {} to {hz} Hz", output.name)
+                    format!("Set {} to {label}", output.name)
                 },
                 left: Action::Send(cmd(state, "set-rate", format!("{},{}", output.name, mhz))),
                 ..Default::default()
@@ -1883,6 +1908,72 @@ mod tests {
         state.apply_outputs([("DP-2".to_string(), disabled)].into_iter().collect());
         let view = build_view(&state, &[]);
         assert!(view.screens[0].rates.is_empty());
+    }
+
+    #[test]
+    fn rate_buttons_disambiguate_rounded_collisions_with_precise_fractional_hz() {
+        let mut state = NiriState {
+            epoch: 5,
+            ..NiriState::default()
+        };
+        let mut edp = output("eDP-1", 0, 1800);
+        edp.modes = vec![
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 59940,
+                is_preferred: true,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 60000,
+                is_preferred: false,
+            },
+            Mode {
+                width: 1920,
+                height: 1080,
+                refresh_rate: 120000,
+                is_preferred: false,
+            },
+        ];
+        edp.current_mode = Some(0);
+        state.apply_outputs([("eDP-1".to_string(), edp)].into_iter().collect());
+        let view = build_view(&state, &[]);
+        let rates = &view.screens[0].rates;
+        assert_eq!(
+            rates
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            vec!["59.94 Hz", "60 Hz", "120 Hz"]
+        );
+        for (item, target) in rates
+            .iter()
+            .zip(["eDP-1,59940", "eDP-1,60000", "eDP-1,120000"])
+        {
+            assert!(
+                item.left
+                    == Action::Send(Command {
+                        epoch: 5,
+                        ..Command::new(Service::Desktop, "set-rate", target)
+                    })
+            );
+        }
+        assert_eq!(rates[0].background, Some(0x63e1a2));
+        assert_eq!(rates[1].background, None);
+        assert_eq!(rates[2].background, None);
+        assert!(
+            rates[0]
+                .tooltip
+                .contains("Active refresh rate on eDP-1: 59.94 Hz")
+        );
+        assert!(rates[1].tooltip.contains("Set eDP-1 to 60 Hz"));
+        assert!(rates[2].tooltip.contains("Set eDP-1 to 120 Hz"));
+        // 120 Hz rounds uniquely despite its distinct mHz; only the colliding
+        // 60 Hz bucket uses fractional/precise labels.
+        assert_eq!(rates[1].id, "rate-eDP-1-60000");
+        assert_eq!(rates[2].id, "rate-eDP-1-120000");
     }
 
     #[test]

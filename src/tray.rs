@@ -1510,6 +1510,10 @@ impl Coordinator {
                     plan = ReloadPlan::Fail(*id);
                     break;
                 };
+                if !node.visible {
+                    plan = ReloadPlan::Fail(*id);
+                    break;
+                }
                 if is_submenu_node(node)
                     && node.children.is_empty()
                     && !rec.loaded_submenus.contains(id)
@@ -1743,10 +1747,9 @@ impl Coordinator {
                         rec.menu_generation == generation
                             && rec.props.menu_path.as_deref() == Some(path)
                             && (parent_id == 0
-                                || rec
-                                    .menu_tree
-                                    .as_ref()
-                                    .is_some_and(|t| find_menu_node(&t.root, parent_id).is_some()))
+                                || rec.menu_tree.as_ref().is_some_and(|t| {
+                                    find_visible_menu_node(&t.root, parent_id).is_some()
+                                }))
                     })
                 });
                 if allowed {
@@ -1791,7 +1794,7 @@ impl Coordinator {
                             return None;
                         }
                         let tree = rec.menu_tree.as_ref()?;
-                        let node = find_menu_node(&tree.root, id)?;
+                        let node = find_visible_menu_node(&tree.root, id)?;
                         if node.enabled
                             && node.visible
                             && !node.is_separator
@@ -1893,7 +1896,7 @@ impl Coordinator {
                 let Some(tree) = rec.menu_tree.as_ref() else {
                     return;
                 };
-                let Some(node) = find_menu_node(&tree.root, *id) else {
+                let Some(node) = find_visible_menu_node(&tree.root, *id) else {
                     return;
                 };
                 if !(node.enabled && node.visible && !node.is_separator && !is_submenu_node(node)) {
@@ -2318,6 +2321,21 @@ fn find_menu_node(node: &wire::MenuNode, id: i32) -> Option<&wire::MenuNode> {
         .find_map(|child| find_menu_node(child, id))
 }
 
+fn find_visible_menu_node(node: &wire::MenuNode, id: i32) -> Option<&wire::MenuNode> {
+    for child in &node.children {
+        if !child.visible {
+            continue;
+        }
+        if child.id == id {
+            return Some(child);
+        }
+        if let Some(found) = find_visible_menu_node(child, id) {
+            return Some(found);
+        }
+    }
+    None
+}
+
 fn find_menu_path(node: &wire::MenuNode, id: i32) -> Option<Vec<i32>> {
     for child in &node.children {
         if child.id == id {
@@ -2351,9 +2369,11 @@ fn render_label(node: &wire::MenuNode) -> String {
     let base = node.label.clone().unwrap_or_default();
     let prefix = match (node.toggle_type, node.toggle_state) {
         (Some(wire::ToggleType::Checkmark), 1) => "\u{2713} ",
-        (Some(wire::ToggleType::Checkmark), _) => "\u{25a1} ",
+        (Some(wire::ToggleType::Checkmark), 0) => "\u{25a1} ",
+        (Some(wire::ToggleType::Checkmark), _) => "\u{2212} ",
         (Some(wire::ToggleType::Radio), 1) => "\u{25cf} ",
-        (Some(wire::ToggleType::Radio), _) => "\u{25cb} ",
+        (Some(wire::ToggleType::Radio), 0) => "\u{25cb} ",
+        (Some(wire::ToggleType::Radio), _) => "\u{2212} ",
         _ => "",
     };
     let mut label = format!("{prefix}{base}");
@@ -2471,6 +2491,9 @@ fn walk_menu_node(
         } else {
             let mut rows = Vec::new();
             render_menu_rows(rec, item_id, &node.children, &path, &mut rows);
+            if rows.is_empty() {
+                rows.push(Row::Text("No menu items".to_string()));
+            }
             rows
         };
         rows.insert(0, back_row(rec, item_id, &path));
@@ -2514,6 +2537,9 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
     };
     let mut rows = Vec::new();
     render_menu_rows(rec, &item_id, &tree.root.children, &[], &mut rows);
+    if rows.is_empty() {
+        rows.push(Row::Text("No menu items".to_string()));
+    }
     panels.insert(
         root_panel,
         Panel {
@@ -3397,6 +3423,8 @@ mod tests {
         dark_disabled: bool,
         delay_parent3_ms: u64,
         remove_level1: bool,
+        hide_level1: bool,
+        hide_level2: bool,
     }
 
     #[derive(Clone)]
@@ -3485,7 +3513,16 @@ mod tests {
             if parent_id == 3 && self.hang_submenu_layout {
                 tokio::time::sleep(Duration::from_secs(2)).await;
             }
-            let (revision, dark_disabled, delay_parent3, loaded3, loaded31, remove_level1) = {
+            let (
+                revision,
+                dark_disabled,
+                delay_parent3,
+                loaded3,
+                loaded31,
+                remove_level1,
+                hide_level1,
+                hide_level2,
+            ) = {
                 let state = self.state.lock().unwrap();
                 (
                     state.revision,
@@ -3494,6 +3531,8 @@ mod tests {
                     state.loaded_submenus.contains(&3),
                     state.loaded_submenus.contains(&31),
                     state.remove_level1,
+                    state.hide_level1,
+                    state.hide_level2,
                 )
             };
             if parent_id == 3 && delay_parent3 > 0 {
@@ -3509,7 +3548,10 @@ mod tests {
                         3,
                         "More",
                         true,
-                        &[("children-display", ov_str("submenu"))],
+                        &[
+                            ("children-display", ov_str("submenu")),
+                            ("visible", ov_bool(!hide_level1)),
+                        ],
                     ));
                 }
                 children.push(menu_child(
@@ -3525,12 +3567,28 @@ mod tests {
             } else if parent_id == 3 {
                 let children = if loaded3 {
                     if self.two_level {
-                        vec![menu_child(
-                            31,
-                            "More Level",
-                            true,
-                            &[("children-display", ov_str("submenu"))],
-                        )]
+                        if hide_level1 {
+                            vec![make_entry(
+                                31,
+                                &[
+                                    ("label", ov_str("More Level")),
+                                    ("enabled", ov_bool(true)),
+                                    ("children-display", ov_str("submenu")),
+                                    ("visible", ov_bool(!hide_level2)),
+                                ],
+                                vec![menu_child(311, "Deep action", true, &[])],
+                            )]
+                        } else {
+                            vec![menu_child(
+                                31,
+                                "More Level",
+                                true,
+                                &[
+                                    ("children-display", ov_str("submenu")),
+                                    ("visible", ov_bool(!hide_level2)),
+                                ],
+                            )]
+                        }
                     } else {
                         vec![menu_child(31, "Lazy action", true, &[])]
                     }
@@ -3540,6 +3598,7 @@ mod tests {
                 let mut props = HashMap::new();
                 props.insert("label".to_string(), ov_str("More"));
                 props.insert("children-display".to_string(), ov_str("submenu"));
+                props.insert("visible".to_string(), ov_bool(!hide_level1));
                 (revision, (3, props, children))
             } else if parent_id == 31 && self.two_level {
                 let children = if loaded31 {
@@ -3550,6 +3609,7 @@ mod tests {
                 let mut props = HashMap::new();
                 props.insert("label".to_string(), ov_str("More Level"));
                 props.insert("children-display".to_string(), ov_str("submenu"));
+                props.insert("visible".to_string(), ov_bool(!hide_level2));
                 (revision, (31, props, children))
             } else {
                 (revision, (parent_id, HashMap::new(), Vec::new()))
@@ -4378,6 +4438,7 @@ mod tests {
         two_level_parent_timeout_scenario().await;
         two_level_parent_removed_scenario().await;
         two_level_parent_update_scenario().await;
+        two_level_visibility_scenario().await;
         submenu_timeout_scenario().await;
         alias_release_scenario().await;
         explicit_path_ghost_scenario().await;
@@ -5209,6 +5270,110 @@ mod tests {
             "open submenu stayed loading after root refresh"
         );
         let _ = fake;
+    }
+
+    async fn two_level_visibility_scenario() {
+        // Hiding the open leaf submenu while retaining its child must turn the
+        // active panel into a terminal unavailable view, not loading forever.
+        let (mut harness, fake, calls, menu_state, _panel0, _panel1, panel2) =
+            start_two_level("org.example.LevelHidden", "Level Hidden").await;
+        let view = harness.updates_rx.borrow().clone();
+        let deep = find_button(&view.panels[&panel2].rows, "Deep action");
+        let stale_deep_click = send_command_from(deep);
+        {
+            let mut st = menu_state.lock().unwrap();
+            st.revision = 1;
+            st.hide_level2 = true;
+        }
+        let emitter = SignalEmitter::new(&fake, "/MenuBar").unwrap();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(1u32, 31i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&panel2).is_some_and(|panel| {
+                    panel
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row, Row::Text(t) if t.contains("unavailable")))
+                })
+            })
+            .await;
+        let rows = &view.panels[&panel2].rows;
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(t) if t.contains("Loading"))),
+            "hidden submenu stayed in loading state"
+        );
+        assert_eq!(view.panels[&panel2].title, "More Level");
+        harness.send(stale_deep_click).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            calls.lock().unwrap().events.is_empty(),
+            "action for hidden descendant was dispatched"
+        );
+        harness.shutdown().await;
+
+        // Hiding an open ancestor while retaining populated children must fail
+        // both active panels and reject stale descendant actions.
+        let (mut harness, fake, calls, menu_state, _panel0, panel1, panel2) =
+            start_two_level("org.example.LevelHiddenAncestor", "Level Hidden Ancestor").await;
+        let view = harness.updates_rx.borrow().clone();
+        let deep = find_button(&view.panels[&panel2].rows, "Deep action");
+        let stale_deep_click = send_command_from(deep);
+        {
+            let mut st = menu_state.lock().unwrap();
+            st.revision = 1;
+            st.hide_level1 = true;
+        }
+        let emitter = SignalEmitter::new(&fake, "/MenuBar").unwrap();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(1u32, 3i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&panel2).is_some_and(|panel| {
+                    panel
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row, Row::Text(t) if t.contains("unavailable")))
+                }) && v.panels.get(&panel1).is_some_and(|panel| {
+                    panel
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row, Row::Text(t) if t.contains("unavailable")))
+                })
+            })
+            .await;
+        assert!(
+            !view.panels[&panel1]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(t) if t.contains("Loading")))
+        );
+        assert!(
+            !view.panels[&panel2]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(t) if t.contains("Loading")))
+        );
+        assert_eq!(view.panels[&panel2].title, "More Level");
+        let layouts_before = calls.lock().unwrap().get_layout_parents.len();
+        harness.send(stale_deep_click).await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(
+            calls.lock().unwrap().events.is_empty(),
+            "stale descendant under hidden ancestor was dispatched"
+        );
+        assert_eq!(
+            calls.lock().unwrap().get_layout_parents.len(),
+            layouts_before,
+            "hidden ancestor triggered menu reload work"
+        );
+        harness.shutdown().await;
     }
 
     async fn submenu_timeout_scenario() {
@@ -6832,19 +6997,38 @@ mod tests {
         }
         let child = &view.panels[&child_panel];
         let back = find_button_contains(&child.rows, "Back");
-        match &back.left {
+        let back_cmd = match &back.left {
             Action::Open(panel, cmd) => {
                 assert_eq!(panel, &root_panel);
                 assert_eq!(cmd.verb, "menu-open");
                 assert_eq!(cmd.value, 0);
+                cmd.clone()
             }
             _ => panic!("back row must navigate to the parent menu"),
-        }
+        };
         assert!(matches!(
             find_button(&child.rows, "\u{25cf} Office").indicator,
             Some(Indicator::On)
         ));
         assert!(view.panels.contains_key(&format!("{root_panel}-9_903")));
+        let (back_layouts_before, back_about_before) = {
+            let c = calls.lock().unwrap();
+            (
+                c.get_layout_parents.iter().filter(|id| **id == 0).count(),
+                c.about_to_show.iter().filter(|id| **id == 0).count(),
+            )
+        };
+        harness.send(back_cmd).await;
+        wait_until(
+            || {
+                let c = calls.lock().unwrap();
+                c.get_layout_parents.iter().filter(|id| **id == 0).count() > back_layouts_before
+                    && c.about_to_show.iter().filter(|id| **id == 0).count() > back_about_before
+            },
+            "nm-applet root AboutToShow/GetLayout after Back",
+        )
+        .await;
+        let view = harness.updates_rx.borrow().clone();
         let edit = find_button(&view.panels[&root_panel].rows, "Edit Connections...");
         let click_cmd = send_command_from(edit);
         assert_eq!(click_cmd.value, 19);
@@ -7064,6 +7248,122 @@ mod tests {
         assert!(
             panel.rows == vec![Row::Text("Loading menu\u{2026}".to_string())],
             "loading row must use the intended ellipsis label"
+        );
+    }
+
+    #[test]
+    fn toggle_markers_distinguish_on_off_and_indeterminate() {
+        let toggle = |kind: wire::ToggleType, state: i32| {
+            let node = wire::MenuNode {
+                id: 1,
+                label: Some("Option".into()),
+                toggle_type: Some(kind),
+                toggle_state: state,
+                ..Default::default()
+            };
+            (render_label(&node), toggle_indicator(&node))
+        };
+        assert_eq!(
+            toggle(wire::ToggleType::Checkmark, 1),
+            ("\u{2713} Option".to_string(), Some(Indicator::On))
+        );
+        assert_eq!(
+            toggle(wire::ToggleType::Checkmark, 0),
+            ("\u{25a1} Option".to_string(), Some(Indicator::Off))
+        );
+        assert_eq!(
+            toggle(wire::ToggleType::Checkmark, -1),
+            ("\u{2212} Option".to_string(), Some(Indicator::Unknown))
+        );
+        assert_eq!(
+            toggle(wire::ToggleType::Radio, 1),
+            ("\u{25cf} Option".to_string(), Some(Indicator::On))
+        );
+        assert_eq!(
+            toggle(wire::ToggleType::Radio, 0),
+            ("\u{25cb} Option".to_string(), Some(Indicator::Off))
+        );
+        assert_eq!(
+            toggle(wire::ToggleType::Radio, -1),
+            ("\u{2212} Option".to_string(), Some(Indicator::Unknown))
+        );
+    }
+
+    #[test]
+    fn loaded_empty_and_all_hidden_menus_show_no_items_placeholder() {
+        let make_record = |children: Vec<wire::MenuNode>| {
+            let mut rec = ItemRecord::new(
+                1,
+                "owner/path".into(),
+                ":1.1".into(),
+                ":1.1".into(),
+                None,
+                "/StatusNotifierItem".into(),
+                ":1.1/StatusNotifierItem".into(),
+            );
+            rec.props.id = Some("empty-menu".into());
+            rec.props.title = Some("Empty Tray".into());
+            rec.props.menu_path = Some("/Menu".into());
+            rec.menu_tree = Some(wire::MenuTree {
+                revision: 1,
+                root: wire::MenuNode {
+                    id: 0,
+                    children,
+                    ..Default::default()
+                },
+            });
+            rec.menu_generation = 1;
+            rec
+        };
+
+        // Successful GetLayout with no root children.
+        let rec = make_record(Vec::new());
+        let mut panels = BTreeMap::new();
+        build_menu_panels(&rec, "Empty Tray", &mut panels);
+        let root = panels.get(&menu_panel_id(1, &[])).unwrap();
+        assert_eq!(root.title, "Empty Tray");
+        assert!(
+            root.rows == vec![Row::Text("No menu items".to_string())],
+            "empty loaded root must render explicit no-items row"
+        );
+
+        // Successful GetLayout whose root children are all hidden.
+        let rec = make_record(vec![
+            wire::MenuNode {
+                id: 1,
+                label: Some("Hidden item".into()),
+                visible: false,
+                ..Default::default()
+            },
+            wire::MenuNode {
+                id: 2,
+                is_separator: true,
+                visible: false,
+                ..Default::default()
+            },
+        ]);
+        let mut panels = BTreeMap::new();
+        build_menu_panels(&rec, "Empty Tray", &mut panels);
+        let root = panels.get(&menu_panel_id(1, &[])).unwrap();
+        assert!(
+            root.rows == vec![Row::Text("No menu items".to_string())],
+            "all-hidden loaded root must render explicit no-items row"
+        );
+
+        // Existing pending and failed placeholders remain distinct.
+        let mut rec = make_record(Vec::new());
+        rec.menu_tree = None;
+        let mut panels = BTreeMap::new();
+        build_menu_panels(&rec, "Empty Tray", &mut panels);
+        assert!(
+            panels[&menu_panel_id(1, &[])].rows
+                == vec![Row::Text("Loading menu\u{2026}".to_string())]
+        );
+        rec.menu_failed = true;
+        let mut panels = BTreeMap::new();
+        build_menu_panels(&rec, "Empty Tray", &mut panels);
+        assert!(
+            panels[&menu_panel_id(1, &[])].rows == vec![Row::Text("Menu unavailable".to_string())]
         );
     }
 

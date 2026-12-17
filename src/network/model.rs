@@ -978,13 +978,13 @@ pub fn wifi_panel(input: &RenderInput<'_>) -> Panel {
         )),
         (true, None) => controls.push(disabled_item(
             "wifi-radio",
-            "Wi-Fi radio unavailable",
+            "Unavailable",
             "Wi-Fi radio state is unknown",
             "network-wireless-disabled-symbolic",
         )),
         (false, _) => controls.push(disabled_item(
             "wifi-radio",
-            "Wi-Fi unavailable",
+            "Unavailable",
             "NetworkManager is not running",
             "network-wireless-offline-symbolic",
         )),
@@ -1103,9 +1103,9 @@ pub fn mobile_panel(input: &RenderInput<'_>) -> Panel {
         (true, Some(enabled)) => controls.push(button_item(
             "mobile-radio",
             if enabled {
-                "Turn Mobile Data Off"
+                "Turn Data Off"
             } else {
-                "Turn Mobile Data On"
+                "Turn Data On"
             },
             encoded_command("set_radio", &[owner.as_bytes(), b"wwan"]).value(if enabled {
                 0
@@ -1125,13 +1125,13 @@ pub fn mobile_panel(input: &RenderInput<'_>) -> Panel {
         )),
         (true, None) => controls.push(disabled_item(
             "mobile-radio",
-            "Mobile data unavailable",
+            "Unavailable",
             "The mobile radio state is unknown",
             "network-cellular-disabled-symbolic",
         )),
         (false, _) => controls.push(disabled_item(
             "mobile-radio",
-            "Mobile data unavailable",
+            "Unavailable",
             "NetworkManager is not running",
             "network-cellular-offline-symbolic",
         )),
@@ -1257,13 +1257,13 @@ pub fn bluetooth_panel(input: &RenderInput<'_>) -> Panel {
         )),
         (true, None) => controls.push(disabled_item(
             "bt-radio",
-            "Bluetooth state unknown",
+            "Unavailable",
             "The Bluetooth adapter state is unknown",
             "bluetooth-disabled-symbolic",
         )),
         (false, _) => controls.push(disabled_item(
             "bt-radio",
-            "Bluetooth unavailable",
+            "Unavailable",
             "No usable Bluetooth adapter",
             "bluetooth-hardware-disabled-symbolic",
         )),
@@ -2399,9 +2399,17 @@ mod tests {
         };
         assert_eq!(controls[0].id, "mobile-radio");
         assert_eq!(controls[0].detail, "Unavailable");
+        assert_eq!(controls[0].text, "Unavailable");
+        assert_eq!(controls[0].tooltip, "NetworkManager is not running");
         assert!(controls[0].left == Action::None);
         assert_icon(&controls[0], "network-cellular-offline-symbolic");
         assert_eq!(panel.title, "Mobile broadband");
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "NetworkManager unavailable"))
+        );
 
         let off = NmState {
             available: true,
@@ -2410,10 +2418,7 @@ mod tests {
         };
         let panel = mobile_panel(&base_input(&off, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "Off");
-        assert_eq!(
-            item_by_id(&panel, "mobile-radio").text,
-            "Turn Mobile Data On"
-        );
+        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Turn Data On");
         assert_icon(
             item_by_id(&panel, "mobile-radio"),
             "network-cellular-disabled-symbolic",
@@ -2438,10 +2443,7 @@ mod tests {
         };
         let panel = mobile_panel(&base_input(&on, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "SIM: work");
-        assert_eq!(
-            item_by_id(&panel, "mobile-radio").text,
-            "Turn Mobile Data Off"
-        );
+        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Turn Data Off");
         assert_icon(
             item_by_id(&panel, "mobile-radio"),
             "network-cellular-connected-symbolic",
