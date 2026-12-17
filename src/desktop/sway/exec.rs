@@ -97,6 +97,11 @@ fn resize_command(id: u64, dimension: &str, pixels: u64) -> String {
 
 fn resize_step(layout: &Layout, window: &Window, height: bool, delta: i32) -> Option<String> {
     if window.fullscreen
+        || !(if height {
+            window.resize.height
+        } else {
+            window.resize.width
+        })
         || !layout.on_screen(window)
         || window.rect.width == 0
         || window.rect.height == 0
@@ -121,9 +126,6 @@ fn resize_step(layout: &Layout, window: &Window, height: bool, delta: i32) -> Op
             "width",
         )
     };
-    if span == 0 {
-        return None;
-    }
     let percent = (current * 100 + span / 2) / span;
     let next = (percent as i64 + i64::from(delta)).clamp(5, 100) as u64;
     let pixels = ((span * next + 50) / 100).max(1);
@@ -138,8 +140,18 @@ fn cycle_command(layout: &Layout, command: &Command) -> Option<String> {
         parse_id(target)?
     };
     let window = layout.window(id)?;
-    if window.floating {
+    if window.floating || !layout.on_screen(window) {
         return None;
+    }
+    // A parent can be selected silently (in particular by swaymsg) between
+    // the last snapshot and a focused-button click. Make it a focus click.
+    if layout.focused.is_none() {
+        return Some(format!("[con_id={id}] focus"));
+    }
+    if !window.resize.width {
+        return window
+            .fullscreen
+            .then(|| format!("[con_id={id}] fullscreen disable"));
     }
     let workspace = layout.workspace(window.workspace)?;
     let width = u64::from(workspace.rect.width);
@@ -151,7 +163,7 @@ fn cycle_command(layout: &Layout, command: &Command) -> Option<String> {
     if window.fullscreen {
         // Wide/fullscreen cycles back to half.
         return Some(format!(
-            "[con_id={id}] fullscreen toggle; {}",
+            "[con_id={id}] fullscreen disable; {}",
             resize_command(id, "width", half)
         ));
     }
@@ -161,8 +173,8 @@ fn cycle_command(layout: &Layout, command: &Command) -> Option<String> {
     } else if current * 100 > width * 42 {
         Some(resize_command(id, "width", third))
     } else {
-        // Wide state: resize to the full workspace width.
-        Some(resize_command(id, "width", width))
+        // A full-width resize would leave no space for sibling containers.
+        Some(format!("[con_id={id}] fullscreen enable"))
     }
 }
 
@@ -354,6 +366,10 @@ mod tests {
             floating: false,
             urgent: false,
             fullscreen: false,
+            resize: super::super::tree::ResizeAxes {
+                width: true,
+                height: true,
+            },
         }
     }
 
@@ -457,6 +473,7 @@ mod tests {
                 win(7, 20, 300, 300),
             ],
             focused: Some(1),
+            layer_fallback: None,
             marks: BTreeSet::from(["user".to_string()]),
         }
     }
@@ -547,7 +564,7 @@ mod tests {
         );
         assert_eq!(
             plan(&layout, &cmd("cycle", "3")).as_deref(),
-            Some("[con_id=3] resize set width 1000 px")
+            Some("[con_id=3] fullscreen enable")
         );
         layout.windows[1].rect.width = 750;
         assert_eq!(
@@ -562,12 +579,12 @@ mod tests {
         layout.windows[1].rect.width = 420;
         assert_eq!(
             plan(&layout, &cmd("cycle", "2")).as_deref(),
-            Some("[con_id=2] resize set width 1000 px")
+            Some("[con_id=2] fullscreen enable")
         );
         assert!(plan(&layout, &cmd("cycle", "4")).is_none());
         assert_eq!(
             plan(&layout, &cmd("cycle", "5")).as_deref(),
-            Some("[con_id=5] fullscreen toggle; [con_id=5] resize set width 500 px")
+            Some("[con_id=5] fullscreen disable; [con_id=5] resize set width 500 px")
         );
         assert!(plan(&layout, &cmd("cycle", "99")).is_none());
         assert!(plan(&layout, &cmd("cycle", "abc")).is_none());

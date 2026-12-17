@@ -2,7 +2,7 @@
 # Isolated native Sway session with private home, sockets and bus.
 app=$(realpath "${1:-target/debug/oniniri}")
 test -x "$app" || exit 1
-for cmd in sway swaymsg foot grim jq dbus-run-session python3; do
+for cmd in sway swaymsg foot grim jq wtype dbus-run-session python3; do
     command -v "$cmd" >/dev/null || { echo "Missing test dependency $cmd" >&2; exit 1; }
 done
 set -euo pipefail
@@ -66,6 +66,9 @@ while True:
 PY
 has_pointer() { swaymsg -rt get_seats | jq -e 'any(.[]; .capabilities % 2 == 1)' >/dev/null; }
 wait_for has_pointer
+wtype -s 80000 &
+has_keyboard() { swaymsg -rt get_seats | jq -e 'any(.[]; .capabilities >= 3)' >/dev/null; }
+wait_for has_keyboard
 tree() { swaymsg -rt get_tree | jq -e "$1" >/dev/null; }
 open() {
     foot -a "$1" -T "$1" sleep 90 >"$1.log" 2>&1 &
@@ -144,6 +147,22 @@ click 369 left 91
 wait_for tree "any(..|objects; .id?==$a and .rect.width==720)"
 click 240 left 350
 echo 'Window menu resized a tile in both directions'
+wait_for focus "$a"
+cycle_to() {
+    "$app" ctl cycle-width
+    wait_for tree "any(..|objects; .id?==$a and .focused and .rect.width==$1 and .fullscreen_mode==$2)"
+}
+cycle_to 480 0
+cycle_to 1440 1
+cycle_to 720 0
+echo 'Half, third, fullscreen and back to half'
+# Sway does not always publish a window event for focus parent.
+swaymsg -q 'focus parent'
+wait_for tree 'any(..|objects; .type?=="con" and .focused and (.nodes|length)>1)'
+click 240
+wait_for focus "$a"
+tree "any(..|objects; .id?==$a and .rect.width==720)"
+echo 'Clicking a child of a focused parent selected it without cycling'
 # Hotplug, then leave an inactive connector in the output list.
 swaymsg -q create_output
 wait_for tree 'any(..|objects; .name?=="HEADLESS-2")'

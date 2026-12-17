@@ -93,7 +93,7 @@ fn task_from_window(window: &Window, focused: Option<u64>) -> Task {
         app_id: truncate(&window.app_id, 256),
         workspace: window.workspace,
         actions: TaskActions {
-            cycle: tiled,
+            cycle: tiled && (window.fullscreen || window.resize.width),
             maximize: true,
             reorder: can_split,
             stack: can_split,
@@ -191,7 +191,7 @@ fn split_partner<'a>(
     if window.fullscreen {
         return Err("Fullscreen windows cannot be split");
     }
-    let Some(focused_id) = layout.focused else {
+    let Some(focused_id) = layout.presentation_focus() else {
         return Err("No focused window to split with");
     };
     if focused_id == window.id {
@@ -268,10 +268,13 @@ fn build_window_panel(
     {
         let width = window_percent(window.rect.width, workspace.rect.width);
         let height = window_percent(window.rect.height, workspace.rect.height);
-        for (label, verb, value) in [
-            ("Width", "width-step", width),
-            ("Height", "height-step", height),
+        for (label, verb, value, enabled) in [
+            ("Width", "width-step", width, window.resize.width),
+            ("Height", "height-step", height, window.resize.height),
         ] {
+            if !enabled {
+                continue;
+            }
             rows.push(Row::Slider {
                 label: label.to_string(),
                 value,
@@ -353,7 +356,7 @@ pub(super) fn build(
                     .windows
                     .iter()
                     .filter(|window| window.workspace == workspace.id && !is_hidden(window, hidden))
-                    .map(|window| task_from_window(window, layout.focused))
+                    .map(|window| task_from_window(window, layout.presentation_focus()))
                     .collect()
             })
             .unwrap_or_default();
@@ -366,7 +369,7 @@ pub(super) fn build(
         });
         screens.push(Screen {
             focused: output.focused,
-            global_focus: layout.focused,
+            global_focus: layout.presentation_focus(),
             focus_revision,
             epoch,
             name: output.name.clone(),
@@ -468,6 +471,10 @@ mod tests {
             id,
             workspace,
             title: format!("Title {id}"),
+            resize: super::super::tree::ResizeAxes {
+                width: true,
+                height: true,
+            },
             app_id: app_id.into(),
             rect,
             ..Default::default()

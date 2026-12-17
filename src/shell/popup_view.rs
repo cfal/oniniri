@@ -43,7 +43,11 @@ impl PopupSurface {
         let activation = cx.observe_window_activation(window, move |surface, window, cx| {
             let active = window.is_window_active();
             if active {
-                surface.seen_active = true;
+                // Sway can send enter and leave in one batch while mapping an
+                // on-demand layer. Only arm dismissal for sustained focus.
+                cx.on_next_frame(window, |surface, window, _| {
+                    surface.seen_active = window.is_window_active();
+                });
             } else if surface.seen_active {
                 surface.seen_active = false;
                 let window_id = window.window_handle().window_id();

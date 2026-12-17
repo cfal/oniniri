@@ -43,7 +43,7 @@ exec ~/.local/bin/oniniri
 
 Oniniri reads `SWAYSOCK` from Sway and `NIRI_SOCKET` from Niri. If both are set in a nested session, it checks the Wayland display in Niri's socket name and falls back to the desktop name for custom socket paths. If detection is ambiguous, unset the outer session's socket variable before starting the bar.
 
-On Sway, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
+On Sway, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. Clicking a focused tile cycles through half width, one third and fullscreen when the layout permits. Fullscreen covers the bar. Use Sway's default Super+F to leave fullscreen or run `oniniri ctl cycle-width` to return to half width. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
 
 ### Using the Niri strip
 
@@ -119,7 +119,7 @@ tests/nested.sh target/debug/oniniri
 tests/sway.sh target/debug/oniniri
 ```
 
-The Sway test starts a headless compositor with a private home directory and bus. It uses foot, swaymsg, dbus-run-session, jq, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
+The Sway test starts a headless compositor with a private home directory and bus. It uses foot, swaymsg, dbus-run-session, jq, wtype, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
 
 The nested Niri test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
 

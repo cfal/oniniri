@@ -30,8 +30,9 @@ const GET_TREE: u32 = 4;
 const EVENT_WORKSPACE: u32 = 0x8000_0000;
 const EVENT_OUTPUT: u32 = 0x8000_0001;
 const EVENT_WINDOW: u32 = 0x8000_0003;
+const EVENT_BINDING: u32 = 0x8000_0005;
 const EVENT_SHUTDOWN: u32 = 0x8000_0006;
-const SUBSCRIBED_EVENTS: &str = r#"["workspace","window","output","shutdown"]"#;
+const SUBSCRIBED_EVENTS: &str = r#"["workspace","window","output","binding","shutdown"]"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
@@ -277,6 +278,9 @@ fn map_event(typ: u32, payload: &[u8]) -> anyhow::Result<Change> {
                 Ok(Change::Layout)
             }
         }
+        // A binding such as focus parent or resize can change selection or
+        // geometry without a corresponding window event.
+        EVENT_BINDING => Ok(Change::Layout),
         EVENT_OUTPUT => Ok(Change::Output),
         EVENT_SHUTDOWN => Ok(Change::Shutdown),
         _ => bail!("unexpected Sway IPC event type {typ:#x}"),
@@ -421,6 +425,7 @@ mod tests {
                 "workspace".to_string(),
                 "window".to_string(),
                 "output".to_string(),
+                "binding".to_string(),
                 "shutdown".to_string()
             ]
         );
@@ -785,10 +790,10 @@ mod tests {
         let path = dir.path().join("sway.sock");
         let listener_a = UnixListener::bind(&path).unwrap();
         let identity_a = socket_identity(&path).await.unwrap();
-        drop(listener_a);
         std::fs::remove_file(&path).unwrap();
         let _listener_b = UnixListener::bind(&path).unwrap();
         let identity_b = socket_identity(&path).await.unwrap();
+        drop(listener_a);
         assert_ne!(identity_a, identity_b);
         let err = match connect_stream(&path, identity_a).await {
             Ok(_) => panic!("replaced socket must be rejected"),

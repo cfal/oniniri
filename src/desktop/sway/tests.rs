@@ -116,3 +116,64 @@ async fn focus_burst_and_reused_ids_after_disconnect() {
     .await
     .unwrap();
 }
+
+#[test]
+fn selected_parent_does_not_promote_a_leaf_and_resize_follows_split_ancestry() {
+    let rect = json!({"x":0,"y":0,"width":1000,"height":700});
+    let mut tree = json!({"type":"root","id":1,"focus":[2],"rect":rect,"nodes":[
+        {"type":"output","id":2,"name":"DP-1","rect":rect,"focus":[3],"nodes":[
+            {"type":"workspace","id":3,"layout":"splith","name":"1","rect":rect,"focus":[4],"nodes":[
+                {"type":"con","id":4,"layout":"splitv","focused":true,"rect":rect,"focus":[5],"nodes":[
+                    {"type":"con","id":5,"app_id":"editor","rect":rect},
+                    {"type":"con","id":6,"app_id":"browser","rect":rect}
+                ]},
+                {"type":"con","id":7,"app_id":"files","rect":rect}
+            ]}
+        ]}
+    ]});
+    let outputs =
+        json!([{"name":"DP-1","active":true,"focused":true,"rect":rect,"current_workspace":"1"}]);
+    let layout = Layout::parse(tree.clone(), outputs.clone()).unwrap();
+    assert_eq!(layout.workspace(3).unwrap().active_window, Some(5));
+    assert_eq!(layout.focused, None);
+    let settings = Settings {
+        panel: Some("window-7".into()),
+        ..Default::default()
+    };
+    let view = view::build(&layout, &settings, 1, 1);
+    assert_eq!(view.screens[0].global_focus, None);
+    assert!(view.screens[0].tasks.iter().all(|t| !t.focused));
+    let plan = |verb: &str, target: &str| {
+        exec::plan(
+            &layout,
+            &Command::new(Service::Desktop, verb, target).value(-5),
+        )
+    };
+    assert!(plan("split", "7").is_none() && plan("cycle", "").is_none());
+    assert_eq!(plan("cycle", "5").as_deref(), Some("[con_id=5] focus"));
+    assert!(plan("width-step", "5").is_some() && plan("height-step", "5").is_some());
+    assert!(plan("width-step", "7").is_some() && plan("height-step", "7").is_none());
+    let axes = |view: &View| {
+        view.panels["window-7"]
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                crate::model::Row::Slider { label, .. } => Some(label.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(axes(&view), ["Width"]);
+    tree["nodes"][0]["nodes"][0]["nodes"][0]["focused"] = json!(false);
+    let layer = Layout::parse(tree.clone(), outputs.clone()).unwrap();
+    assert_eq!(layer.presentation_focus(), Some(5));
+    assert_eq!(layer.focused, None);
+    assert!(exec::plan(&layer, &Command::new(Service::Desktop, "split", "7")).is_none());
+    tree["nodes"][0]["nodes"][0]["nodes"]
+        .as_array_mut()
+        .unwrap()
+        .remove(0);
+    let lone = Layout::parse(tree, outputs).unwrap();
+    assert!(axes(&view::build(&lone, &settings, 1, 2)).is_empty());
+    assert!(!lone.window(7).unwrap().resize.width);
+}

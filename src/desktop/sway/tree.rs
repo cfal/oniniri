@@ -40,6 +40,14 @@ pub(super) struct Workspace {
     pub rect: Rect,
 }
 
+/// A tile can give space to, or take it from, siblings of any ancestor
+/// on the same split axis. Tabbed and stacked parents share one rectangle.
+#[derive(Default, Debug, Clone, Copy)]
+pub(super) struct ResizeAxes {
+    pub width: bool,
+    pub height: bool,
+}
+
 #[derive(Default, Debug, Clone)]
 pub(super) struct Window {
     pub id: u64,
@@ -50,6 +58,7 @@ pub(super) struct Window {
     pub floating: bool,
     pub urgent: bool,
     pub fullscreen: bool,
+    pub resize: ResizeAxes,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -58,6 +67,9 @@ pub(super) struct Layout {
     pub workspaces: Vec<Workspace>,
     pub windows: Vec<Window>,
     pub focused: Option<u64>,
+    // An on-demand popup can temporarily take keyboard focus away from
+    // every tree node. Never use this fallback for an executable command.
+    pub layer_fallback: Option<u64>,
     pub marks: BTreeSet<String>,
 }
 
@@ -66,6 +78,7 @@ struct Node {
     id: u64,
     #[serde(rename = "type")]
     kind: String,
+    layout: Option<String>,
     name: Option<String>,
     rect: Rect,
     #[serde(default)]
@@ -116,15 +129,26 @@ impl Node {
 
     // Sway gives focus history as immediate child IDs. Follow the selected
     // branch through split, stacked and tabbed containers to a leaf.
-    fn active_leaf(&self) -> Option<u64> {
+    fn active_leaf(&self, stop_at_selected_parent: bool) -> Option<u64> {
         if self.is_window() {
             return Some(self.id);
         }
+        if stop_at_selected_parent && self.focused {
+            return None;
+        }
         let selected = *self.focus.first()?;
-        self.children().find(|c| c.id == selected)?.active_leaf()
+        self.children()
+            .find(|c| c.id == selected)?
+            .active_leaf(stop_at_selected_parent)
     }
 
-    fn append_windows(&self, layout: &mut Layout, workspace: u64, floating: bool) {
+    fn append_windows(
+        &self,
+        layout: &mut Layout,
+        workspace: u64,
+        floating: bool,
+        mut resize: ResizeAxes,
+    ) {
         let floating = floating || self.kind == "floating_con";
         if self.is_window() {
             let x11 = self.window_properties.as_ref();
@@ -153,14 +177,26 @@ impl Node {
                 floating,
                 urgent: self.urgent,
                 fullscreen: self.fullscreen_mode != 0,
+                resize: if floating {
+                    ResizeAxes {
+                        width: true,
+                        height: true,
+                    }
+                } else {
+                    resize
+                },
             });
             return;
         }
+        if self.nodes.len() > 1 {
+            resize.width |= self.layout.as_deref() == Some("splith");
+            resize.height |= self.layout.as_deref() == Some("splitv");
+        }
         for child in &self.nodes {
-            child.append_windows(layout, workspace, floating);
+            child.append_windows(layout, workspace, floating, resize);
         }
         for child in &self.floating_nodes {
-            child.append_windows(layout, workspace, true);
+            child.append_windows(layout, workspace, true, resize);
         }
     }
 }
@@ -185,7 +221,6 @@ impl Layout {
         };
         // Even a scratchpad or inactive workspace can own a mark.
         root.collect_marks(&mut layout.marks);
-        let mut active = None;
         for output in &root.nodes {
             let Some(name) = output.name.as_deref() else {
                 continue;
@@ -197,12 +232,7 @@ impl Layout {
                 let Some(workspace) = ws.name.as_ref() else {
                     continue;
                 };
-                let active_window = ws.active_leaf();
-                if layout.outputs.iter().any(|o| {
-                    o.focused && o.name == name && o.current_workspace.as_ref() == Some(workspace)
-                }) {
-                    active = active_window;
-                }
+                let active_window = ws.active_leaf(false);
                 layout.workspaces.push(Workspace {
                     id: ws.id,
                     output: name.to_owned(),
@@ -210,12 +240,23 @@ impl Layout {
                     name: workspace.clone(),
                     rect: ws.rect,
                 });
-                ws.append_windows(&mut layout, ws.id, false);
+                ws.append_windows(&mut layout, ws.id, false, ResizeAxes::default());
             }
         }
-        // A layer taking keyboard focus can temporarily remove the focused flag.
-        layout.focused = layout.focused.or(active);
+        // Focus history selects a leaf when navigating to a workspace. Only
+        // an explicitly focused leaf can anchor actions on this workspace.
+        if layout.focused.is_none() {
+            layout.layer_fallback = root.active_leaf(true).filter(|id| {
+                layout
+                    .window(*id)
+                    .is_some_and(|window| layout.on_screen(window))
+            });
+        }
         Ok(layout)
+    }
+
+    pub(super) fn presentation_focus(&self) -> Option<u64> {
+        self.focused.or(self.layer_fallback)
     }
 
     pub(super) fn window(&self, id: u64) -> Option<&Window> {
@@ -249,7 +290,7 @@ mod tests {
                 {"type":"workspace","id":4,"name":"dev","rect":rect,"focus":[5,8],"nodes":[
                     {"type":"con","id":5,"rect":rect,"layout":"tabbed","focus":[7,6],"nodes":[
                         {"type":"con","id":6,"rect":rect,"name":"Hidden tab","app_id":"editor","visible":false},
-                        {"type":"con","id":7,"rect":rect,"name":"X","window_properties":{"class":"Legacy"}}
+                        {"type":"con","id":7,"rect":rect,"focused":true,"name":"X","window_properties":{"class":"Legacy"}}
                     ]}
                 ],"floating_nodes":[{"type":"floating_con","id":8,"rect":rect,"app_id":"float","urgent":true}]},
                 {"type":"workspace","id":9,"name":"other","rect":rect,"nodes":[
