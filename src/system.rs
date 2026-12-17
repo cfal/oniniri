@@ -1463,7 +1463,7 @@ fn brightness_panel(state: &EngineState) -> Panel {
             rows.push(Row::Buttons(buttons));
             rows.push(Row::Slider {
                 label: "Brightness".to_string(),
-                value: device.percent.clamp(1, 100) as i32,
+                value: device.percent as i32,
                 min: 1,
                 max: 100,
                 command: Command::new(Service::System, "brightness", "set"),
@@ -3857,7 +3857,25 @@ mod tests {
         .await;
         assert!(view.panels.contains_key("power"));
         assert!(!view.panels.contains_key("cpu"));
+        let slider = view.panels["brightness"]
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Slider {
+                    value, min, max, ..
+                } => Some((*value, *min, *max)),
+                _ => None,
+            })
+            .expect("brightness slider");
+        assert_eq!(slider, (0, 1, 100));
 
+        // Opening the panel and refreshing must not write back a passive zero.
+        settings
+            .send(settings_with(
+                Arc::new(Config::default()),
+                Some("brightness"),
+            ))
+            .unwrap();
         // Let several brightness poll timers run.
         tokio::time::sleep(Duration::from_millis(90)).await;
         settings

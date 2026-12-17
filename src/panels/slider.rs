@@ -263,16 +263,7 @@ impl SliderModel {
         let pending_unconfirmed = self
             .pending_value
             .filter(|pending| *pending != self.last_row_value && !self.pending_expired_at(now));
-        let baseline = if pending_unconfirmed.is_some() {
-            self.last_row_value
-        } else {
-            self.display_value_at(
-                self.last_row_value,
-                self.identity.min,
-                self.identity.max,
-                now,
-            )
-        };
+        let baseline = self.last_row_value;
         let carried_echoes = if pending_unconfirmed.is_some() {
             std::mem::take(&mut self.pending_stale_echoes)
         } else {
@@ -720,6 +711,18 @@ mod tests {
         SliderModel::new(SliderIdentity::from_row("Volume", &command(), 0, 100), row)
     }
 
+    fn brightness_slider(row: i32) -> SliderModel {
+        SliderModel::new(
+            SliderIdentity::from_row(
+                "Brightness",
+                &Command::new(Service::System, "brightness", "set"),
+                1,
+                100,
+            ),
+            row,
+        )
+    }
+
     #[test]
     fn drag_writes_are_leading_throttled_and_trailing_flushed() {
         assert!(DRAG_WRITE_INTERVAL >= Duration::from_millis(40));
@@ -1161,5 +1164,58 @@ mod tests {
             model.display_value_at(40, 0, 100, release_at + Duration::from_millis(15)),
             100
         );
+    }
+
+    #[test]
+    fn raw_zero_brightness_clamps_display_and_clicking_minimum_writes_one_once() {
+        let t0 = Instant::now();
+        let mut model = brightness_slider(0);
+        assert_eq!(model.display_value_at(0, 1, 100, t0), 1);
+
+        // Passive raw zero updates clamp for display and emit no write.
+        let passive_at = t0 + Duration::from_millis(10);
+        model.sync_value_at(0, passive_at);
+        assert_eq!(model.last_row_value, 0);
+        assert_eq!(model.display_value_at(0, 1, 100, passive_at), 1);
+        assert!(!model.dragging);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.pending_value, None);
+
+        // Clicking at the clamped minimum compares against raw 0 and sends
+        // absolute 1 once; motion and release dedupe the same value.
+        let click_at = t0 + Duration::from_millis(20);
+        assert_eq!(
+            model.begin_drag_at(1, click_at),
+            SliderDragWrite::Send { value: 1 }
+        );
+        assert_eq!(
+            model.drag_to_at(1, click_at + Duration::from_millis(5)),
+            SliderDragWrite::None
+        );
+        let release = model
+            .finish_drag_at_value(1, click_at + Duration::from_millis(10))
+            .expect("active drag");
+        assert_eq!(release.value, 1);
+        assert!(!release.dispatch);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.pending_value, Some(1));
+        assert_eq!(
+            model.display_value_at(0, 1, 100, click_at + Duration::from_millis(15)),
+            1
+        );
+
+        // Confirmation clears pending; a later passive raw zero still clamps
+        // the display without producing a write.
+        let confirmed_at = click_at + Duration::from_millis(20);
+        model.sync_value_at(1, confirmed_at);
+        assert_eq!(model.pending_value, None);
+        assert_eq!(model.display_value_at(1, 1, 100, confirmed_at), 1);
+        let passive_again = confirmed_at + Duration::from_millis(5);
+        model.sync_value_at(0, passive_again);
+        assert_eq!(model.last_row_value, 0);
+        assert_eq!(model.display_value_at(0, 1, 100, passive_again), 1);
+        assert!(!model.dragging);
+        assert_eq!(model.trailing_deadline(), None);
+        assert_eq!(model.pending_value, None);
     }
 }
