@@ -9,9 +9,10 @@ pub const OVERFLOW_KEY: &str = "overflow";
 pub const BAR_FONT_PX: f32 = 14.0;
 pub const ICON_PX: f32 = 16.0;
 pub const BLUETOOTH_ICON_PX: f32 = 13.0;
+pub const POWER_ICON_PX: f32 = 13.0;
 pub const MODULE_PADDING_X: f32 = 7.0;
 pub const INDICATOR_DOT_PX: f32 = 7.0;
-pub const INDICATOR_GAP_PX: f32 = 4.0;
+pub const INDICATOR_GAP_PX: f32 = 6.0;
 /// Gap between numeric text and an inline power/brightness icon.
 pub const INLINE_ICON_GAP_PX: f32 = 4.0;
 pub const SPEED_FONT_PX: f32 = 10.0;
@@ -26,10 +27,10 @@ pub const SPEED_MODULE_WIDTH: f32 = SPEED_TEXT_WIDTH_PX + MODULE_PADDING_X * 2.0
 
 /// Icon width used by both the bar renderer and the overflow width planner.
 pub fn module_icon_width(module: &str) -> f32 {
-    if module == "bluetooth" {
-        BLUETOOTH_ICON_PX
-    } else {
-        ICON_PX
+    match module {
+        "bluetooth" => BLUETOOTH_ICON_PX,
+        "power" => POWER_ICON_PX,
+        _ => ICON_PX,
     }
 }
 
@@ -338,13 +339,15 @@ mod tests {
     }
 
     #[test]
-    fn bluetooth_icon_width_is_reduced_and_other_modules_unchanged() {
+    fn bluetooth_and_power_icon_widths_are_reduced_and_indicator_gap_is_wider() {
         assert_eq!(module_icon_width("bluetooth"), 13.0);
+        assert_eq!(module_icon_width("power"), 13.0);
         assert_eq!(module_icon_width("network"), ICON_PX);
         assert_eq!(module_icon_width("sound"), ICON_PX);
         assert_eq!(BLUETOOTH_ICON_PX, 13.0);
+        assert_eq!(POWER_ICON_PX, 13.0);
         assert_eq!(INDICATOR_DOT_PX, 7.0);
-        assert_eq!(INDICATOR_GAP_PX, 4.0);
+        assert_eq!(INDICATOR_GAP_PX, 6.0);
         assert_eq!(INLINE_ICON_GAP_PX, 4.0);
     }
 

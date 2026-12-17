@@ -190,8 +190,8 @@ wlrctl pointer click
 sleep .35
 wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 echo 'Pointer opens and dismisses the clock panel'
-# Wait for two CPU samples and the actual meter tracks below the controls.
-# Either portion of a track can be empty, even on a fully idle or busy host.
+# Locate the per-core tracks and bottom of the panel. Count both parts of
+# each track so loading, idle and fully busy cores use the same test.
 power_meters() {
     grim -s 1 -g '1390,390 410x640' -t ppm - | python3 -c '
 import sys
@@ -203,14 +203,25 @@ width = 410 * 3
 colors = (bytes.fromhex("39485c"), bytes.fromhex("63e1a2"))
 minimum = 240 if int(sys.argv[1]) >= 2 else 120
 rows = [pixels[i:i+width] for i in range(0, len(pixels), width)]
-sys.exit(0 if sum(sum(row.count(c) for c in colors) >= minimum for row in rows) >= 3 else 1)
+tracks = [y for y, row in enumerate(rows) if sum(row.count(c) for c in colors) >= minimum]
+if len(tracks) < 3:
+    sys.exit(1)
+background = bytes.fromhex("191f29")
+print(max(y for y, row in enumerate(rows) if row.count(background) > 50))
 ' "$(grep -c '^cpu[0-9]' /proc/stat)"
 }
-for page in main wifi mobile bluetooth audio power brightness; do
+for page in main network wifi mobile bluetooth audio power brightness; do
     "$app" ctl panel "$page"
     echo "Testing $page"
     wait_for popup_content
-    if [[ $page == power ]]; then wait_for power_meters; fi
+    if [[ $page == power ]]; then
+        # The first full frame must already reserve room for all the cores.
+        initial=$(power_meters)
+        sleep 1.4
+        measured=$(power_meters)
+        echo "Power panel bottom before and after sampling: $initial, $measured"
+        [[ $initial == "$measured" ]]
+    fi
     wtype -k Escape
     wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 done
@@ -241,7 +252,7 @@ open_power() {
     wlrctl pointer move 1785 15
     wlrctl pointer click
     wait_for popup_content
-    wait_for power_meters
+    wait_for power_meters >/dev/null
     wlrctl pointer move -165 195
 }
 open_power

@@ -645,6 +645,98 @@ impl Drop for ActionTaskGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ActiveMenuStep {
+    /// Stable component used for local panel keys across DBusMenu id churn.
+    key: MenuPanelKey,
+    /// Current numeric id reported by the remote DBusMenu tree.
+    id: i32,
+    /// Last nonempty label, used only to relocate a replaced submenu under the
+    /// same parent while its numeric id changes.
+    label: Option<String>,
+    /// False when the old id now belongs to a mismatched node or the ancestor
+    /// has not produced children yet; prevents using a reused id.
+    resolved: bool,
+}
+
+fn menu_node_label(node: &wire::MenuNode) -> Option<String> {
+    node.label
+        .as_deref()
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+}
+
+fn build_active_steps(
+    root: &wire::MenuNode,
+    path: &[i32],
+    previous: Option<&[ActiveMenuStep]>,
+) -> Vec<ActiveMenuStep> {
+    let previous = previous.unwrap_or(&[]);
+    let keys = menu_key_path_from(previous, path);
+    let mut steps = Vec::with_capacity(path.len());
+    for (index, (id, key)) in path.iter().copied().zip(keys).enumerate() {
+        let previous_step = previous.get(index).filter(|step| step.id == id);
+        let label = find_menu_node(root, id)
+            .and_then(menu_node_label)
+            .or_else(|| previous_step.and_then(|step| step.label.clone()));
+        steps.push(ActiveMenuStep {
+            key,
+            id,
+            label,
+            resolved: true,
+        });
+    }
+    steps
+}
+
+fn select_replacement_menu_node<'a>(
+    parent: &'a wire::MenuNode,
+    old_id: i32,
+    label: Option<&str>,
+) -> Option<&'a wire::MenuNode> {
+    let wanted = label.map(str::trim).filter(|label| !label.is_empty());
+    let mut label_match = None;
+    let mut label_matches = 0usize;
+    for child in &parent.children {
+        if !child.visible || !child.enabled || !is_submenu_node(child) {
+            continue;
+        }
+        if wanted.is_none() {
+            if child.id == old_id {
+                return Some(child);
+            }
+            continue;
+        }
+        if wanted.is_some_and(|wanted| {
+            child
+                .label
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|child_label| child_label == wanted)
+        }) {
+            label_matches += 1;
+            label_match = Some(child);
+        }
+    }
+    (label_matches == 1).then_some(label_match).flatten()
+}
+
+fn clear_submenu_state(rec: &mut ItemRecord, id: i32) {
+    rec.loaded_submenus.remove(&id);
+    rec.failed_submenus.remove(&id);
+    rec.terminal_submenus.remove(&id);
+    rec.recovery_attempts.remove(&id);
+    let seq = rec.menu_versions.remove(&id);
+    if let Some(abort) = rec.menu_aborts.remove(&id) {
+        abort.abort();
+    }
+    if seq.is_some() && rec.open_seq == seq {
+        rec.open_seq = None;
+        rec.open_abort = None;
+    }
+}
+
 struct ItemRecord {
     slot: u64,
     key: String,
@@ -661,8 +753,7 @@ struct ItemRecord {
     menu_failed: bool,
     menu_generation: u64,
     loaded_submenus: HashSet<i32>,
-    active_path: Option<Vec<i32>>,
-    preserved_submenu_titles: HashMap<i32, String>,
+    active_path: Option<Vec<ActiveMenuStep>>,
     failed_submenus: HashMap<i32, bool>,
     terminal_submenus: HashMap<i32, bool>,
     recovery_attempts: HashMap<i32, u32>,
@@ -712,7 +803,6 @@ impl ItemRecord {
             menu_generation: 0,
             loaded_submenus: HashSet::new(),
             active_path: None,
-            preserved_submenu_titles: HashMap::new(),
             failed_submenus: HashMap::new(),
             terminal_submenus: HashMap::new(),
             recovery_attempts: HashMap::new(),
@@ -1216,7 +1306,6 @@ impl Coordinator {
         rec.menu_generation = rec.menu_generation.wrapping_add(1);
         rec.loaded_submenus.clear();
         rec.active_path = None;
-        rec.preserved_submenu_titles.clear();
         rec.failed_submenus.clear();
         rec.terminal_submenus.clear();
         rec.recovery_attempts.clear();
@@ -1416,50 +1505,35 @@ impl Coordinator {
             }
             rec.menu_aborts.remove(&parent_id);
             match result {
-                Ok(tree) => {
-                    if parent_id == 0
-                        && let Some(path) = rec.active_path.clone()
-                        && let Some(old) = rec.menu_tree.as_ref()
-                    {
-                        for id in path {
-                            if let Some(node) = find_menu_node(&old.root, id)
-                                && let Some(label) = &node.label
-                                && !label.trim().is_empty()
-                            {
-                                rec.preserved_submenu_titles.insert(id, label.clone());
-                            }
+                Ok(tree) => match apply_menu_tree(
+                    &mut rec.menu_tree,
+                    &mut rec.menu_revision,
+                    &mut rec.loaded_submenus,
+                    parent_id,
+                    tree,
+                ) {
+                    MenuApply::Applied => {
+                        rec.menu_failed = false;
+                        if parent_id == 0 {
+                            rec.failed_submenus.clear();
+                        } else {
+                            rec.failed_submenus.remove(&parent_id);
+                            rec.terminal_submenus.remove(&parent_id);
+                            rec.recovery_attempts.remove(&parent_id);
                         }
+                        changed = true;
+                        applied = true;
                     }
-                    match apply_menu_tree(
-                        &mut rec.menu_tree,
-                        &mut rec.menu_revision,
-                        &mut rec.loaded_submenus,
-                        parent_id,
-                        tree,
-                    ) {
-                        MenuApply::Applied => {
-                            rec.menu_failed = false;
-                            if parent_id == 0 {
-                                rec.failed_submenus.clear();
-                            } else {
-                                rec.failed_submenus.remove(&parent_id);
-                                rec.terminal_submenus.remove(&parent_id);
-                                rec.recovery_attempts.remove(&parent_id);
-                            }
+                    MenuApply::RefreshRoot => {
+                        if parent_id != 0 {
+                            rec.terminal_submenus.insert(parent_id, false);
+                            rec.failed_submenus.insert(parent_id, false);
                             changed = true;
-                            applied = true;
                         }
-                        MenuApply::RefreshRoot => {
-                            if parent_id != 0 {
-                                rec.terminal_submenus.insert(parent_id, false);
-                                rec.failed_submenus.insert(parent_id, false);
-                                changed = true;
-                            }
-                            refresh_root = true;
-                        }
-                        MenuApply::Stale => {}
+                        refresh_root = true;
                     }
-                }
+                    MenuApply::Stale => {}
+                },
                 Err(err) => {
                     if parent_id == 0 {
                         if rec.menu_tree.is_none() {
@@ -1480,10 +1554,135 @@ impl Coordinator {
             self.schedule_menu_fetch(slot, 0, false, false);
         }
         if applied {
+            self.reconcile_active_path(slot);
+            self.cancel_orphaned_menu_fetches(slot);
             self.schedule_active_path_reloads(slot);
         }
         if changed {
             self.publish();
+        }
+    }
+
+    fn reconcile_active_path(&mut self, slot: u64) {
+        let (plan, blocked) = {
+            let Some(rec) = self.items.get(&slot) else {
+                return;
+            };
+            let Some(steps) = rec.active_path.as_ref() else {
+                return;
+            };
+            let Some(tree) = rec.menu_tree.as_ref() else {
+                return;
+            };
+            let mut parent = &tree.root;
+            let mut plan = Vec::new();
+            let mut blocked = Vec::new();
+            for (index, step) in steps.iter().enumerate() {
+                let Some(node) =
+                    select_replacement_menu_node(parent, step.id, step.label.as_deref())
+                else {
+                    if step.label.is_some()
+                        && parent.children.iter().any(|child| {
+                            child.id == step.id
+                                && child.visible
+                                && child.enabled
+                                && is_submenu_node(child)
+                                && menu_node_label(child) != step.label
+                        })
+                    {
+                        blocked.push(step.id);
+                    }
+                    break;
+                };
+                plan.push((index, node.id, menu_node_label(node)));
+                parent = node;
+                if index + 1 < steps.len() && node.children.is_empty() {
+                    break;
+                }
+            }
+            (plan, blocked)
+        };
+        let Some(rec) = self.items.get_mut(&slot) else {
+            return;
+        };
+        let mut resolution_changed = false;
+        let replacements = {
+            let Some(steps) = rec.active_path.as_mut() else {
+                return;
+            };
+            let mut replacements = Vec::new();
+            for (index, new_id, new_label) in plan {
+                let Some(step) = steps.get_mut(index) else {
+                    continue;
+                };
+                if !step.resolved {
+                    step.resolved = true;
+                    resolution_changed = true;
+                }
+                if let Some(label) = new_label {
+                    step.label = Some(label);
+                }
+                if step.id != new_id {
+                    replacements.push((step.id, new_id));
+                    step.id = new_id;
+                }
+            }
+            let blocked_ids = blocked.into_iter().collect::<HashSet<_>>();
+            for step in steps.iter_mut() {
+                if blocked_ids.contains(&step.id) && step.resolved {
+                    step.resolved = false;
+                    resolution_changed = true;
+                }
+            }
+            replacements
+        };
+        let renamed = !replacements.is_empty();
+        for (old_id, new_id) in replacements {
+            clear_submenu_state(rec, old_id);
+            clear_submenu_state(rec, new_id);
+        }
+        let unresolved = rec
+            .active_path
+            .as_ref()
+            .into_iter()
+            .flatten()
+            .filter(|step| !step.resolved)
+            .map(|step| step.id)
+            .collect::<Vec<_>>();
+        for id in unresolved {
+            clear_submenu_state(rec, id);
+        }
+        if renamed || resolution_changed {
+            rec.menu_generation = rec.menu_generation.wrapping_add(1);
+        }
+    }
+
+    fn cancel_orphaned_menu_fetches(&mut self, slot: u64) {
+        let stale = {
+            let Some(rec) = self.items.get(&slot) else {
+                return;
+            };
+            let Some(tree) = rec.menu_tree.as_ref() else {
+                return;
+            };
+            rec.menu_versions
+                .keys()
+                .copied()
+                .filter(|id| *id != 0 && find_menu_node(&tree.root, *id).is_none())
+                .collect::<Vec<_>>()
+        };
+        let Some(rec) = self.items.get_mut(&slot) else {
+            return;
+        };
+        for id in stale {
+            let seq = rec.menu_versions.remove(&id);
+            if let Some(abort) = rec.menu_aborts.remove(&id) {
+                abort.abort();
+            }
+            if seq.is_some() && rec.open_seq == seq {
+                rec.open_seq = None;
+                rec.open_abort = None;
+            }
         }
     }
 
@@ -1505,27 +1704,29 @@ impl Coordinator {
             };
             let mut current = &tree.root;
             let mut plan = ReloadPlan::None;
-            for id in path {
-                let Some(node) = current.children.iter().find(|node| node.id == *id) else {
-                    plan = ReloadPlan::Fail(*id);
-                    break;
-                };
-                if !node.visible {
-                    plan = ReloadPlan::Fail(*id);
+            for step in path {
+                let id = step.id;
+                if !step.resolved {
+                    plan = ReloadPlan::Fail(id);
                     break;
                 }
-                if is_submenu_node(node)
-                    && node.children.is_empty()
-                    && !rec.loaded_submenus.contains(id)
-                {
-                    if rec.terminal_submenus.contains_key(id) {
-                        plan = ReloadPlan::Fail(*id);
+                let Some(node) = current.children.iter().find(|node| node.id == id) else {
+                    plan = ReloadPlan::Fail(id);
+                    break;
+                };
+                if !node.visible || !is_submenu_node(node) {
+                    plan = ReloadPlan::Fail(id);
+                    break;
+                }
+                if node.children.is_empty() && !rec.loaded_submenus.contains(&id) {
+                    if rec.terminal_submenus.contains_key(&id) {
+                        plan = ReloadPlan::Fail(id);
                     } else {
-                        let attempts = rec.recovery_attempts.get(id).copied().unwrap_or(0);
+                        let attempts = rec.recovery_attempts.get(&id).copied().unwrap_or(0);
                         if attempts >= MAX_SUBMENU_RECOVERY_ATTEMPTS {
-                            plan = ReloadPlan::Fail(*id);
+                            plan = ReloadPlan::Fail(id);
                         } else {
-                            plan = ReloadPlan::Fetch(*id, attempts + 1);
+                            plan = ReloadPlan::Fetch(id, attempts + 1);
                         }
                     }
                     break;
@@ -1586,6 +1787,15 @@ impl Coordinator {
         }
         if let Some(parent) = parent {
             if revision.is_some_and(|rev| rev < menu_revision) {
+                return;
+            }
+            if parent != 0
+                && !self.items.get(&slot).is_some_and(|rec| {
+                    rec.menu_tree
+                        .as_ref()
+                        .is_some_and(|tree| find_menu_node(&tree.root, parent).is_some())
+                })
+            {
                 return;
             }
             self.schedule_menu_fetch(slot, parent, false, false);
@@ -1756,29 +1966,20 @@ impl Coordinator {
                     if let Some(rec) = self.items.get_mut(&slot) {
                         if parent_id == 0 {
                             rec.active_path = None;
-                            rec.preserved_submenu_titles.clear();
                         } else {
-                            let path = rec
-                                .menu_tree
-                                .as_ref()
-                                .and_then(|tree| find_menu_path(&tree.root, parent_id))
-                                .unwrap_or_else(|| vec![parent_id]);
-                            if let Some(tree) = &rec.menu_tree {
-                                for id in &path {
-                                    if let Some(node) = find_menu_node(&tree.root, *id)
-                                        && let Some(label) = &node.label
-                                        && !label.trim().is_empty()
-                                    {
-                                        rec.preserved_submenu_titles.insert(*id, label.clone());
-                                    }
+                            let steps = rec.menu_tree.as_ref().map(|tree| {
+                                let path = find_menu_path(&tree.root, parent_id)
+                                    .unwrap_or_else(|| vec![parent_id]);
+                                build_active_steps(&tree.root, &path, rec.active_path.as_deref())
+                            });
+                            if let Some(steps) = steps {
+                                for step in &steps {
+                                    rec.recovery_attempts.remove(&step.id);
+                                    rec.terminal_submenus.remove(&step.id);
+                                    rec.failed_submenus.remove(&step.id);
                                 }
+                                rec.active_path = Some(steps);
                             }
-                            for id in &path {
-                                rec.recovery_attempts.remove(id);
-                                rec.terminal_submenus.remove(id);
-                                rec.failed_submenus.remove(id);
-                            }
-                            rec.active_path = Some(path);
                         }
                     }
                     self.schedule_menu_fetch(slot, parent_id, true, true);
@@ -2211,17 +2412,32 @@ fn slot_from_item_id(id: &str) -> Option<u64> {
     rest.parse::<u64>().ok()
 }
 
-fn encode_path(path: &[i32]) -> String {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MenuPanelKey {
+    id: i32,
+    escaped: bool,
+}
+
+impl MenuPanelKey {
+    fn plain(id: i32) -> Self {
+        Self { id, escaped: false }
+    }
+}
+
+fn encode_panel_path(path: &[MenuPanelKey]) -> String {
     let mut out = String::new();
-    for (i, id) in path.iter().enumerate() {
-        if i > 0 {
+    for (index, key) in path.iter().enumerate() {
+        if index > 0 {
             out.push('_');
         }
-        if *id < 0 {
+        if key.escaped {
+            out.push('x');
+            out.push_str(&key.id.to_string());
+        } else if key.id < 0 {
             out.push('n');
-            out.push_str(&id.unsigned_abs().to_string());
+            out.push_str(&key.id.unsigned_abs().to_string());
         } else {
-            out.push_str(&id.to_string());
+            out.push_str(&key.id.to_string());
         }
     }
     if out.is_empty() {
@@ -2230,12 +2446,40 @@ fn encode_path(path: &[i32]) -> String {
     out
 }
 
-fn menu_panel_id(slot: u64, path: &[i32]) -> String {
+fn menu_panel_id(slot: u64, path: &[MenuPanelKey]) -> String {
     if path.is_empty() {
         format!("tray-menu-{slot}")
     } else {
-        format!("tray-menu-{slot}-{}", encode_path(path))
+        format!("tray-menu-{slot}-{}", encode_panel_path(path))
     }
+}
+
+fn menu_key_path_from(steps: &[ActiveMenuStep], numeric_path: &[i32]) -> Vec<MenuPanelKey> {
+    let mut keys = Vec::with_capacity(numeric_path.len());
+    let mut active_prefix = true;
+    for (index, id) in numeric_path.iter().copied().enumerate() {
+        if active_prefix {
+            if let Some(step) = steps.get(index) {
+                if step.resolved && step.id == id {
+                    keys.push(step.key);
+                    continue;
+                }
+                active_prefix = false;
+                keys.push(MenuPanelKey {
+                    id,
+                    escaped: !step.key.escaped && step.key.id == id,
+                });
+                continue;
+            }
+            active_prefix = false;
+        }
+        keys.push(MenuPanelKey::plain(id));
+    }
+    keys
+}
+
+fn menu_key_path(rec: &ItemRecord, numeric_path: &[i32]) -> Vec<MenuPanelKey> {
+    menu_key_path_from(rec.active_path.as_deref().unwrap_or(&[]), numeric_path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2411,12 +2655,20 @@ fn toggle_indicator(node: &wire::MenuNode) -> Option<Indicator> {
     })
 }
 
-fn back_row(rec: &ItemRecord, item_id: &str, path: &[i32]) -> Row {
-    let parent_path = &path[..path.len().saturating_sub(1)];
+fn back_row(
+    rec: &ItemRecord,
+    item_id: &str,
+    panel_key_path: &[MenuPanelKey],
+    parent_node_id: i32,
+) -> Row {
+    let parent_path = &panel_key_path[..panel_key_path.len().saturating_sub(1)];
     let parent_panel = menu_panel_id(rec.slot, parent_path);
-    let parent_node_id = parent_path.last().copied().unwrap_or(0);
     Row::Buttons(vec![Item {
-        id: format!("tray-{}-back-{}", rec.slot, encode_path(path)),
+        id: format!(
+            "tray-{}-back-{}",
+            rec.slot,
+            encode_panel_path(panel_key_path)
+        ),
         text: "\u{2190} Back".to_string(),
         left: Action::Open(
             parent_panel,
@@ -2455,11 +2707,12 @@ fn render_menu_rows(
         any = true;
         let mut path = parent_path.to_vec();
         path.push(node.id);
+        let key_path = menu_key_path(rec, &path);
         let submenu = is_submenu_node(node);
         let action = if !node.enabled {
             Action::None
         } else if submenu {
-            let child_panel = menu_panel_id(rec.slot, &path);
+            let child_panel = menu_panel_id(rec.slot, &key_path);
             Action::Open(
                 child_panel,
                 stamp_menu_command(
@@ -2474,7 +2727,7 @@ fn render_menu_rows(
             ))
         };
         out.push(Row::Buttons(vec![Item {
-            id: format!("tray-{}-m-{}", rec.slot, encode_path(&path)),
+            id: format!("tray-{}-m-{}", rec.slot, encode_panel_path(&key_path)),
             text: render_label(node),
             indicator: toggle_indicator(node),
             left: action,
@@ -2495,8 +2748,9 @@ fn walk_menu_node(
     }
     let mut path = parent_path.to_vec();
     path.push(node.id);
+    let key_path = menu_key_path(rec, &path);
     if is_submenu_node(node) {
-        let pid = menu_panel_id(rec.slot, &path);
+        let pid = menu_panel_id(rec.slot, &key_path);
         let mut rows = if let Some(timed_out) = rec.failed_submenus.get(&node.id) {
             vec![Row::Text(
                 if *timed_out {
@@ -2516,7 +2770,15 @@ fn walk_menu_node(
             }
             rows
         };
-        rows.insert(0, back_row(rec, item_id, &path));
+        rows.insert(
+            0,
+            back_row(
+                rec,
+                item_id,
+                &key_path,
+                parent_path.last().copied().unwrap_or(0),
+            ),
+        );
         let title = node
             .label
             .clone()
@@ -2571,21 +2833,23 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
     for child in &tree.root.children {
         walk_menu_node(rec, &item_id, child, &[], panels);
     }
-    if let Some(path) = &rec.active_path {
-        for i in 0..path.len() {
-            let prefix = &path[..=i];
-            let pid = menu_panel_id(rec.slot, prefix);
-            let failure = path[..=i]
+    if let Some(steps) = &rec.active_path {
+        let mut key_prefix = Vec::new();
+        for (i, step) in steps.iter().enumerate() {
+            key_prefix.push(step.key);
+            let pid = menu_panel_id(rec.slot, &key_prefix);
+            let failure = steps[..=i]
                 .iter()
-                .find_map(|id| rec.failed_submenus.get(id).copied());
+                .find_map(|step| rec.failed_submenus.get(&step.id).copied());
+            let parent_node_id = if i == 0 { 0 } else { steps[i - 1].id };
             if let Some(timed_out) = failure {
                 let title = panels
                     .get(&pid)
                     .map(|panel| panel.title.clone())
-                    .or_else(|| rec.preserved_submenu_titles.get(&path[i]).cloned())
+                    .or_else(|| step.label.clone())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Menu".to_string());
-                let mut rows = vec![back_row(rec, &item_id, prefix)];
+                let mut rows = vec![back_row(rec, &item_id, &key_prefix, parent_node_id)];
                 rows.push(Row::Text(
                     if timed_out {
                         "Submenu timed out"
@@ -2607,11 +2871,9 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
             if panels.contains_key(&pid) {
                 continue;
             }
-            let id = path[i];
-            let title = rec
-                .preserved_submenu_titles
-                .get(&id)
-                .cloned()
+            let title = step
+                .label
+                .clone()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(|| "Menu".to_string());
             panels.insert(
@@ -2620,7 +2882,7 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
                     title,
                     radio: None,
                     rows: vec![
-                        back_row(rec, &item_id, prefix),
+                        back_row(rec, &item_id, &key_prefix, parent_node_id),
                         Row::Text("Loading menu\u{2026}".to_string()),
                     ],
                 },
@@ -4475,6 +4737,7 @@ mod tests {
         sustained_input_scenario().await;
         blueman_visibility_scenario().await;
         nm_applet_menu_scenario().await;
+        nm_applet_id_churn_scenario().await;
         network_applet_identity_scenario().await;
         nm_applet_failed_root_recovery_scenario().await;
     }
@@ -6073,7 +6336,12 @@ mod tests {
         rec.props.menu_path = Some("/MenuBar".into());
         rec.menu_tree = Some(root_tree.clone());
         rec.menu_revision = 1;
-        rec.active_path = Some(vec![3]);
+        rec.active_path = Some(vec![ActiveMenuStep {
+            key: MenuPanelKey::plain(3),
+            id: 3,
+            label: Some("More".into()),
+            resolved: true,
+        }]);
         coord.items.insert(1, rec);
         coord.by_key.insert("key".into(), 1);
 
@@ -6896,6 +7164,235 @@ mod tests {
         harness.shutdown().await;
     }
 
+    #[derive(Clone, Default)]
+    struct FakeChurnMenuState {
+        revision: u32,
+        network_id: i32,
+        available_id: i32,
+        vpn_id: i32,
+        unrelated_id: i32,
+        unrelated_action_id: i32,
+        entries: Vec<(i32, String)>,
+        omit_available: bool,
+        ambiguous_available: bool,
+        lazy_available: bool,
+        loaded: HashSet<i32>,
+    }
+
+    #[derive(Clone)]
+    struct FakeChurnMenu {
+        state: Arc<Mutex<FakeChurnMenuState>>,
+        calls: Arc<Mutex<FakeCalls>>,
+    }
+
+    fn churn_available_children(state: &FakeChurnMenuState) -> Vec<OwnedValue> {
+        state
+            .entries
+            .iter()
+            .map(|(id, label)| menu_child(*id, label, true, &[]))
+            .collect()
+    }
+
+    fn churn_networks_children(state: &FakeChurnMenuState) -> Vec<OwnedValue> {
+        let mut children = Vec::new();
+        if !state.omit_available {
+            let include_children =
+                !state.lazy_available || state.loaded.contains(&state.available_id);
+            let available_children = if include_children {
+                churn_available_children(state)
+            } else {
+                Vec::new()
+            };
+            children.push(make_entry(
+                state.available_id,
+                &[
+                    ("label", ov_str("Available networks")),
+                    ("enabled", ov_bool(true)),
+                    ("children-display", ov_str("submenu")),
+                ],
+                available_children,
+            ));
+        }
+        if state.ambiguous_available {
+            let duplicate_id = state.available_id.saturating_add(500_000);
+            children.push(make_entry(
+                duplicate_id,
+                &[
+                    ("label", ov_str("Available networks")),
+                    ("enabled", ov_bool(true)),
+                    ("children-display", ov_str("submenu")),
+                ],
+                vec![menu_child(
+                    duplicate_id.saturating_add(1),
+                    "Duplicate action",
+                    true,
+                    &[],
+                )],
+            ));
+        }
+        if state.unrelated_id != 0 {
+            let action_id = if state.unrelated_action_id != 0 {
+                state.unrelated_action_id
+            } else {
+                state.unrelated_id.saturating_add(500_000)
+            };
+            children.push(make_entry(
+                state.unrelated_id,
+                &[
+                    ("label", ov_str("Reserved networks")),
+                    ("enabled", ov_bool(true)),
+                    ("children-display", ov_str("submenu")),
+                ],
+                vec![menu_child(action_id, "Reserved action", true, &[])],
+            ));
+        }
+        children
+    }
+
+    fn churn_networks_node(state: &FakeChurnMenuState) -> OwnedValue {
+        make_entry(
+            state.network_id,
+            &[
+                ("label", ov_str("Networks")),
+                ("enabled", ov_bool(true)),
+                ("children-display", ov_str("submenu")),
+            ],
+            churn_networks_children(state),
+        )
+    }
+
+    fn churn_root_entries(state: &FakeChurnMenuState) -> Vec<OwnedValue> {
+        vec![
+            churn_networks_node(state),
+            make_entry(
+                state.vpn_id,
+                &[
+                    ("label", ov_str("VPN Connections")),
+                    ("enabled", ov_bool(true)),
+                    ("children-display", ov_str("submenu")),
+                ],
+                Vec::new(),
+            ),
+        ]
+    }
+
+    #[zbus::interface(name = "com.canonical.dbusmenu")]
+    impl FakeChurnMenu {
+        #[zbus(property)]
+        fn version(&self) -> u32 {
+            3
+        }
+
+        #[zbus(property)]
+        fn text_direction(&self) -> String {
+            "ltr".to_string()
+        }
+
+        #[zbus(property)]
+        fn status(&self) -> String {
+            "normal".to_string()
+        }
+
+        async fn about_to_show(&self, id: i32) -> bool {
+            self.calls.lock().unwrap().about_to_show.push(id);
+            self.state.lock().unwrap().loaded.insert(id);
+            false
+        }
+
+        async fn get_layout(
+            &self,
+            parent_id: i32,
+            _recursion_depth: i32,
+            _property_names: Vec<String>,
+        ) -> (u32, LayoutEntry) {
+            self.calls
+                .lock()
+                .unwrap()
+                .get_layout_parents
+                .push(parent_id);
+            let state = self.state.lock().unwrap().clone();
+            if parent_id == 0 {
+                return (
+                    state.revision,
+                    (0, HashMap::new(), churn_root_entries(&state)),
+                );
+            }
+            if parent_id == state.network_id {
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("Networks"));
+                props.insert("enabled".to_string(), ov_bool(true));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                return (
+                    state.revision,
+                    (state.network_id, props, churn_networks_children(&state)),
+                );
+            }
+            if parent_id == state.available_id {
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("Available networks"));
+                props.insert("enabled".to_string(), ov_bool(true));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                let children = if !state.lazy_available || state.loaded.contains(&parent_id) {
+                    churn_available_children(&state)
+                } else {
+                    Vec::new()
+                };
+                return (state.revision, (parent_id, props, children));
+            }
+            if state.ambiguous_available && parent_id == state.available_id.saturating_add(500_000)
+            {
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("Available networks"));
+                props.insert("enabled".to_string(), ov_bool(true));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                return (
+                    state.revision,
+                    (
+                        parent_id,
+                        props,
+                        vec![menu_child(
+                            parent_id.saturating_add(1),
+                            "Duplicate action",
+                            true,
+                            &[],
+                        )],
+                    ),
+                );
+            }
+            if state.unrelated_id != 0 && parent_id == state.unrelated_id {
+                let action_id = if state.unrelated_action_id != 0 {
+                    state.unrelated_action_id
+                } else {
+                    state.unrelated_id.saturating_add(500_000)
+                };
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("Reserved networks"));
+                props.insert("enabled".to_string(), ov_bool(true));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                return (
+                    state.revision,
+                    (
+                        parent_id,
+                        props,
+                        vec![menu_child(action_id, "Reserved action", true, &[])],
+                    ),
+                );
+            }
+            if parent_id == state.vpn_id {
+                let mut props = HashMap::new();
+                props.insert("label".to_string(), ov_str("VPN Connections"));
+                props.insert("enabled".to_string(), ov_bool(true));
+                props.insert("children-display".to_string(), ov_str("submenu"));
+                return (state.revision, (parent_id, props, Vec::new()));
+            }
+            (state.revision, (parent_id, HashMap::new(), Vec::new()))
+        }
+
+        async fn event(&self, id: i32, event_id: String, _data: OwnedValue, _timestamp: u32) {
+            self.calls.lock().unwrap().events.push((id, event_id));
+        }
+    }
+
     async fn nm_applet_menu_scenario() {
         let mut harness = Harness::start();
         let calls = Arc::new(Mutex::new(FakeCalls::default()));
@@ -7109,6 +7606,524 @@ mod tests {
             before, after,
             "tray menu must not poll or refresh endlessly"
         );
+        harness.shutdown().await;
+        let _ = fake;
+    }
+
+    async fn nm_applet_id_churn_scenario() {
+        let mut harness = Harness::start();
+        let calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let menu_state = Arc::new(Mutex::new(FakeChurnMenuState {
+            revision: 1,
+            network_id: 100,
+            available_id: 8413,
+            vpn_id: 8424,
+            entries: vec![
+                (9001, "HomeNet".to_string()),
+                (9002, "CafeNet".to_string()),
+                (9003, "GuestNet".to_string()),
+            ],
+            ..Default::default()
+        }));
+        let item_path = "/org/ayatana/NotificationItem/nm_churn";
+        let menu_path = "/org/ayatana/NotificationItem/nm_churn/Menu";
+        let sni_state = Arc::new(Mutex::new(FakeSniState {
+            id: "nm-applet".to_string(),
+            title: "nm-applet".to_string(),
+            icon_name: "network-wireless".to_string(),
+            item_is_menu: false,
+            menu: Some(menu_path.to_string()),
+            pixmap: Vec::new(),
+            tooltip: (String::new(), String::new()),
+            property_delay_ms: 0,
+            scroll_delay_ms: 0,
+            activate_delay_ms: 0,
+            fail_get_all: false,
+        }));
+        let fake = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(
+                item_path,
+                FakeSni {
+                    state: sni_state,
+                    calls: calls.clone(),
+                    hang_activate: false,
+                },
+            )
+            .unwrap()
+            .serve_at(
+                menu_path,
+                FakeChurnMenu {
+                    state: menu_state.clone(),
+                    calls: calls.clone(),
+                },
+            )
+            .unwrap()
+            .name("org.example.nm_churn")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_item(&fake, item_path).await;
+        let view = harness
+            .wait_view(|v| tray_items(v).iter().any(|i| i.text == "nm-applet"))
+            .await;
+        let item = tray_items(&view)
+            .into_iter()
+            .find(|i| i.text == "nm-applet")
+            .unwrap();
+        let (root_panel, open_root_cmd) = match &item.right {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("nm-applet right click must open the local menu"),
+        };
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&root_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(|row| {
+                        matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("Networks")))
+                    })
+                })
+            })
+            .await;
+        assert!(view.panels[&root_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("VPN Connections")))
+        }));
+        let root_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 0)
+            .count();
+        harness.send(open_root_cmd).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 0)
+                    .count()
+                    > root_layouts_before
+            },
+            "nm-applet root refresh",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let view = harness.updates_rx.borrow().clone();
+        let networks_button = find_button_contains(&view.panels[&root_panel].rows, "Networks");
+        let (networks_panel, open_networks_cmd) = match &networks_button.left {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("Networks must open a submenu panel"),
+        };
+        assert_eq!(networks_panel, format!("{root_panel}-100"));
+        harness.send(open_networks_cmd).await;
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&networks_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(|row| {
+                        matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("Available networks")))
+                    })
+                })
+            })
+            .await;
+        let available_button =
+            find_button_contains(&view.panels[&networks_panel].rows, "Available networks");
+        let (active_panel, open_available_cmd) = match &available_button.left {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("Available networks must open a submenu panel"),
+        };
+        assert_eq!(active_panel, format!("{root_panel}-100_8413"));
+        harness.send(open_available_cmd.clone()).await;
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&active_panel).is_some_and(|panel| {
+                    ["HomeNet", "CafeNet", "GuestNet"].iter().all(|label| {
+                        panel.rows.iter().any(|row| {
+                            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == *label))
+                        })
+                    })
+                })
+            })
+            .await;
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        let old_home_click =
+            send_command_from(find_button(&view.panels[&active_panel].rows, "HomeNet"));
+        let old_back = match &find_button_contains(&view.panels[&active_panel].rows, "Back").left {
+            Action::Open(panel, cmd) => {
+                assert_eq!(panel, &networks_panel);
+                assert_eq!(cmd.verb, "menu-open");
+                assert_eq!(cmd.value, 100);
+                cmd.clone()
+            }
+            _ => panic!("Back must open the parent panel"),
+        };
+
+        // Whole-tree numeric id churn with lazy reload, plus an unrelated
+        // sibling reusing both the old submenu id and an old leaf id.
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 2;
+            state.network_id = 200;
+            state.available_id = 8460;
+            state.vpn_id = 8470;
+            state.unrelated_id = 8413;
+            state.unrelated_action_id = 9001;
+            state.entries = vec![(9101, "Office".to_string()), (9102, "GuestNew".to_string())];
+            state.lazy_available = true;
+        }
+        let emitter = SignalEmitter::new(&fake, menu_path).unwrap();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(2u32, 0i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&active_panel).is_some_and(|panel| {
+                    ["Office", "GuestNew"].iter().all(|label| {
+                        panel.rows.iter().any(|row| {
+                            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == *label))
+                        })
+                    })
+                })
+            })
+            .await;
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(!view.panels[&active_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "HomeNet"))
+        }));
+        let reserved =
+            find_button_contains(&view.panels[&networks_panel].rows, "Reserved networks");
+        let reserved_panel = match &reserved.left {
+            Action::Open(panel, _) => panel.clone(),
+            _ => panic!("Reserved networks must open its own panel"),
+        };
+        assert_ne!(reserved_panel, active_panel);
+        assert_eq!(reserved_panel, format!("{root_panel}-100_x8413"));
+        assert!(view.panels.contains_key(&reserved_panel));
+
+        harness.send(old_home_click).await;
+        harness.send(open_available_cmd).await;
+        harness.send(old_back).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(
+            calls.lock().unwrap().events.is_empty(),
+            "stale pre-churn actions were dispatched or retargeted"
+        );
+        let view = harness.updates_rx.borrow().clone();
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(view.panels[&active_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Office"))
+        }));
+        let office_click =
+            send_command_from(find_button(&view.panels[&active_panel].rows, "Office"));
+        harness.send(office_click).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .events
+                    .contains(&(9101, "clicked".to_string()))
+            },
+            "new action after first churn",
+        )
+        .await;
+
+        // Second replacement must keep the same panel key and reject the
+        // previous generation even though its leaf id is reused below.
+        let view = harness.updates_rx.borrow().clone();
+        let old_office_click =
+            send_command_from(find_button(&view.panels[&active_panel].rows, "Office"));
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 3;
+            state.network_id = 300;
+            state.available_id = 8461;
+            state.vpn_id = 8480;
+            state.unrelated_id = 8413;
+            state.unrelated_action_id = 9101;
+            state.entries = vec![(9201, "Lab".to_string()), (9202, "Campus".to_string())];
+            state.lazy_available = true;
+        }
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(3u32, 0i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&active_panel).is_some_and(|panel| {
+                    ["Lab", "Campus"].iter().all(|label| {
+                        panel.rows.iter().any(|row| {
+                            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == *label))
+                        })
+                    })
+                })
+            })
+            .await;
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(view.panels.contains_key(&reserved_panel));
+        harness.send(old_office_click).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|(id, _)| *id == 9101)
+                .count(),
+            1,
+            "stale action from the previous generation was retargeted"
+        );
+        let lab_click = send_command_from(find_button(&view.panels[&active_panel].rows, "Lab"));
+        harness.send(lab_click).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .events
+                    .contains(&(9201, "clicked".to_string()))
+            },
+            "new action after second churn",
+        )
+        .await;
+
+        // An unrelated root revision must not invalidate actions in the
+        // still-open submenu.
+        let view = harness.updates_rx.borrow().clone();
+        let campus_click =
+            send_command_from(find_button(&view.panels[&active_panel].rows, "Campus"));
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 4;
+            state.vpn_id = 8481;
+            state.lazy_available = false;
+        }
+        let root_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 0)
+            .count();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(4u32, 0i32))
+            .await
+            .unwrap();
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 0)
+                    .count()
+                    > root_layouts_before
+            },
+            "unrelated root refresh",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        harness.send(campus_click).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .events
+                    .contains(&(9202, "clicked".to_string()))
+            },
+            "unchanged active action after unrelated update",
+        )
+        .await;
+
+        // Brief partial rebuild: the submenu disappears, then reappears as an
+        // ambiguous pair before resolving to a unique renumbered submenu.
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 5;
+            state.omit_available = true;
+            state.unrelated_id = 0;
+            state.unrelated_action_id = 0;
+        }
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(5u32, 0i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&active_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(
+                        |row| matches!(row, Row::Text(text) if text.contains("Menu unavailable")),
+                    )
+                })
+            })
+            .await;
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(
+            !view.panels[&active_panel]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text.contains("Loading")))
+        );
+
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 6;
+            state.omit_available = false;
+            state.ambiguous_available = true;
+            state.available_id = 8475;
+            state.entries = vec![(9401, "ShouldNotAppear".to_string())];
+        }
+        let root_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 0)
+            .count();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(6u32, 0i32))
+            .await
+            .unwrap();
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 0)
+                    .count()
+                    > root_layouts_before
+            },
+            "ambiguous root refresh",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let view = harness.updates_rx.borrow().clone();
+        assert!(
+            view.panels[&active_panel]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text.contains("Menu unavailable"))),
+            "ambiguous label match must not retarget the open panel"
+        );
+        assert!(!view.panels[&active_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("ShouldNotAppear")))
+        }));
+
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 7;
+            state.vpn_id = 8499;
+            state.entries = vec![(9402, "StillHidden".to_string())];
+        }
+        let root_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 0)
+            .count();
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(7u32, 0i32))
+            .await
+            .unwrap();
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 0)
+                    .count()
+                    > root_layouts_before
+            },
+            "unrelated ambiguous root refresh",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let view = harness.updates_rx.borrow().clone();
+        assert!(
+            view.panels[&active_panel]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text.contains("Menu unavailable")))
+        );
+        assert!(!view.panels[&active_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("StillHidden")))
+        }));
+
+        {
+            let mut state = menu_state.lock().unwrap();
+            state.revision = 8;
+            state.network_id = 400;
+            state.available_id = 8480;
+            state.vpn_id = 8500;
+            state.ambiguous_available = false;
+            state.lazy_available = true;
+            state.entries = vec![(9301, "FinalNet".to_string())];
+        }
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(8u32, 0i32))
+            .await
+            .unwrap();
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&active_panel).is_some_and(|panel| {
+                    panel.rows.iter().any(|row| {
+                        matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "FinalNet"))
+                    })
+                })
+            })
+            .await;
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(
+            !view.panels[&active_panel]
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text.contains("unavailable")))
+        );
+
+        // Back keeps the stable parent key while its command targets the
+        // current numeric parent id.
+        let back = find_button_contains(&view.panels[&active_panel].rows, "Back");
+        let back_cmd = match &back.left {
+            Action::Open(panel, cmd) => {
+                assert_eq!(panel, &networks_panel);
+                assert_eq!(cmd.verb, "menu-open");
+                assert_eq!(cmd.value, 400);
+                cmd.clone()
+            }
+            _ => panic!("Back must open the parent panel"),
+        };
+        harness.send(back_cmd).await;
+        let view = harness
+            .wait_view(|v| {
+                !v.panels.contains_key(&active_panel)
+                    && v.panels.get(&networks_panel).is_some_and(|panel| {
+                        panel.rows.iter().any(|row| {
+                            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text.contains("Available networks")))
+                        })
+                    })
+            })
+            .await;
+        let available_after =
+            find_button_contains(&view.panels[&networks_panel].rows, "Available networks");
+        match &available_after.left {
+            Action::Open(panel, cmd) => {
+                assert_eq!(panel, &format!("{root_panel}-100_8480"));
+                assert_eq!(cmd.verb, "menu-open");
+                assert_eq!(cmd.value, 8480);
+            }
+            _ => panic!("Available networks must open a submenu panel"),
+        }
         harness.shutdown().await;
         let _ = fake;
     }

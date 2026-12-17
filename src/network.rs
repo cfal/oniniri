@@ -35,7 +35,7 @@ const PROFILE_RETRY_START: Duration = Duration::from_millis(500);
 const PROFILE_RETRY_MAX: Duration = Duration::from_secs(30);
 const DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum PanelScope {
     Wifi,
     Mobile,
@@ -52,6 +52,10 @@ impl PanelScope {
             Self::None => None,
         }
     }
+}
+
+fn is_network_panel_name(name: &str) -> bool {
+    matches!(name, "network" | "wifi" | "mobile")
 }
 
 #[derive(Clone, Copy)]
@@ -100,8 +104,7 @@ impl SettingsTarget {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Demand {
     network_module: bool,
-    wifi_panel: bool,
-    mobile_panel: bool,
+    network_panel: bool,
     bluetooth_panel: bool,
     main_panel: bool,
     nm: bool,
@@ -118,18 +121,16 @@ impl Demand {
         let bluetooth_module = has("bluetooth");
         let speed_module = has("speed");
         let panel = settings.panel.as_deref();
-        let wifi_panel = panel == Some("wifi");
-        let mobile_panel = panel == Some("mobile");
+        let network_panel = panel.is_some_and(is_network_panel_name);
         let bluetooth_panel = panel == Some("bluetooth");
         let main_panel = panel == Some(model::QUICK_SETTINGS_PANEL);
         Self {
             network_module,
-            wifi_panel,
-            mobile_panel,
+            network_panel,
             bluetooth_panel,
             main_panel,
-            nm: network_module || wifi_panel || mobile_panel || main_panel,
-            mm: network_module || mobile_panel || main_panel,
+            nm: network_module || network_panel || main_panel,
+            mm: network_module || network_panel || main_panel,
             bt: bluetooth_module || bluetooth_panel || main_panel,
             speed: speed_module,
         }
@@ -144,17 +145,17 @@ impl Demand {
     }
 
     fn needs_profiles(self) -> bool {
-        self.wifi_panel || self.mobile_panel || self.main_panel
+        self.network_panel || self.main_panel
     }
 
     fn nm_options(self, fetch_profiles: bool) -> dbus::NmFetchOptions {
         let full = self.main_panel;
         dbus::NmFetchOptions {
-            devices: self.network_module || self.wifi_panel || self.mobile_panel || full,
-            active_wifi: self.network_module || self.wifi_panel || full,
-            wifi_list: self.wifi_panel || full,
+            devices: self.network_module || self.network_panel || full,
+            active_wifi: self.network_module || self.network_panel || full,
+            wifi_list: self.network_panel || full,
             profiles: fetch_profiles,
-            active_connections: self.network_module || self.wifi_panel || self.mobile_panel || full,
+            active_connections: self.network_module || self.network_panel || full,
         }
     }
 }
@@ -382,7 +383,7 @@ struct Engine {
     panel: Option<String>,
     panel_epoch: u64,
     next_request_id: u64,
-    active_request: Option<(PanelScope, u64)>,
+    active_requests: BTreeMap<PanelScope, u64>,
     profiles: ProfileCache,
 }
 
@@ -401,7 +402,7 @@ impl Engine {
             panel: settings.panel,
             panel_epoch: settings.panel_epoch,
             next_request_id: 0,
-            active_request: None,
+            active_requests: BTreeMap::new(),
             profiles: ProfileCache::default(),
         }
     }
@@ -421,10 +422,30 @@ impl Engine {
     }
 
     fn panel_open(&self, panel: PanelScope) -> bool {
-        match panel.key() {
-            Some(key) => self.panel.as_deref() == Some(key),
-            None => false,
+        match panel {
+            PanelScope::Wifi | PanelScope::Mobile => {
+                self.panel.as_deref().is_some_and(is_network_panel_name)
+            }
+            PanelScope::Bluetooth => self.panel.as_deref() == Some("bluetooth"),
+            PanelScope::None => false,
         }
+    }
+
+    fn set_active_request(&mut self, panel: PanelScope, request_id: u64) {
+        self.active_requests.insert(panel, request_id);
+    }
+
+    fn request_is_current(&self, panel: PanelScope, request_id: u64) -> bool {
+        self.active_requests.get(&panel).copied() == Some(request_id)
+    }
+
+    fn clear_active_request(&mut self, panel: PanelScope) {
+        self.active_requests.remove(&panel);
+    }
+
+    fn clear_network_requests(&mut self) {
+        self.active_requests.remove(&PanelScope::Wifi);
+        self.active_requests.remove(&PanelScope::Mobile);
     }
 
     fn owner(&self, scope: Scope) -> Option<&str> {
@@ -455,29 +476,20 @@ impl Engine {
                 self.pending_wifi = None;
                 self.notices.remove("wifi");
                 self.notices.remove("mobile");
-                if matches!(
-                    self.active_request,
-                    Some((PanelScope::Wifi | PanelScope::Mobile, _))
-                ) {
-                    self.active_request = None;
-                }
+                self.clear_network_requests();
                 self.invalidate_profiles();
             }
             Scope::ModemManager => {
                 self.mm_owner = owner;
                 self.mm = MmState::default();
                 self.notices.remove("mobile");
-                if matches!(self.active_request, Some((PanelScope::Mobile, _))) {
-                    self.active_request = None;
-                }
+                self.clear_active_request(PanelScope::Mobile);
             }
             Scope::Bluetooth => {
                 self.bt_owner = owner;
                 self.bt = BtState::default();
                 self.notices.remove("bluetooth");
-                if matches!(self.active_request, Some((PanelScope::Bluetooth, _))) {
-                    self.active_request = None;
-                }
+                self.clear_active_request(PanelScope::Bluetooth);
             }
         }
         true
@@ -536,9 +548,9 @@ impl Engine {
             // and errors, including results still in flight.
             self.notices.clear();
             self.pending_wifi = None;
-            self.active_request = None;
+            self.active_requests.clear();
         }
-        if self.panel.as_deref() != Some("wifi") {
+        if !self.panel.as_deref().is_some_and(is_network_panel_name) {
             self.pending_wifi = None;
         }
         speed_changed
@@ -564,12 +576,7 @@ impl Engine {
             Scope::NetworkManager => {
                 self.nm = NmState::default();
                 self.pending_wifi = None;
-                if matches!(
-                    self.active_request,
-                    Some((PanelScope::Wifi | PanelScope::Mobile, _))
-                ) {
-                    self.active_request = None;
-                }
+                self.clear_network_requests();
                 self.invalidate_profiles();
             }
             Scope::ModemManager => self.mm = MmState::default(),
@@ -586,7 +593,7 @@ impl Engine {
         self.bt_owner = None;
         self.pending_wifi = None;
         self.notices.clear();
-        self.active_request = None;
+        self.active_requests.clear();
         self.invalidate_profiles();
     }
 
@@ -594,7 +601,7 @@ impl Engine {
         self.speed.reset();
         self.pending_wifi = None;
         self.notices.clear();
-        self.active_request = None;
+        self.active_requests.clear();
     }
 
     fn panel_for_active(&self, path: &str) -> PanelScope {
@@ -624,9 +631,7 @@ impl Engine {
         {
             self.notices.insert(key, message.to_string());
         }
-        if matches!(self.active_request, Some((active_panel, _)) if active_panel == panel) {
-            self.active_request = None;
-        }
+        self.clear_active_request(panel);
     }
 
     fn translate_command(&mut self, mut cmd: Command) -> Option<Action> {
@@ -634,9 +639,7 @@ impl Engine {
             "cancel_password" => {
                 self.pending_wifi = None;
                 self.notices.remove("wifi");
-                if matches!(self.active_request, Some((PanelScope::Wifi, _))) {
-                    self.active_request = None;
-                }
+                self.clear_active_request(PanelScope::Wifi);
                 return None;
             }
             "set_radio" => {
@@ -949,7 +952,7 @@ impl Engine {
         };
         self.next_request_id = self.next_request_id.wrapping_add(1);
         let request_id = self.next_request_id;
-        self.active_request = Some((panel, request_id));
+        self.set_active_request(panel, request_id);
         Some(Action {
             panel,
             panel_epoch: self.panel_epoch,
@@ -965,7 +968,7 @@ impl Engine {
             .as_ref()
             .is_none_or(|binding| self.owner(binding.scope) == Some(binding.owner.as_str()));
         let epoch_current = done.panel_epoch == self.panel_epoch;
-        let request_current = self.active_request == Some((done.panel, done.request_id));
+        let request_current = self.request_is_current(done.panel, done.request_id);
         let open = self.panel_open(done.panel);
         let ui_current = owner_current && epoch_current && request_current && open;
         match done.outcome {
@@ -1809,7 +1812,7 @@ pub async fn run(mut ctx: Context) {
                             Ok(()) => {
                                 if let Some(key) = panel.key()
                                     && engine.panel_epoch == panel_epoch
-                                    && engine.active_request == Some((panel, request_id))
+                                    && engine.request_is_current(panel, request_id)
                                 {
                                     engine.notices.remove(key);
                                 }
@@ -2289,15 +2292,16 @@ mod tests {
         let view = updates_rx.borrow().clone();
         let keys: Vec<&str> = view.items.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["bluetooth", "network", "speed"]);
-        assert!(view.panels.contains_key("wifi"));
-        assert!(view.panels.contains_key("mobile"));
+        assert!(view.panels.contains_key("network"));
+        assert!(!view.panels.contains_key("wifi"));
+        assert!(!view.panels.contains_key("mobile"));
         assert!(view.panels.contains_key("bluetooth"));
         drop(settings_tx);
     }
 
     #[test]
     fn command_translation_validates_targets_and_prompts() {
-        let mut engine = engine_with_owners(Some("wifi"), 1);
+        let mut engine = engine_with_owners(Some("network"), 1);
         engine.nm.wifi_networks = vec![ap("/org/freedesktop/NetworkManager/AccessPoint/1", "Home")];
         // Invalid radio target ignored.
         assert!(
@@ -2322,6 +2326,9 @@ mod tests {
             .translate_command(radio_command(":1.10", "wifi").value(0))
             .unwrap();
         assert_eq!(action.panel(), PanelScope::Wifi);
+        assert!(engine.panel_open(PanelScope::Wifi));
+        assert!(engine.panel_open(PanelScope::Mobile));
+        assert!(!engine.panel_open(PanelScope::Bluetooth));
         assert_eq!(action.panel_epoch, 1);
         assert_eq!(
             action.binding.as_ref().map(|b| b.owner.as_str()),
@@ -2425,7 +2432,7 @@ mod tests {
 
     #[test]
     fn panel_epoch_and_join_ids_ignore_obsolete_prompts_and_notices() {
-        let mut engine = engine_with_owners(Some("wifi"), 1);
+        let mut engine = engine_with_owners(Some("network"), 1);
         let ap1 = "/org/freedesktop/NetworkManager/AccessPoint/1";
         let ap2 = "/org/freedesktop/NetworkManager/AccessPoint/2";
         engine.nm.wifi_networks = vec![ap(ap1, "Home"), ap(ap2, "Cafe")];
@@ -2451,7 +2458,7 @@ mod tests {
         // Close and reopen the panel: a new epoch discards the old prompt.
         engine.update_settings(settings_epoch(None, 2));
         assert!(engine.pending_wifi.is_none());
-        engine.update_settings(settings_epoch(Some("wifi"), 3));
+        engine.update_settings(settings_epoch(Some("network"), 3));
         // A delayed result from the first epoch must not restore prompt or notice.
         engine.apply_action_done(ActionDone {
             panel: PanelScope::Wifi,
@@ -2559,7 +2566,7 @@ mod tests {
 
     #[test]
     fn closing_or_switching_panels_discards_prompt_and_notice() {
-        let mut engine = engine_with_owners(Some("wifi"), 1);
+        let mut engine = engine_with_owners(Some("network"), 1);
         let pending_prompt = pending("/org/freedesktop/NetworkManager/AccessPoint/1", "Home");
         engine.pending_wifi = Some(pending_prompt.clone());
         engine.notices.insert("wifi", "Bad password".into());
@@ -2567,10 +2574,10 @@ mod tests {
         assert!(engine.pending_wifi.is_none());
         assert!(engine.notices.is_empty());
 
-        engine.update_settings(settings_epoch(Some("wifi"), 3));
+        engine.update_settings(settings_epoch(Some("network"), 3));
         engine.pending_wifi = Some(pending_prompt);
         engine.notices.insert("wifi", "Bad password".into());
-        engine.update_settings(settings_epoch(Some("mobile"), 4));
+        engine.update_settings(settings_epoch(Some("bluetooth"), 4));
         assert!(engine.pending_wifi.is_none());
         assert!(engine.notices.is_empty());
 
@@ -2591,7 +2598,10 @@ mod tests {
 
     #[test]
     fn translation_limits_and_panel_inference() {
-        let mut engine = engine_with_owners(Some("mobile"), 0);
+        let mut engine = engine_with_owners(Some("network"), 0);
+        assert!(engine.panel_open(PanelScope::Wifi));
+        assert!(engine.panel_open(PanelScope::Mobile));
+        assert!(!engine.panel_open(PanelScope::Bluetooth));
         assert!(engine.translate_command(command("wifi_join", "")).is_none());
         assert!(
             engine
@@ -2640,6 +2650,16 @@ mod tests {
             .unwrap();
         assert_eq!(vpn.panel(), PanelScope::Wifi);
 
+        let wifi_settings = engine
+            .translate_command(command("open_settings", "wifi"))
+            .unwrap();
+        assert_eq!(wifi_settings.panel(), PanelScope::Wifi);
+        assert!(wifi_settings.binding.is_none());
+        let mobile_settings = engine
+            .translate_command(command("open_settings", "mobile"))
+            .unwrap();
+        assert_eq!(mobile_settings.panel(), PanelScope::Mobile);
+        assert!(mobile_settings.binding.is_none());
         let open = engine
             .translate_command(command("open_settings", "pair"))
             .unwrap();
@@ -2654,7 +2674,7 @@ mod tests {
 
     #[test]
     fn owner_change_invalidates_profiles_and_rejects_stale_actions() {
-        let mut engine = engine_with_owners(Some("mobile"), 1);
+        let mut engine = engine_with_owners(Some("network"), 1);
         let path = "/org/freedesktop/NetworkManager/Settings/7";
         engine.nm.saved_profiles = vec![profile(path, "SIM", "uuid-old", ProfileKind::Gsm)];
         let old_action = engine
@@ -2706,7 +2726,7 @@ mod tests {
 
         // Even if a delayed result still matches the old request slot, its old
         // owner binding is rejected and cannot create a notice.
-        engine.active_request = Some((old_panel, old_request));
+        engine.set_active_request(old_panel, old_request);
         engine.notices.clear();
         engine.apply_action_done(ActionDone {
             panel: old_panel,
@@ -2743,17 +2763,25 @@ mod tests {
         // Bar item reads only the active AP and never rescans saved profiles.
         assert!(!options.wifi_list && !options.profiles);
 
-        let wifi = Demand::from_settings(&settings_with_right(&[], Some("wifi"), 0));
-        assert!(wifi.nm && !wifi.mm && !wifi.bt);
-        assert!(wifi.needs_profiles());
-        let options = wifi.nm_options(wifi.needs_profiles());
-        assert!(options.wifi_list && options.profiles && options.active_wifi);
-
-        let mobile = Demand::from_settings(&settings_with_right(&[], Some("mobile"), 0));
-        assert!(mobile.nm && mobile.mm && !mobile.bt);
-        let options = mobile.nm_options(mobile.needs_profiles());
-        assert!(options.profiles && options.active_connections);
-        assert!(!options.wifi_list && !options.active_wifi);
+        let network = Demand::from_settings(&settings_with_right(&[], Some("network"), 0));
+        assert!(network.nm && network.mm && !network.bt);
+        assert!(network.network_panel && !network.main_panel);
+        assert!(network.needs_profiles());
+        let options = network.nm_options(network.needs_profiles());
+        assert!(
+            options.devices
+                && options.wifi_list
+                && options.profiles
+                && options.active_wifi
+                && options.active_connections
+        );
+        // Legacy panel names resolve to the same combined panel demand.
+        for legacy in ["wifi", "mobile"] {
+            assert_eq!(
+                Demand::from_settings(&settings_with_right(&[], Some(legacy), 0)),
+                network
+            );
+        }
 
         let bluetooth_panel =
             Demand::from_settings(&settings_with_right(&[], Some("bluetooth"), 0));
@@ -2769,8 +2797,8 @@ mod tests {
 
     #[test]
     fn saved_profile_cache_avoids_repeated_rescans() {
-        let mut engine = engine_with_owners(Some("wifi"), 0);
-        let wifi_demand = Demand::from_settings(&settings_epoch(Some("wifi"), 0));
+        let mut engine = engine_with_owners(Some("network"), 0);
+        let wifi_demand = Demand::from_settings(&settings_epoch(Some("network"), 0));
         let mut profile_list_calls = 0;
         // Several AP signal refreshes reuse the cached catalog.
         for _ in 0..5 {
@@ -2852,13 +2880,13 @@ mod tests {
     fn rendered_profile_tokens_reject_replacement_before_translate() {
         let path = "/org/freedesktop/NetworkManager/Settings/7";
         let active_path = "/org/freedesktop/NetworkManager/ActiveConnection/9";
-        let mut engine = engine_with_owners(Some("mobile"), 1);
+        let mut engine = engine_with_owners(Some("network"), 1);
         engine.nm.available = true;
         engine.nm.wwan_enabled = Some(true);
         engine.nm.saved_profiles = vec![profile(path, "SIM", "uuid-old", ProfileKind::Gsm)];
 
         // Command rendered from a view bound to the old owner.
-        let old_command = panel_commands(&engine.render(), "mobile")
+        let old_command = panel_commands(&engine.render(), "network")
             .into_iter()
             .find(|command| command.verb == "profile_activate")
             .expect("rendered activate command");
@@ -2871,7 +2899,7 @@ mod tests {
         assert!(engine.translate_command(old_command).is_none());
 
         // Same owner reuses the path for a different profile UUID.
-        let current_command = panel_commands(&engine.render(), "mobile")
+        let current_command = panel_commands(&engine.render(), "network")
             .into_iter()
             .find(|command| command.verb == "profile_activate")
             .expect("current activate command");
@@ -2879,7 +2907,7 @@ mod tests {
         assert!(engine.translate_command(current_command).is_none());
 
         // A command rendered from the new snapshot translates normally.
-        let fresh_command = panel_commands(&engine.render(), "mobile")
+        let fresh_command = panel_commands(&engine.render(), "network")
             .into_iter()
             .find(|command| command.verb == "profile_activate")
             .expect("fresh activate command");
@@ -2900,13 +2928,13 @@ mod tests {
             vpn: false,
             devices: vec![],
         }];
-        let old_deactivate = panel_commands(&engine.render(), "mobile")
+        let old_deactivate = panel_commands(&engine.render(), "network")
             .into_iter()
             .find(|command| command.verb == "profile_deactivate")
             .expect("rendered deactivate command");
         engine.nm.active_connections[0].uuid = "uuid-new".into();
         assert!(engine.translate_command(old_deactivate).is_none());
-        let fresh_deactivate = panel_commands(&engine.render(), "mobile")
+        let fresh_deactivate = panel_commands(&engine.render(), "network")
             .into_iter()
             .find(|command| command.verb == "profile_deactivate")
             .expect("fresh deactivate command");
@@ -2919,7 +2947,7 @@ mod tests {
 
     #[test]
     fn failed_profile_fetch_is_not_cached_and_requests_retry() {
-        let mut engine = engine_with_owners(Some("wifi"), 0);
+        let mut engine = engine_with_owners(Some("network"), 0);
         let epoch = engine.profiles_epoch();
         let state = || NmState {
             available: true,
@@ -2971,21 +2999,25 @@ mod tests {
 
     #[test]
     fn disabled_panel_rules_and_resume_reset_state() {
-        let mut engine = engine_with_owners(Some("wifi"), 0);
+        let mut engine = engine_with_owners(Some("network"), 0);
         engine.pending_wifi = Some(pending(
             "/org/freedesktop/NetworkManager/AccessPoint/1",
             "Home",
         ));
         engine.notices.insert("wifi", "Error".into());
-        engine.active_request = Some((PanelScope::Wifi, 1));
+        engine.set_active_request(PanelScope::Wifi, 1);
         engine.resume();
         assert!(engine.pending_wifi.is_none());
         assert!(engine.notices.is_empty());
-        assert!(engine.active_request.is_none());
-        // View still exposes all owned panels and modules.
+        assert!(engine.active_requests.is_empty());
+        // View publishes the combined network panel and no legacy panels.
         let view = engine.render();
         assert_eq!(view.items.len(), 3);
-        assert_eq!(view.panels.len(), 3);
+        assert_eq!(view.panels.len(), 2);
+        assert!(view.panels.contains_key("network"));
+        assert!(view.panels.contains_key("bluetooth"));
+        assert!(!view.panels.contains_key("wifi"));
+        assert!(!view.panels.contains_key("mobile"));
     }
 
     #[test]
@@ -3023,6 +3055,184 @@ mod tests {
     }
 
     #[test]
+    fn combined_panel_password_prompt_isolated_from_mobile_actions_and_errors() {
+        let mut engine = engine_with_owners(Some("network"), 1);
+        let path = "/org/freedesktop/NetworkManager/AccessPoint/1";
+        engine.nm.available = true;
+        engine.nm.wireless_enabled = Some(true);
+        engine.nm.wwan_enabled = Some(true);
+        engine.nm.wifi_networks = vec![ap(path, "Home")];
+
+        let join = engine
+            .translate_command(join_command(":1.10", path, "Home", true, "wpa-psk"))
+            .unwrap();
+        assert_eq!(join.panel(), PanelScope::Wifi);
+        let join_epoch = join.panel_epoch;
+        let join_request = join.request_id;
+        let join_binding = join.binding.clone();
+        let expected = pending(path, "Home");
+        let refresh = engine.apply_action_done(ActionDone {
+            panel: PanelScope::Wifi,
+            panel_epoch: join_epoch,
+            request_id: join_request,
+            binding: join_binding.clone(),
+            outcome: Outcome::NeedsPassword {
+                pending: expected.clone(),
+            },
+        });
+        assert!(refresh.is_empty());
+        assert_eq!(engine.pending_wifi.as_ref(), Some(&expected));
+
+        // A mobile action is a distinct scope: it does not displace the live
+        // Wi-Fi prompt or its in-flight request.
+        let mobile = engine
+            .translate_command(radio_command(":1.10", "wwan").value(0))
+            .unwrap();
+        assert_eq!(mobile.panel(), PanelScope::Mobile);
+        let mobile_epoch = mobile.panel_epoch;
+        let mobile_request = mobile.request_id;
+        let mobile_binding = mobile.binding.clone();
+        assert!(engine.request_is_current(PanelScope::Wifi, join_request));
+        assert!(engine.request_is_current(PanelScope::Mobile, mobile_request));
+        engine.apply_action_done(ActionDone {
+            panel: PanelScope::Mobile,
+            panel_epoch: mobile_epoch,
+            request_id: mobile_request,
+            binding: mobile_binding.clone(),
+            outcome: Outcome::Ok {
+                refresh: vec![Scope::NetworkManager],
+                clear_pending: false,
+            },
+        });
+        assert_eq!(engine.pending_wifi.as_ref(), Some(&expected));
+
+        let view = engine.render();
+        let panel = view.panels.get("network").expect("combined network panel");
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
+        let mut submit = panel
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Password { label, submit } => {
+                    assert_eq!(label, "Password for Home");
+                    Some(submit.clone())
+                }
+                _ => None,
+            })
+            .expect("password prompt in combined panel");
+        let cancel = panel
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                Row::Buttons(items) => items
+                    .iter()
+                    .find(|item| item.id == "wifi-password-cancel")
+                    .map(|item| item.left.clone()),
+                _ => None,
+            })
+            .expect("password cancel in combined panel");
+        let ModelAction::Send(cancel_command) = cancel else {
+            panic!("cancel must send a command");
+        };
+        assert_eq!(cancel_command.verb, "cancel_password");
+
+        // Errors stay separate per action scope and both remain visible.
+        engine.apply_action_done(ActionDone {
+            panel: PanelScope::Wifi,
+            panel_epoch: join_epoch,
+            request_id: join_request,
+            binding: join_binding,
+            outcome: Outcome::Err {
+                message: "Wi-Fi error".into(),
+                restore_pending: None,
+                refresh: Vec::new(),
+            },
+        });
+        engine.apply_action_done(ActionDone {
+            panel: PanelScope::Mobile,
+            panel_epoch: mobile_epoch,
+            request_id: mobile_request,
+            binding: mobile_binding,
+            outcome: Outcome::Err {
+                message: "Mobile error".into(),
+                restore_pending: None,
+                refresh: Vec::new(),
+            },
+        });
+        assert_eq!(
+            engine.notices.get("wifi").map(String::as_str),
+            Some("Wi-Fi error")
+        );
+        assert_eq!(
+            engine.notices.get("mobile").map(String::as_str),
+            Some("Mobile error")
+        );
+        let view = engine.render();
+        let panel = view.panels.get("network").expect("combined network panel");
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "Wi-Fi error"))
+        );
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "Mobile error"))
+        );
+
+        // Submitting the rendered password command carries the secret and is
+        // accepted on the combined panel; success clears only the Wi-Fi notice.
+        submit.input = "hunter2".into();
+        let password = engine.translate_command(submit).unwrap();
+        assert_eq!(password.panel(), PanelScope::Wifi);
+        let password_epoch = password.panel_epoch;
+        let password_request = password.request_id;
+        let password_binding = password.binding.clone();
+        assert!(engine.pending_wifi.is_none());
+        match password.kind {
+            ActionKind::WifiPassword {
+                pending: carried,
+                secret,
+            } => {
+                assert_eq!(carried, expected);
+                assert_eq!(secret, "hunter2");
+            }
+            _ => panic!("expected password action"),
+        }
+        engine.apply_action_done(ActionDone {
+            panel: PanelScope::Wifi,
+            panel_epoch: password_epoch,
+            request_id: password_request,
+            binding: password_binding,
+            outcome: Outcome::Ok {
+                refresh: vec![Scope::NetworkManager],
+                clear_pending: true,
+            },
+        });
+        assert!(engine.pending_wifi.is_none());
+        assert!(!engine.notices.contains_key("wifi"));
+        assert_eq!(
+            engine.notices.get("mobile").map(String::as_str),
+            Some("Mobile error")
+        );
+
+        // Cancel from the combined panel clears the prompt and Wi-Fi notice
+        // without touching mobile state.
+        engine.pending_wifi = Some(expected);
+        engine.notices.insert("wifi", "Bad password".into());
+        assert!(engine.translate_command(cancel_command).is_none());
+        assert!(engine.pending_wifi.is_none());
+        assert!(!engine.notices.contains_key("wifi"));
+        assert_eq!(
+            engine.notices.get("mobile").map(String::as_str),
+            Some("Mobile error")
+        );
+    }
+
+    #[test]
     fn model_actions_are_send_and_view_is_stable() {
         fn assert_send<T: Send>() {}
         assert_send::<Engine>();
@@ -3051,8 +3261,8 @@ mod tests {
 
     #[test]
     fn profile_backoff_gates_profiles_while_other_refreshes_continue() {
-        let mut engine = engine_with_owners(Some("wifi"), 0);
-        let demand = Demand::from_settings(&settings_epoch(Some("wifi"), 0));
+        let mut engine = engine_with_owners(Some("network"), 0);
+        let demand = Demand::from_settings(&settings_epoch(Some("network"), 0));
         let mut gate = ProfileRetryGate::new();
         let t0 = Instant::now();
         assert!(profiles_due(&engine, demand, &gate, t0));
@@ -3173,8 +3383,9 @@ mod tests {
             .unwrap();
         let owner = old.unique_name().unwrap().to_string();
 
-        // Panel-only demand: no bar modules, only the open Wi-Fi panel.
-        let (settings_tx, settings_rx) = watch::channel(settings_with_right(&[], Some("wifi"), 1));
+        // Panel-only demand: no bar modules, only the open combined network panel.
+        let (settings_tx, settings_rx) =
+            watch::channel(settings_with_right(&[], Some("network"), 1));
         let (updates_tx, mut updates_rx) =
             watch::channel(std::sync::Arc::new(crate::model::View::default()));
         let (commands_tx, commands_rx) = mpsc::channel(8);
@@ -3191,8 +3402,19 @@ mod tests {
                 let ready = updates_rx
                     .borrow()
                     .panels
-                    .get("wifi")
-                    .is_some_and(|panel| panel.radio == Some(true));
+                    .get("network")
+                    .is_some_and(|panel| {
+                        panel
+                            .rows
+                            .iter()
+                            .find_map(|row| match row {
+                                Row::Buttons(items) => {
+                                    items.iter().find(|item| item.id == "wifi-radio")
+                                }
+                                _ => None,
+                            })
+                            .is_some_and(|item| item.indicator == Some(crate::model::Indicator::On))
+                    });
                 if ready {
                     break;
                 }
@@ -3200,7 +3422,7 @@ mod tests {
             }
         })
         .await
-        .expect("initial Wi-Fi panel snapshot");
+        .expect("initial combined network panel snapshot");
 
         let radio = |value: i32| {
             Command::new(

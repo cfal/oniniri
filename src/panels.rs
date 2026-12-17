@@ -211,7 +211,7 @@ fn buttons_row_height_for_items(items: &[Item]) -> f32 {
     }
 }
 
-fn cpu_grid_height(cells: &[(usize, u32)]) -> f32 {
+fn cpu_grid_height(cells: &[(usize, Option<u32>)]) -> f32 {
     if cells.is_empty() {
         return TEXT_LINE_HEIGHT;
     }
@@ -228,6 +228,7 @@ fn row_natural_height(row: &Row) -> f32 {
             wrapped_line_count(text, CONTENT_WIDTH, TITLE_FONT_SIZE) as f32 * HEADING_LINE_HEIGHT
         }
         Row::Buttons(items) => buttons_row_height_for_items(items),
+        Row::NetworkLink { .. } => TILE_HEIGHT,
         Row::CpuGrid(cells) => cpu_grid_height(cells),
         Row::Slider { .. } => SLIDER_HEIGHT,
         Row::Password { .. } => PASSWORD_HEIGHT,
@@ -469,6 +470,10 @@ pub(crate) fn panel_button_layout_signature(panel: &Panel) -> u64 {
             Row::Separator => 5u8.hash(&mut state),
             Row::Calendar => 6u8.hash(&mut state),
             Row::CpuGrid(_) => 7u8.hash(&mut state),
+            Row::NetworkLink { button, .. } => {
+                8u8.hash(&mut state);
+                item_semantic_hash(button).hash(&mut state);
+            }
         }
     }
     state.finish()
@@ -715,10 +720,9 @@ fn indicator_element(indicator: Indicator) -> AnyElement {
     status_marker_element(indicator_marker(indicator))
 }
 
-/// Radio panel controls carry dashboard detail on their first button; keep
-/// those subpanel controls compact rather than duplicating the state there.
+/// Bluetooth already lists its connected devices below the toggle.
 fn item_shows_detail(item: &Item) -> bool {
-    !item.detail.is_empty() && !item.id.ends_with("-radio")
+    !item.detail.is_empty() && item.id != "bt-radio"
 }
 
 pub(crate) fn clipped_bounds_contains(
@@ -1981,7 +1985,7 @@ impl Popup {
         item: &Item,
         presentation: ButtonPresentation,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let ButtonPresentation {
             span,
             tall,
@@ -2223,7 +2227,7 @@ impl Popup {
             }
             content
         };
-        button.child(content).into_any_element()
+        button.child(content)
     }
 
     fn render_slider(&self, row_ix: usize, row: &Row, cx: &mut Context<Self>) -> AnyElement {
@@ -2473,7 +2477,7 @@ impl Popup {
             .into_any_element()
     }
 
-    fn render_cpu_grid(&self, row_ix: usize, cells: &[(usize, u32)]) -> AnyElement {
+    fn render_cpu_grid(&self, row_ix: usize, cells: &[(usize, Option<u32>)]) -> AnyElement {
         if cells.is_empty() {
             return div()
                 .id(("panel-cpu-empty", row_ix))
@@ -2495,26 +2499,28 @@ impl Popup {
             .gap(px(CPU_GRID_GAP))
             .w_full();
         for &(core, usage) in cells {
-            let percent = usage.min(100);
-            let fraction = percent as f32 / 100.0;
+            let percent = usage.map(|value| value.min(100));
+            let label = percent.map_or_else(|| "Loading…".to_owned(), |n| format!("{n}%"));
             let bar = div()
                 .h(px(6.))
                 .w_full()
                 .rounded(px(3.))
                 .bg(rgb(TRACK))
                 .overflow_hidden()
-                .child(
-                    div()
-                        .h(px(6.))
-                        .w(relative(fraction))
-                        .rounded(px(3.))
-                        .bg(rgb(ACCENT)),
-                );
+                .when_some(percent, |track, n| {
+                    track.child(
+                        div()
+                            .h(px(6.))
+                            .w(relative(n as f32 / 100.0))
+                            .rounded(px(3.))
+                            .bg(rgb(ACCENT)),
+                    )
+                });
             grid = grid.child(
                 div()
                     .id(format!("panel-cpu-core-{row_ix}-{core}"))
                     .role(Role::ListItem)
-                    .aria_label(format!("Core {core}: {percent}%"))
+                    .aria_label(format!("Core {core}: {label}"))
                     .flex()
                     .flex_col()
                     .justify_center()
@@ -2551,7 +2557,7 @@ impl Popup {
                                     .line_height(px(16.))
                                     .font_weight(gpui::FontWeight::BOLD)
                                     .text_color(rgb(TEXT))
-                                    .child(format!("{percent}%")),
+                                    .child(label),
                             ),
                     )
                     .child(bar),
@@ -3031,6 +3037,39 @@ impl Render for Popup {
                         ));
                     }
                     children.push(row_el.into_any_element());
+                }
+                Row::NetworkLink {
+                    button,
+                    wifi,
+                    mobile,
+                } => {
+                    let identity = button_identity(self.buttons_generation, button);
+                    let mut tile = self.render_button(
+                        button,
+                        ButtonPresentation {
+                            span: ButtonSpan::Full,
+                            tall: true,
+                            inline_detail: false,
+                            vertical: false,
+                            identity,
+                            occurrence: 0,
+                            hover_enabled,
+                        },
+                        cx,
+                    );
+                    for (label, state) in [("Wi-Fi", *wifi), ("Mobile", *mobile)] {
+                        tile = tile.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .gap(px(5.))
+                                .text_size(px(12.))
+                                .child(label)
+                                .child(indicator_element(state)),
+                        );
+                    }
+                    children.push(tile.into_any_element());
                 }
                 Row::CpuGrid(cells) => {
                     children.push(self.render_cpu_grid(ix, cells));
@@ -3874,13 +3913,21 @@ mod tests {
             rows: vec![Row::CpuGrid(Vec::new())],
         };
         assert_eq!(cpu_grid_height(&[]), TEXT_LINE_HEIGHT);
-        let cells = vec![(0, 12), (1, 34), (2, 56), (3, 78)];
+        let cells = vec![(0, Some(12)), (1, Some(34)), (2, Some(56)), (3, Some(78))];
         let grid = Panel {
             title: "Power".into(),
             radio: None,
             rows: vec![Row::CpuGrid(cells.clone())],
         };
         let expected = 2.0 * CPU_CARD_HEIGHT + CPU_GRID_GAP;
+        let loading = Panel {
+            title: "Power".into(),
+            rows: vec![Row::CpuGrid(
+                cells.iter().map(|(id, _)| (*id, None)).collect(),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(natural_height(&loading), natural_height(&grid));
         assert_eq!(cpu_grid_height(&cells), expected);
         let natural = natural_height(&grid);
         assert_eq!(
@@ -3905,12 +3952,17 @@ mod tests {
                 Row::Buttons(vec![profile.clone()]),
                 Row::Separator,
                 Row::Buttons(vec![session.clone()]),
-                Row::CpuGrid(vec![(0, 10), (1, 20)]),
+                Row::CpuGrid(vec![(0, Some(10)), (1, Some(20))]),
             ],
         };
         let signature = panel_button_layout_signature(&panel);
 
-        panel.rows[4] = Row::CpuGrid(vec![(0, 95), (1, 80), (2, 5), (3, 30)]);
+        panel.rows[4] = Row::CpuGrid(vec![
+            (0, Some(95)),
+            (1, Some(80)),
+            (2, Some(5)),
+            (3, Some(30)),
+        ]);
         panel.rows[0] = Row::Text("24% Discharging".into());
         if let Row::Buttons(items) = &mut panel.rows[1] {
             items[0].detail = "Active".into();
@@ -3937,7 +3989,7 @@ mod tests {
                 Row::Buttons(vec![profile]),
                 Row::Separator,
                 Row::Buttons(vec![session]),
-                Row::CpuGrid(vec![(0, 10), (1, 20)]),
+                Row::CpuGrid(vec![(0, Some(10)), (1, Some(20))]),
             ],
         };
         let baseline_signature = panel_button_layout_signature(&baseline);
@@ -3964,10 +4016,10 @@ mod tests {
         let mut radio = item("wifi-radio", "Turn Wi-Fi Off", Action::Close);
         radio.detail = "Home \u{b7} 80%".into();
         radio.tooltip = "Disable Wi-Fi".into();
-        assert!(!item_shows_detail(&radio));
+        assert!(item_shows_detail(&radio));
         assert_eq!(
             accessible_description(&radio).as_deref(),
-            Some("Disable Wi-Fi")
+            Some("Home \u{b7} 80%. Disable Wi-Fi")
         );
         let mut button = item("plain", "Plain", Action::Close);
         button.detail = "Detail".into();

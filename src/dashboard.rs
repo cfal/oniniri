@@ -4,27 +4,24 @@ use chrono::Local;
 use crate::model::{Action, Icon, Indicator, Item, Panel, Row, Snapshot};
 
 /// Destinations shown from Quick Settings, in display order.
-pub const PAGES: [(&str, &str); 7] = [
-    ("wifi", "Wi-Fi"),
+pub const PAGES: [(&str, &str); 6] = [
+    ("network", "Network"),
     ("bluetooth", "Bluetooth"),
-    ("mobile", "Mobile data"),
     ("audio", "Sound"),
     ("power", "Power"),
     ("calendar", "Calendar"),
     ("brightness", "Brightness"),
 ];
 
-const GRID_ROWS: [[(&str, &str); 2]; 3] = [
-    [("wifi", "Wi-Fi"), ("bluetooth", "Bluetooth")],
-    [("mobile", "Mobile data"), ("audio", "Sound")],
+const GRID_ROWS: [[(&str, &str); 2]; 2] = [
+    [("bluetooth", "Bluetooth"), ("audio", "Sound")],
     [("power", "Power"), ("calendar", "Calendar")],
 ];
 
 fn page_icon(key: &str) -> Icon {
     let name = match key {
-        "wifi" => "network-wireless-symbolic",
+        "network" => "network-wireless-symbolic",
         "bluetooth" => "bluetooth-active-symbolic",
-        "mobile" => "network-cellular-signal-excellent-symbolic",
         "audio" => "audio-volume-high-symbolic",
         "brightness" => "display-brightness-symbolic",
         "power" => "battery-symbolic",
@@ -54,6 +51,51 @@ fn item_detail(snapshot: &Snapshot, key: &str) -> Option<String> {
         .map(|item| item.detail.trim())
         .filter(|detail| !detail.is_empty())
         .map(str::to_string)
+}
+
+/// Network has a single action, but each radio can be enabled independently.
+/// Use the named controls rather than inferring either state from the active link.
+fn network_link(snapshot: &Snapshot) -> Row {
+    let panel = snapshot.panel("network");
+    let state = |id: &str| {
+        panel
+            .and_then(|p| {
+                p.rows.iter().find_map(|row| {
+                    let Row::Buttons(items) = row else {
+                        return None;
+                    };
+                    items
+                        .iter()
+                        .find(|item| item.id == id)
+                        .and_then(|item| item.indicator)
+                })
+            })
+            .unwrap_or(Indicator::Unknown)
+    };
+    let wifi = state("wifi-radio");
+    let mobile = state("mobile-radio");
+    let detail = item_detail(snapshot, "network").unwrap_or_else(|| "Unavailable".into());
+    let icon = module_item(snapshot, "network")
+        .and_then(|item| item.icon.clone())
+        .unwrap_or_else(|| page_icon("network"));
+    let button = Item {
+        id: "link-network".into(),
+        text: "Network".into(),
+        tooltip: format!(
+            "Wi-Fi {} · Mobile data {}",
+            indicator_label(wifi),
+            indicator_label(mobile)
+        ),
+        detail,
+        icon: Some(icon),
+        left: Action::Panel("network".into()),
+        ..Default::default()
+    };
+    Row::NetworkLink {
+        button: Box::new(button),
+        wifi,
+        mobile,
+    }
 }
 
 fn radio_indicator(snapshot: &Snapshot, key: &str) -> Indicator {
@@ -127,7 +169,7 @@ fn radio_link(snapshot: &Snapshot, key: &str, name: &str) -> Item {
 }
 
 fn link(snapshot: &Snapshot, key: &str, name: &str) -> Item {
-    if matches!(key, "wifi" | "bluetooth" | "mobile") {
+    if key == "bluetooth" {
         return radio_link(snapshot, key, name);
     }
     let detail = non_radio_detail(snapshot, key);
@@ -234,16 +276,14 @@ fn brightness_notices(snapshot: &Snapshot) -> Vec<String> {
 }
 
 pub fn build(snapshot: &Snapshot) -> Panel {
-    let mut rows: Vec<Row> = GRID_ROWS
-        .iter()
-        .map(|pair| {
-            Row::Buttons(
-                pair.iter()
-                    .map(|(key, name)| link(snapshot, key, name))
-                    .collect(),
-            )
-        })
-        .collect();
+    let mut rows = vec![network_link(snapshot)];
+    rows.extend(GRID_ROWS.iter().map(|pair| {
+        Row::Buttons(
+            pair.iter()
+                .map(|(key, name)| link(snapshot, key, name))
+                .collect(),
+        )
+    }));
     rows.push(Row::Buttons(brightness_row(snapshot)));
     rows.extend(brightness_notices(snapshot).into_iter().map(Row::Text));
     if !snapshot.errors.is_empty() {
@@ -283,15 +323,7 @@ mod tests {
     }
 
     fn link_items(panel: &Panel) -> Vec<&Item> {
-        panel
-            .rows
-            .iter()
-            .filter_map(|row| match row {
-                Row::Buttons(items) => Some(items.iter()),
-                _ => None,
-            })
-            .flatten()
-            .collect()
+        buttons_rows(panel).into_iter().flatten().collect()
     }
 
     fn buttons_rows(panel: &Panel) -> Vec<&[Item]> {
@@ -300,6 +332,7 @@ mod tests {
             .iter()
             .filter_map(|row| match row {
                 Row::Buttons(items) => Some(items.as_slice()),
+                Row::NetworkLink { button, .. } => Some(std::slice::from_ref(button.as_ref())),
                 _ => None,
             })
             .collect()
@@ -320,7 +353,7 @@ mod tests {
         let panel = build(&state);
         let rows = buttons_rows(&panel);
         assert_eq!(rows.len(), 4);
-        assert_eq!(rows[0].len(), 2);
+        assert_eq!(rows[0].len(), 1);
         assert_eq!(rows[1].len(), 2);
         assert_eq!(rows[2].len(), 2);
         assert_eq!(rows[3].len(), 3);
@@ -329,14 +362,14 @@ mod tests {
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["link-wifi", "link-bluetooth"]
+            vec!["link-network"]
         );
         assert_eq!(
             rows[1]
                 .iter()
                 .map(|item| item.id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["link-mobile", "link-audio"]
+            vec!["link-bluetooth", "link-audio"]
         );
         assert_eq!(
             rows[2]
@@ -370,122 +403,89 @@ mod tests {
     }
 
     #[test]
-    fn radio_indicators_and_panel_details_drive_dashboard() {
-        let mut state = Snapshot::default();
-        let mut net = View::default();
-        net.panels.insert(
-            "wifi".into(),
+    fn combined_network_link_shows_independent_states_and_primary_detail() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        let mut wifi = radio_control("wifi-radio", "Wi-Fi", "Not connected");
+        wifi.indicator = Some(Indicator::On);
+        let mut mobile = radio_control("mobile-radio", "Mobile data", "Off");
+        mobile.indicator = Some(Indicator::Off);
+        view.panels.insert(
+            "network".into(),
             Panel {
-                title: "Wi-Fi".into(),
-                radio: Some(true),
-                rows: vec![Row::Buttons(vec![
-                    radio_control("wifi-radio", "Turn Wi-Fi Off", "Home \u{b7} 80%"),
-                    radio_control("wifi-settings", "Wi-Fi Settings", "ignored"),
-                ])],
+                rows: vec![Row::Buttons(vec![mobile, wifi])],
+                ..Default::default()
             },
         );
-        net.panels.insert(
+        view.items.insert(
+            "network".into(),
+            vec![message_item("network", "Wired", "Ethernet")],
+        );
+        view.panels.insert(
             "bluetooth".into(),
             Panel {
-                title: "Bluetooth".into(),
                 radio: Some(false),
                 rows: vec![Row::Buttons(vec![radio_control(
                     "bt-radio",
-                    "Turn Bluetooth On",
+                    "Turn Bluetooth on",
                     "Off",
                 )])],
+                ..Default::default()
             },
         );
-        net.panels.insert(
-            "mobile".into(),
-            Panel {
-                title: "Mobile broadband".into(),
-                radio: None,
-                rows: vec![],
-            },
+        snapshot.views.insert(Service::Network, view.into());
+        let panel = build(&snapshot);
+        let Row::NetworkLink {
+            button,
+            wifi,
+            mobile,
+        } = &panel.rows[0]
+        else {
+            panic!("missing link")
+        };
+        assert_eq!(button.detail, "Ethernet");
+        assert_eq!((*wifi, *mobile), (Indicator::On, Indicator::Off));
+        assert!(button.tooltip.contains("Wi-Fi On"));
+        assert!(button.tooltip.contains("Mobile data Off"));
+        assert!(button.left == Action::Panel("network".into()));
+        assert!(button.middle == Action::None);
+        assert!(
+            !link_items(&panel)
+                .iter()
+                .any(|i| matches!(i.id.as_str(), "link-wifi" | "link-mobile"))
         );
-        net.items.insert(
-            "network".into(),
-            vec![message_item("network", "80", "LTE \u{b7} 90%")],
-        );
-        state.views.insert(Service::Network, net.into());
-
-        let panel = build(&state);
-        let items = link_items(&panel);
-        let find = |id: &str| items.iter().copied().find(|item| item.id == id).unwrap();
-        let wifi = find("link-wifi");
-        assert_eq!(wifi.indicator, Some(Indicator::On));
-        assert_eq!(wifi.detail, "Home \u{b7} 80%");
-        assert!(wifi.tooltip.contains("On"));
-
-        let bluetooth = find("link-bluetooth");
+        let bluetooth = buttons_rows(&panel)[1].first().unwrap();
         assert_eq!(bluetooth.indicator, Some(Indicator::Off));
         assert_eq!(bluetooth.detail, "Off");
-        assert!(bluetooth.tooltip.contains("Off"));
-
-        let mobile = find("link-mobile");
-        assert_eq!(mobile.indicator, Some(Indicator::Unknown));
-        assert_eq!(mobile.detail, "Unavailable");
-        assert!(mobile.tooltip.contains("Unknown"));
     }
 
     #[test]
-    fn radio_fallback_uses_radio_only_and_ignores_raw_text() {
-        let mut state = Snapshot::default();
-        let mut net = View::default();
-        net.panels.insert(
-            "wifi".into(),
+    fn missing_radio_states_are_unknown_and_nearby_networks_are_not_dashboard_details() {
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.panels.insert(
+            "network".into(),
             Panel {
-                title: "Wi-Fi".into(),
-                radio: Some(true),
-                rows: vec![
-                    Row::Buttons(vec![radio_control("wifi-radio", "Turn Wi-Fi Off", "")]),
-                    Row::Buttons(vec![Item {
-                        id: "wifi-network-0".into(),
-                        text: "\u{2713} SecretSSID  90%".into(),
-                        detail: "SecretSSID".into(),
-                        tooltip: "Network: SecretSSID\nSignal: 90%".into(),
-                        ..Item::default()
-                    }]),
-                ],
-            },
-        );
-        net.panels.insert(
-            "bluetooth".into(),
-            Panel {
-                title: "Bluetooth".into(),
-                radio: Some(false),
                 rows: vec![Row::Buttons(vec![radio_control(
-                    "bt-radio",
-                    "Turn Bluetooth On",
-                    "",
+                    "wifi-network-0",
+                    "Nearby",
+                    "Nearby",
                 )])],
+                ..Default::default()
             },
         );
-        net.panels.insert(
-            "mobile".into(),
-            Panel {
-                title: "Mobile broadband".into(),
-                radio: None,
-                rows: vec![],
-            },
-        );
-        state.views.insert(Service::Network, net.into());
-
-        let panel = build(&state);
-        let items = link_items(&panel);
-        let detail = |id: &str| {
-            items
-                .iter()
-                .find(|item| item.id == id)
-                .unwrap()
-                .detail
-                .clone()
+        snapshot.views.insert(Service::Network, view.into());
+        let panel = build(&snapshot);
+        let Row::NetworkLink {
+            button,
+            wifi,
+            mobile,
+        } = &panel.rows[0]
+        else {
+            panic!("missing link")
         };
-        assert_eq!(detail("link-wifi"), "Not connected");
-        assert_eq!(detail("link-bluetooth"), "Off");
-        assert_eq!(detail("link-mobile"), "Unavailable");
-        assert!(!detail("link-wifi").contains("SecretSSID"));
+        assert_eq!(button.detail, "Unavailable");
+        assert_eq!((*wifi, *mobile), (Indicator::Unknown, Indicator::Unknown));
     }
 
     #[test]
@@ -610,50 +610,6 @@ mod tests {
         assert!(brightness[0].left == Action::None);
         assert!(brightness[2].left == Action::None);
         assert!(brightness[1].left == Action::Panel("brightness".into()));
-    }
-
-    #[test]
-    fn radio_control_details_are_used_without_network_item_alias() {
-        let mut state = Snapshot::default();
-        let mut network = View::default();
-        network.items.insert(
-            "network".into(),
-            vec![message_item("network", "90", "LTE \u{b7} 90%")],
-        );
-        network.panels.insert(
-            "wifi".into(),
-            Panel {
-                title: "Wi-Fi".into(),
-                radio: Some(true),
-                rows: vec![Row::Buttons(vec![radio_control(
-                    "wifi-radio",
-                    "Turn Wi-Fi Off",
-                    "Studio \u{b7} 60%",
-                )])],
-            },
-        );
-        network.panels.insert(
-            "mobile".into(),
-            Panel {
-                title: "Mobile broadband".into(),
-                radio: Some(true),
-                rows: vec![Row::Buttons(vec![radio_control(
-                    "mobile-radio",
-                    "Turn Mobile Data Off",
-                    "Carrier \u{b7} 5G \u{b7} 70%",
-                )])],
-            },
-        );
-        state.views.insert(Service::Network, network.into());
-
-        let panel = build(&state);
-        let items = link_items(&panel);
-        let wifi = items.iter().find(|item| item.id == "link-wifi").unwrap();
-        let mobile = items.iter().find(|item| item.id == "link-mobile").unwrap();
-        assert_eq!(wifi.detail, "Studio \u{b7} 60%");
-        assert_eq!(mobile.detail, "Carrier \u{b7} 5G \u{b7} 70%");
-        assert_eq!(wifi.indicator, Some(Indicator::On));
-        assert_eq!(mobile.indicator, Some(Indicator::On));
     }
 
     #[test]

@@ -54,7 +54,7 @@ USAGE:
 
   oniniri ctl panel NAME
       Open or toggle a panel. NAME is one of:
-      main, audio, wifi, mobile, bluetooth, brightness, power, calendar
+      main, audio, network, bluetooth, brightness, power, calendar
 
   oniniri ctl split next
   oniniri ctl split previous
@@ -161,8 +161,8 @@ fn current_uid() -> Result<u32> {
 enum PanelName {
     Main,
     Audio,
-    Wifi,
-    Mobile,
+    #[serde(alias = "wifi", alias = "mobile")]
+    Network,
     Bluetooth,
     Brightness,
     #[serde(alias = "cpu")]
@@ -175,14 +175,13 @@ impl PanelName {
         match value {
             "main" => Ok(Self::Main),
             "audio" => Ok(Self::Audio),
-            "wifi" => Ok(Self::Wifi),
-            "mobile" => Ok(Self::Mobile),
+            "network" | "wifi" | "mobile" => Ok(Self::Network),
             "bluetooth" => Ok(Self::Bluetooth),
             "brightness" => Ok(Self::Brightness),
             "power" | "cpu" => Ok(Self::Power),
             "calendar" => Ok(Self::Calendar),
             _ => Err(format!(
-                "unknown panel name '{value}' (expected main, audio, wifi, mobile, \
+                "unknown panel name '{value}' (expected main, audio, network, \
                  bluetooth, brightness, power or calendar)"
             )),
         }
@@ -192,8 +191,7 @@ impl PanelName {
         match self {
             Self::Main => "main",
             Self::Audio => "audio",
-            Self::Wifi => "wifi",
-            Self::Mobile => "mobile",
+            Self::Network => "network",
             Self::Bluetooth => "bluetooth",
             Self::Brightness => "brightness",
             Self::Power => "power",
@@ -1842,7 +1840,7 @@ mod tests {
             "oniniri ctl undo",
             "oniniri ctl scratchpad",
             "oniniri ctl overview",
-            "main, audio, wifi, mobile, bluetooth, brightness, power, calendar",
+            "main, audio, network, bluetooth, brightness, power, calendar",
         ] {
             assert!(USAGE.contains(needle), "usage is missing {needle:?}");
         }
@@ -1858,8 +1856,7 @@ mod tests {
         for name in [
             "main",
             "audio",
-            "wifi",
-            "mobile",
+            "network",
             "bluetooth",
             "brightness",
             "power",
@@ -1869,7 +1866,16 @@ mod tests {
             assert_eq!(panel.as_str(), name);
         }
         assert_eq!(PanelName::parse("cpu").unwrap(), PanelName::Power);
-        assert!(PanelName::parse("network").is_err());
+        for alias in ["wifi", "mobile"] {
+            assert_eq!(PanelName::parse(alias).unwrap(), PanelName::Network);
+            let legacy = format!(r#"{{"cmd":"panel","name":"{alias}"}}"#);
+            assert_eq!(
+                serde_json::from_str::<CtlRequest>(&legacy).unwrap(),
+                CtlRequest::Panel {
+                    name: PanelName::Network
+                }
+            );
+        }
         assert!(PanelName::parse("Audio").is_err());
     }
 

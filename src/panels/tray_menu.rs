@@ -89,7 +89,11 @@ pub(crate) fn build_tray_menu(panel: &Panel) -> TrayMenuModel {
                     });
                 }
             }
-            Row::Slider { .. } | Row::Password { .. } | Row::Calendar | Row::CpuGrid(_) => {}
+            Row::Slider { .. }
+            | Row::Password { .. }
+            | Row::Calendar
+            | Row::NetworkLink { .. }
+            | Row::CpuGrid(_) => {}
         }
     }
     let placeholder = if rows.is_empty() {

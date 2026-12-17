@@ -473,9 +473,10 @@ mod tests {
                 ..Default::default()
             };
             assert_eq!(inline_icon_gap(module, &item), INLINE_ICON_GAP_PX);
+            let icon_width = module_icon_width(module);
             assert_eq!(
                 item_width(module, &item, BAR_FONT_PX, &mut measure),
-                3.0 * 7.0 + INLINE_ICON_GAP_PX + crate::shell::layout::ICON_PX + 14.0
+                3.0 * 7.0 + INLINE_ICON_GAP_PX + icon_width + 14.0
             );
 
             let mut with_dot = item.clone();
@@ -484,7 +485,7 @@ mod tests {
                 item_width(module, &with_dot, BAR_FONT_PX, &mut measure),
                 3.0 * 7.0
                     + INLINE_ICON_GAP_PX
-                    + crate::shell::layout::ICON_PX
+                    + icon_width
                     + 14.0
                     + INDICATOR_GAP_PX
                     + INDICATOR_DOT_PX
@@ -550,6 +551,45 @@ mod tests {
             item_width("power", &on, BAR_FONT_PX, &mut measure),
             without + INDICATOR_GAP_PX + INDICATOR_DOT_PX
         );
+    }
+
+    #[test]
+    fn power_icon_and_charging_gap_match_bar_measurements() {
+        let item = Item {
+            id: "power".into(),
+            text: "80%".into(),
+            icon: Some(crate::model::Icon::Name(
+                "power-profile-balanced-symbolic".into(),
+            )),
+            indicator: Some(Indicator::On),
+            ..Default::default()
+        };
+        let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
+        let width = item_width("power", &item, BAR_FONT_PX, &mut measure);
+        assert_eq!(width, 3.0 * 7.0 + 4.0 + 13.0 + 14.0 + 6.0 + 7.0);
+        assert_eq!(module_icon_width("power"), 13.0);
+        assert_eq!(INDICATOR_GAP_PX, 6.0);
+
+        let mut snapshot = Snapshot::default();
+        let mut view = View::default();
+        view.items.insert("power".into(), vec![item]);
+        snapshot.views.insert(Service::System, Arc::new(view));
+        let config = Config {
+            bar: crate::model::BarConfig {
+                right: vec!["power".into()],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let entries = right_entries(
+            &snapshot,
+            &config,
+            &Screen::default(),
+            &mut |text: &str, _font: f32| text.chars().count() as f32 * 7.0,
+        );
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].module, "power");
+        assert_eq!(entries[0].width, width);
     }
 
     #[test]

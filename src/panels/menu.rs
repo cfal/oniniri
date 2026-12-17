@@ -89,7 +89,11 @@ pub(crate) fn build_window_menu(panel: &Panel) -> WindowMenuModel {
                 }
             }
             Row::Heading(_) => {}
-            Row::Slider { .. } | Row::Password { .. } | Row::Calendar | Row::CpuGrid(_) => {
+            Row::Slider { .. }
+            | Row::Password { .. }
+            | Row::Calendar
+            | Row::NetworkLink { .. }
+            | Row::CpuGrid(_) => {
                 has_structural_rows = true;
             }
         }

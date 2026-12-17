@@ -175,7 +175,7 @@ fn enabled(key: Service, settings: &Settings) -> bool {
             matches!(page, "main" | "brightness" | "calendar" | "power")
                 || page.starts_with("confirm-")
         }
-        Network => matches!(page, "main" | "wifi" | "mobile" | "bluetooth"),
+        Network => matches!(page, "main" | "network" | "bluetooth"),
         Audio => matches!(page, "audio" | "main"),
         Desktop | Tray => false,
     }
@@ -433,13 +433,13 @@ mod tests {
         let (visible, visible_rx) = watch::channel(None);
         let (tx, mut rx) = watch::channel(Settings::default());
         let handle = tokio::spawn(track_settings(config_rx, visible_rx, tx));
-        visible.send(Some("wifi".into())).unwrap();
+        visible.send(Some("network".into())).unwrap();
         rx.changed().await.unwrap();
         let epoch = rx.borrow().panel_epoch;
         visible.send(None).unwrap();
-        visible.send(Some("wifi".into())).unwrap();
+        visible.send(Some("network".into())).unwrap();
         rx.changed().await.unwrap();
-        assert_eq!(rx.borrow().panel.as_deref(), Some("wifi"));
+        assert_eq!(rx.borrow().panel.as_deref(), Some("network"));
         assert_ne!(rx.borrow().panel_epoch, epoch);
         drop(config);
         handle.await.unwrap();
@@ -449,7 +449,7 @@ mod tests {
     async fn closing_panel_only_workers_drains_accepted_writes_before_replacement() {
         for (key, page) in [
             (Service::System, "brightness"),
-            (Service::Network, "wifi"),
+            (Service::Network, "network"),
             (Service::Audio, "audio"),
         ] {
             let mut active = Settings::default();

@@ -145,8 +145,14 @@ pub enum Row {
     Text(String),
     Heading(String),
     Buttons(Vec<Item>),
-    /// Logical CPU index and measured utilization (0–100 percent).
-    CpuGrid(Vec<(usize, u32)>),
+    /// One dashboard action, independent status for each radio.
+    NetworkLink {
+        button: Box<Item>,
+        wifi: Indicator,
+        mobile: Indicator,
+    },
+    /// Logical CPU index and measured percentage. None until two samples exist.
+    CpuGrid(Vec<(usize, Option<u32>)>),
     Slider {
         label: String,
         value: i32,
@@ -298,12 +304,10 @@ impl Snapshot {
         if name == "network"
             && let Some(signal) = items.first_mut()
         {
-            signal.middle = signal.right.clone();
+            signal.middle = Action::None;
             if let Some(applet) = self.network_applet() {
                 signal.right = applet.right.clone();
-                signal
-                    .tooltip
-                    .push_str("\nRight-click for NetworkManager · Middle-click for mobile data");
+                signal.tooltip.push_str("\nRight-click for NetworkManager");
             }
         }
         items
@@ -350,8 +354,8 @@ mod tests {
         network.item(Item {
             id: "network".into(),
             icon: Some(Icon::Name("network-wireless-symbolic".into())),
-            left: Action::Panel("wifi".into()),
-            right: Action::Panel("mobile".into()),
+            left: Action::Panel("network".into()),
+            right: Action::Panel("network".into()),
             ..Item::default()
         });
         let mut tray = View {
@@ -389,17 +393,17 @@ mod tests {
     fn signal_reuses_stamped_applet_action_without_hiding_the_menu_or_other_icons() {
         let mut snapshot = example();
         let bar = snapshot.bar_items("network");
-        assert!(bar[0].left == Action::Panel("wifi".into()));
+        assert!(bar[0].left == Action::Panel("network".into()));
         assert!(bar[0].right == snapshot.items("tray")[0].right);
-        assert!(bar[0].middle == Action::Panel("mobile".into()));
+        assert!(bar[0].middle == Action::None);
         assert!(snapshot.panel("tray-menu-1").is_some());
         assert_eq!(snapshot.visible_items("tray").count(), 1);
         assert_eq!(snapshot.bar_items("tray")[0].id, "tray-2");
         assert_eq!(snapshot.items("tray").len(), 2);
         snapshot.views.remove(&Service::Tray);
         let fallback = snapshot.bar_items("network");
-        assert!(fallback[0].right == Action::Panel("mobile".into()));
-        assert!(fallback[0].middle == fallback[0].right);
+        assert!(fallback[0].right == Action::Panel("network".into()));
+        assert!(fallback[0].middle == Action::None);
     }
 
     #[test]
@@ -415,6 +419,6 @@ mod tests {
             .panels
             .clear();
         assert_eq!(snapshot.bar_items("tray").len(), 2);
-        assert!(snapshot.bar_items("network")[0].right == Action::Panel("mobile".into()));
+        assert!(snapshot.bar_items("network")[0].right == Action::Panel("network".into()));
     }
 }

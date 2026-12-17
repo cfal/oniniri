@@ -51,11 +51,11 @@ Click a module again or press Escape to dismiss its panel. Right-click Bluetooth
 | Module | Controls |
 | --- | --- |
 | Sound | Drag the output and microphone sliders to adjust volume as you move. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
-| Network | Click for Wi-Fi, middle-click for mobile data or right-click for the NetworkManager applet menu. If the menu is unavailable, right-click opens mobile data. |
+| Network | Click for Wi-Fi, mobile data and VPNs in one panel. Right-click opens the NetworkManager applet menu when available and the Network panel otherwise. |
 | Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
 | Brightness | Click the sun and drag the slider to adjust the screen as you move. Use − and + for 20-point steps or scroll for smaller steps. Reads on resume never set a level. |
 | Tray | Keep `nm-applet` running and the tray enabled for its network list, VPNs, radio toggles and connection editor. Oniniri hides the duplicate icon while Network can open that menu. |
-| Power | Shows battery percentage, the profile icon and a green dot while charging. Click for power profiles, the idle inhibitor, the current monitor’s supported refresh rates, session actions and per-core CPU meters. Right-click cycles profiles. Middle-click toggles remaining time. |
+| Power | Shows battery percentage, the profile icon and a green dot while charging. Click for power profiles, the idle inhibitor, the current monitor’s supported refresh rates, session actions and per-core CPU meters. The meters show “Loading…” in place while the first readings arrive. Right-click cycles profiles. Middle-click toggles remaining time. |
 | Clock, throughput | The clock shows times like 6:14 PM. Click for a calendar or right-click for the date. The fixed-width speed display shows download above upload. Hover for individual interface rates. |
 
 The **Idle inhibitor** in Power stays on after you close the popup. Turn it off in Power to resume normal idle behavior. Keep swayidle and its before-sleep lock hook running.
@@ -81,7 +81,7 @@ Use the following commands with the compiled binary. An accepted command is queu
 
 The former `cpu` shortcut now opens Power. Older configurations with separate `idle`, `cpu`, `battery`, `profile` or `refresh_rate` modules load as one `power` module. Oniniri leaves the file untouched.
 
-Other panel names are `audio`, `wifi`, `mobile`, `bluetooth`, `brightness`, `power` and `calendar`. Existing F1–F5 shortcuts work independently of the bar.
+Other panel names are `audio`, `network`, `bluetooth`, `brightness`, `power` and `calendar`. Both `wifi` and `mobile` still open the combined Network panel. Existing F1–F5 shortcuts work independently of the bar.
 
 ## Tests and limits
 

@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::model::{Action, Command, Icon, Item, Panel, Row, Service, View};
+use crate::model::{Action, Command, Icon, Indicator, Item, Panel, Row, Service, View};
 
 use super::speed::{SpeedRates, format_speed};
 
@@ -469,9 +469,8 @@ pub fn render_view(input: &RenderInput) -> View {
         .insert("bluetooth".to_string(), vec![bluetooth_item(input.bt)]);
     view.items
         .insert("speed".to_string(), vec![speed_item(input.speed)]);
-    view.panels.insert("wifi".to_string(), wifi_panel(input));
     view.panels
-        .insert("mobile".to_string(), mobile_panel(input));
+        .insert("network".to_string(), network_panel(input));
     view.panels
         .insert("bluetooth".to_string(), bluetooth_panel(input));
     view.screens.clear();
@@ -633,8 +632,8 @@ fn selected_kind(nm: &NmState) -> Option<NetworkKind> {
 pub fn network_item(nm: &NmState, mm: &MmState) -> Item {
     let mut item = Item {
         id: "network".to_string(),
-        left: Action::Panel("wifi".to_string()),
-        right: Action::Panel("mobile".to_string()),
+        left: Action::Panel("network".to_string()),
+        right: Action::Panel("network".to_string()),
         ..Item::default()
     };
     if !nm.available {
@@ -832,6 +831,92 @@ fn disabled_item(
     }
 }
 
+struct RadioSpec {
+    id: &'static str,
+    text: &'static str,
+    target: &'static str,
+    icon_on: &'static str,
+    icon_off: &'static str,
+    icon_unknown: &'static str,
+    icon_unavailable: &'static str,
+    tooltip_on: &'static str,
+    tooltip_off: &'static str,
+    tooltip_unknown: &'static str,
+    tooltip_unavailable: &'static str,
+}
+
+const WIFI_RADIO: RadioSpec = RadioSpec {
+    id: "wifi-radio",
+    text: "Wi-Fi",
+    target: "wifi",
+    icon_on: "network-wireless-symbolic",
+    icon_off: "network-wireless-disabled-symbolic",
+    icon_unknown: "network-wireless-disabled-symbolic",
+    icon_unavailable: "network-wireless-offline-symbolic",
+    tooltip_on: "Disable Wi-Fi",
+    tooltip_off: "Enable Wi-Fi",
+    tooltip_unknown: "Wi-Fi radio state is unknown",
+    tooltip_unavailable: "NetworkManager is not running",
+};
+
+const MOBILE_RADIO: RadioSpec = RadioSpec {
+    id: "mobile-radio",
+    text: "Mobile data",
+    target: "wwan",
+    icon_on: "network-cellular-connected-symbolic",
+    icon_off: "network-cellular-disabled-symbolic",
+    icon_unknown: "network-cellular-disabled-symbolic",
+    icon_unavailable: "network-cellular-offline-symbolic",
+    tooltip_on: "Disable mobile data",
+    tooltip_off: "Enable mobile data",
+    tooltip_unknown: "The mobile radio state is unknown",
+    tooltip_unavailable: "NetworkManager is not running",
+};
+
+fn radio_item(
+    spec: &RadioSpec,
+    owner: &str,
+    available: bool,
+    enabled: Option<bool>,
+    detail: String,
+) -> Item {
+    let mut item = if !available {
+        disabled_item(
+            spec.id,
+            spec.text,
+            spec.tooltip_unavailable,
+            spec.icon_unavailable,
+        )
+    } else {
+        match enabled {
+            Some(enabled) => button_item(
+                spec.id,
+                spec.text,
+                encoded_command("set_radio", &[owner.as_bytes(), spec.target.as_bytes()])
+                    .value(if enabled { 0 } else { 1 }),
+                if enabled {
+                    spec.tooltip_on
+                } else {
+                    spec.tooltip_off
+                },
+                if enabled { spec.icon_on } else { spec.icon_off },
+            ),
+            None => disabled_item(spec.id, spec.text, spec.tooltip_unknown, spec.icon_unknown),
+        }
+    };
+    item.detail = detail;
+    item.indicator = Some(if available {
+        match enabled {
+            Some(true) => Indicator::On,
+            Some(false) => Indicator::Off,
+            None => Indicator::Unknown,
+        }
+    } else {
+        Indicator::Unknown
+    });
+    item
+}
+
 fn profile_activate_command(owner: &str, profile: &SavedProfile) -> Command {
     encoded_command(
         "profile_activate",
@@ -942,75 +1027,54 @@ fn wifi_network_item(nm: &NmState, owner: &str, index: usize, network: &WifiNetw
     item
 }
 
-pub fn wifi_panel(input: &RenderInput<'_>) -> Panel {
+pub fn network_panel(input: &RenderInput<'_>) -> Panel {
     let nm = input.nm;
     let owner = input.nm_owner.unwrap_or("");
-    let radio = if nm.available {
-        nm.wireless_enabled
-    } else {
-        None
-    };
-    let mut rows = Vec::new();
-    let mut controls = Vec::new();
-    match (nm.available, nm.wireless_enabled) {
-        (true, Some(enabled)) => controls.push(button_item(
-            "wifi-radio",
-            if enabled {
-                "Turn Wi-Fi Off"
-            } else {
-                "Turn Wi-Fi On"
-            },
-            encoded_command("set_radio", &[owner.as_bytes(), b"wifi"]).value(if enabled {
-                0
-            } else {
-                1
-            }),
-            if enabled {
-                "Disable Wi-Fi"
-            } else {
-                "Enable Wi-Fi"
-            },
-            if enabled {
-                "network-wireless-symbolic"
-            } else {
-                "network-wireless-disabled-symbolic"
-            },
-        )),
-        (true, None) => controls.push(disabled_item(
-            "wifi-radio",
-            "Unavailable",
-            "Wi-Fi radio state is unknown",
-            "network-wireless-disabled-symbolic",
-        )),
-        (false, _) => controls.push(disabled_item(
-            "wifi-radio",
-            "Unavailable",
-            "NetworkManager is not running",
-            "network-wireless-offline-symbolic",
-        )),
-    }
-    if let Some(radio_item) = controls.first_mut() {
-        radio_item.detail = wifi_summary_detail(nm);
-    }
-    controls.push(button_item(
-        "wifi-settings",
-        "Wi-Fi Settings…",
-        Command::new(Service::Network, "open_settings", "wifi"),
-        "Open network settings",
-        "preferences-system-network-symbolic",
-    ));
-    rows.push(Row::Buttons(controls));
+    // Summary details are already compact, control-free and bounded.
+    let wifi_item = radio_item(
+        &WIFI_RADIO,
+        owner,
+        nm.available,
+        nm.wireless_enabled,
+        wifi_summary_detail(nm),
+    );
+    let mobile_item = radio_item(
+        &MOBILE_RADIO,
+        owner,
+        nm.available,
+        nm.wwan_enabled,
+        mobile_summary_detail(nm, input.mm),
+    );
 
+    let settings_row = Row::Buttons(vec![
+        button_item(
+            "wifi-settings",
+            "Wi-Fi Settings…",
+            Command::new(Service::Network, "open_settings", "wifi"),
+            "Open network settings",
+            "preferences-system-network-symbolic",
+        ),
+        button_item(
+            "mobile-settings",
+            "Mobile Settings…",
+            Command::new(Service::Network, "open_settings", "mobile"),
+            "Open mobile broadband settings",
+            "preferences-system-network-symbolic",
+        ),
+    ]);
+    let mut rows = vec![Row::Buttons(vec![wifi_item, mobile_item]), settings_row];
     if !nm.available {
         rows.push(Row::Text("NetworkManager unavailable".to_string()));
         return Panel {
-            title: "Wi-Fi".to_string(),
-            radio,
+            title: "Network".to_string(),
+            radio: None,
             rows,
         };
     }
-    if let Some(notice) = input.notices.get("wifi") {
-        rows.push(Row::Text(notice.clone()));
+    for key in ["wifi", "mobile"] {
+        if let Some(notice) = input.notices.get(key) {
+            rows.push(Row::Text(notice.clone()));
+        }
     }
     if let Some(pending) = input.pending_wifi {
         let personal = pending.personal.as_deref().unwrap_or("");
@@ -1035,130 +1099,8 @@ pub fn wifi_panel(input: &RenderInput<'_>) -> Panel {
             "window-close-symbolic",
         )]));
     }
-    match nm.wireless_enabled {
-        Some(false) => rows.push(Row::Text("Wi-Fi is turned off".to_string())),
-        Some(true) => {
-            if nm.wifi_networks.is_empty() {
-                rows.push(Row::Text(if nm.wifi_device.is_some() {
-                    "No Wi-Fi networks available".to_string()
-                } else {
-                    "No Wi-Fi device found".to_string()
-                }));
-            } else {
-                for (index, network) in nm.wifi_networks.iter().enumerate() {
-                    rows.push(Row::Buttons(vec![wifi_network_item(
-                        nm, owner, index, network,
-                    )]));
-                }
-            }
-        }
-        None => rows.push(Row::Text("Wi-Fi state unknown".to_string())),
-    }
 
-    let vpn_profiles: Vec<&SavedProfile> = nm
-        .saved_profiles
-        .iter()
-        .filter(|profile| profile.kind.is_vpn())
-        .collect();
-    if !vpn_profiles.is_empty() {
-        rows.push(Row::Separator);
-        rows.push(Row::Heading("VPN".to_string()));
-        for (index, profile) in vpn_profiles.iter().enumerate() {
-            let name = profile.display_name();
-            let active = nm.profile_active_path(&profile.path);
-            let item = match active {
-                Some(active_path) => button_item(
-                    format!("wifi-vpn-{index}"),
-                    format!("{name} · Connected"),
-                    profile_deactivate_command(owner, nm, profile, active_path),
-                    format!("VPN connection: {name}\nClick to disconnect"),
-                    "network-vpn-symbolic",
-                ),
-                None => button_item(
-                    format!("wifi-vpn-{index}"),
-                    name.clone(),
-                    profile_activate_command(owner, profile),
-                    format!("VPN connection: {name}\nClick to connect"),
-                    "network-vpn-disconnected-symbolic",
-                ),
-            };
-            rows.push(Row::Buttons(vec![item]));
-        }
-    }
-
-    Panel {
-        title: "Wi-Fi".to_string(),
-        radio,
-        rows,
-    }
-}
-
-pub fn mobile_panel(input: &RenderInput<'_>) -> Panel {
-    let nm = input.nm;
-    let owner = input.nm_owner.unwrap_or("");
-    let radio = if nm.available { nm.wwan_enabled } else { None };
-    let mut rows = Vec::new();
-    let mut controls = Vec::new();
-    match (nm.available, nm.wwan_enabled) {
-        (true, Some(enabled)) => controls.push(button_item(
-            "mobile-radio",
-            if enabled {
-                "Turn Data Off"
-            } else {
-                "Turn Data On"
-            },
-            encoded_command("set_radio", &[owner.as_bytes(), b"wwan"]).value(if enabled {
-                0
-            } else {
-                1
-            }),
-            if enabled {
-                "Disable mobile data"
-            } else {
-                "Enable mobile data"
-            },
-            if enabled {
-                "network-cellular-connected-symbolic"
-            } else {
-                "network-cellular-disabled-symbolic"
-            },
-        )),
-        (true, None) => controls.push(disabled_item(
-            "mobile-radio",
-            "Unavailable",
-            "The mobile radio state is unknown",
-            "network-cellular-disabled-symbolic",
-        )),
-        (false, _) => controls.push(disabled_item(
-            "mobile-radio",
-            "Unavailable",
-            "NetworkManager is not running",
-            "network-cellular-offline-symbolic",
-        )),
-    }
-    if let Some(radio_item) = controls.first_mut() {
-        radio_item.detail = mobile_summary_detail(nm, input.mm);
-    }
-    controls.push(button_item(
-        "mobile-settings",
-        "Mobile Settings…",
-        Command::new(Service::Network, "open_settings", "mobile"),
-        "Open mobile broadband settings",
-        "preferences-system-network-symbolic",
-    ));
-    rows.push(Row::Buttons(controls));
-
-    if !nm.available {
-        rows.push(Row::Text("NetworkManager unavailable".to_string()));
-        return Panel {
-            title: "Mobile broadband".to_string(),
-            radio,
-            rows,
-        };
-    }
-    if let Some(notice) = input.notices.get("mobile") {
-        rows.push(Row::Text(notice.clone()));
-    }
+    rows.push(Row::Heading("Mobile data".to_string()));
     match (&input.mm.available, &input.mm.modem) {
         (true, Some(modem)) => {
             let signal = modem
@@ -1174,16 +1116,19 @@ pub fn mobile_panel(input: &RenderInput<'_>) -> Panel {
         (true, None) => rows.push(Row::Text("No modem found".to_string())),
         (false, _) => rows.push(Row::Text("ModemManager unavailable".to_string())),
     }
-
-    let profiles: Vec<&SavedProfile> = nm
+    if !nm
         .saved_profiles
         .iter()
-        .filter(|profile| profile.kind.is_mobile())
-        .collect();
-    if profiles.is_empty() {
+        .any(|profile| profile.kind.is_mobile())
+    {
         rows.push(Row::Text("No saved mobile profiles".to_string()));
     } else {
-        for (index, profile) in profiles.iter().enumerate() {
+        for (index, profile) in nm
+            .saved_profiles
+            .iter()
+            .filter(|profile| profile.kind.is_mobile())
+            .enumerate()
+        {
             let name = profile.display_name();
             let active = nm.profile_active_path(&profile.path);
             let item = if let Some(active_path) = active {
@@ -1214,9 +1159,64 @@ pub fn mobile_panel(input: &RenderInput<'_>) -> Panel {
         }
     }
 
+    rows.push(Row::Heading("Wi-Fi networks".to_string()));
+    match nm.wireless_enabled {
+        Some(false) => rows.push(Row::Text("Wi-Fi is turned off".to_string())),
+        Some(true) => {
+            if nm.wifi_networks.is_empty() {
+                rows.push(Row::Text(if nm.wifi_device.is_some() {
+                    "No Wi-Fi networks available".to_string()
+                } else {
+                    "No Wi-Fi device found".to_string()
+                }));
+            } else {
+                for (index, network) in nm.wifi_networks.iter().enumerate() {
+                    rows.push(Row::Buttons(vec![wifi_network_item(
+                        nm, owner, index, network,
+                    )]));
+                }
+            }
+        }
+        None => rows.push(Row::Text("Wi-Fi state unknown".to_string())),
+    }
+
+    if nm
+        .saved_profiles
+        .iter()
+        .any(|profile| profile.kind.is_vpn())
+    {
+        rows.push(Row::Heading("VPN".to_string()));
+        for (index, profile) in nm
+            .saved_profiles
+            .iter()
+            .filter(|profile| profile.kind.is_vpn())
+            .enumerate()
+        {
+            let name = profile.display_name();
+            let active = nm.profile_active_path(&profile.path);
+            let item = match active {
+                Some(active_path) => button_item(
+                    format!("wifi-vpn-{index}"),
+                    format!("{name} · Connected"),
+                    profile_deactivate_command(owner, nm, profile, active_path),
+                    format!("VPN connection: {name}\nClick to disconnect"),
+                    "network-vpn-symbolic",
+                ),
+                None => button_item(
+                    format!("wifi-vpn-{index}"),
+                    name.clone(),
+                    profile_activate_command(owner, profile),
+                    format!("VPN connection: {name}\nClick to connect"),
+                    "network-vpn-disconnected-symbolic",
+                ),
+            };
+            rows.push(Row::Buttons(vec![item]));
+        }
+    }
+
     Panel {
-        title: "Mobile broadband".to_string(),
-        radio,
+        title: "Network".to_string(),
+        radio: None,
         rows,
     }
 }
@@ -1518,8 +1518,9 @@ mod tests {
         assert!(item.tooltip.contains("Signal: 84%"));
         assert!(item.tooltip.contains("Band: 5 GHz"));
         assert!(item.tooltip.contains("VPN: Work VPN"));
-        assert!(matches!(item.left, Action::Panel(ref p) if p == "wifi"));
-        assert!(matches!(item.right, Action::Panel(ref p) if p == "mobile"));
+        assert!(matches!(item.left, Action::Panel(ref p) if p == "network"));
+        assert!(matches!(item.right, Action::Panel(ref p) if p == "network"));
+        assert!(item.middle == Action::None);
     }
 
     #[test]
@@ -1589,6 +1590,9 @@ mod tests {
         assert!(offline.icon == Some(Icon::Name("network-offline-symbolic".into())));
         assert!(offline.tooltip.contains("Offline"));
         assert!(!offline.tooltip.contains("NetworkManager is not running"));
+        assert!(matches!(offline.left, Action::Panel(ref p) if p == "network"));
+        assert!(matches!(offline.right, Action::Panel(ref p) if p == "network"));
+        assert!(offline.middle == Action::None);
 
         let unavailable = network_item(&NmState::default(), &MmState::default());
         assert!(unavailable.icon == Some(Icon::Name("network-offline-symbolic".into())));
@@ -1597,6 +1601,9 @@ mod tests {
                 .tooltip
                 .contains("NetworkManager is not running")
         );
+        assert!(matches!(unavailable.left, Action::Panel(ref p) if p == "network"));
+        assert!(matches!(unavailable.right, Action::Panel(ref p) if p == "network"));
+        assert!(unavailable.middle == Action::None);
     }
 
     #[test]
@@ -1703,10 +1710,11 @@ mod tests {
     }
 
     #[test]
-    fn wifi_panel_rows_radio_and_actions() {
+    fn network_panel_rows_radios_settings_and_actions() {
         let nm = NmState {
             available: true,
             wireless_enabled: Some(true),
+            wwan_enabled: Some(true),
             wifi_device: Some("/org/freedesktop/NetworkManager/Devices/2".into()),
             wifi_networks: sample_networks(),
             saved_profiles: vec![SavedProfile {
@@ -1732,17 +1740,50 @@ mod tests {
         let mm = MmState::default();
         let bt = BtState::default();
         let speed = SpeedRates::default();
-        let panel = wifi_panel(&base_input(&nm, &mm, &bt, &speed));
-        assert_eq!(panel.title, "Wi-Fi");
-        assert_eq!(panel.radio, Some(true));
-        let Row::Buttons(controls) = &panel.rows[0] else {
-            panic!("expected controls");
+        let panel = network_panel(&base_input(&nm, &mm, &bt, &speed));
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
         };
+        assert_eq!(radios.len(), 2);
+        assert_eq!(radios[0].id, "wifi-radio");
+        assert_eq!(radios[0].text, "Wi-Fi");
+        assert_eq!(radios[0].indicator, Some(Indicator::On));
+        assert_eq!(radios[0].detail, "Home");
+        assert_icon(&radios[0], "network-wireless-symbolic");
+        assert_eq!(radios[0].tooltip, "Disable Wi-Fi");
         assert!(matches!(
-            &controls[0].left,
+            &radios[0].left,
             Action::Send(c) if c.verb == "set_radio"
                 && c.value == 0
                 && decode_text(c) == vec![":1.10", "wifi"]
+        ));
+        assert_eq!(radios[1].id, "mobile-radio");
+        assert_eq!(radios[1].text, "Mobile data");
+        assert_eq!(radios[1].indicator, Some(Indicator::On));
+        assert_eq!(radios[1].detail, "Not connected");
+        assert_icon(&radios[1], "network-cellular-connected-symbolic");
+        assert_eq!(radios[1].tooltip, "Disable mobile data");
+        assert!(matches!(
+            &radios[1].left,
+            Action::Send(c) if c.verb == "set_radio"
+                && c.value == 0
+                && decode_text(c) == vec![":1.10", "wwan"]
+        ));
+        let Row::Buttons(settings) = &panel.rows[1] else {
+            panic!("expected settings row");
+        };
+        assert_eq!(settings.len(), 2);
+        assert_eq!(settings[0].id, "wifi-settings");
+        assert_eq!(settings[1].id, "mobile-settings");
+        assert!(matches!(
+            &settings[0].left,
+            Action::Send(c) if c.verb == "open_settings" && c.target == "wifi"
+        ));
+        assert!(matches!(
+            &settings[1].left,
+            Action::Send(c) if c.verb == "open_settings" && c.target == "mobile"
         ));
         let network_rows: Vec<&Item> = panel
             .rows
@@ -1810,11 +1851,19 @@ mod tests {
     }
 
     #[test]
-    fn wifi_panel_shows_password_prompt_without_secret() {
+    fn network_panel_shows_password_prompt_without_secret() {
         let nm = NmState {
             available: true,
             wireless_enabled: Some(true),
             wifi_networks: sample_networks(),
+            saved_profiles: vec![SavedProfile {
+                path: "/org/freedesktop/NetworkManager/Settings/7".into(),
+                id: "Office VPN".into(),
+                uuid: "u-7".into(),
+                kind: ProfileKind::Vpn,
+                ssid_bytes: vec![],
+                has_security: false,
+            }],
             ..NmState::default()
         };
         let mm = MmState::default();
@@ -1837,7 +1886,9 @@ mod tests {
             nm_owner: Some(":1.10"),
             bt_owner: Some(":1.12"),
         };
-        let panel = wifi_panel(&input);
+        let panel = network_panel(&input);
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
         let password = panel
             .rows
             .iter()
@@ -1859,52 +1910,115 @@ mod tests {
             ]
         );
         assert!(password.1.input.is_empty());
+        let cancel = item_by_id(&panel, "wifi-password-cancel");
+        assert!(matches!(
+            &cancel.left,
+            Action::Send(c) if c.verb == "cancel_password" && c.target.is_empty()
+        ));
+        let password_index = panel
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Password { .. }))
+            .unwrap();
+        for heading in ["Mobile data", "Wi-Fi networks", "VPN"] {
+            let index = panel
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Heading(text) if text == heading))
+                .unwrap_or_else(|| panic!("missing heading {heading}"));
+            assert!(password_index < index);
+        }
     }
 
     #[test]
-    fn wifi_panel_reports_radio_off_and_unavailable() {
+    fn network_panel_reports_radio_off_unknown_and_unavailable() {
         let mm = MmState::default();
         let bt = BtState::default();
         let speed = SpeedRates::default();
         let off = NmState {
             available: true,
             wireless_enabled: Some(false),
+            wwan_enabled: Some(false),
             ..NmState::default()
         };
-        let panel = wifi_panel(&base_input(&off, &mm, &bt, &speed));
-        assert_eq!(panel.radio, Some(false));
+        let panel = network_panel(&base_input(&off, &mm, &bt, &speed));
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
         assert!(
             panel
                 .rows
                 .iter()
                 .any(|row| matches!(row, Row::Text(t) if t.contains("turned off")))
         );
-        let Row::Buttons(controls) = &panel.rows[0] else {
-            panic!("expected controls");
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
         };
+        assert_eq!(radios[0].id, "wifi-radio");
+        assert_eq!(radios[0].text, "Wi-Fi");
+        assert_eq!(radios[0].indicator, Some(Indicator::Off));
+        assert_eq!(radios[0].tooltip, "Enable Wi-Fi");
+        assert_icon(&radios[0], "network-wireless-disabled-symbolic");
         assert!(matches!(
-            controls[0].left,
+            radios[0].left,
             Action::Send(ref c) if c.value == 1
         ));
+        assert_eq!(radios[1].id, "mobile-radio");
+        assert_eq!(radios[1].text, "Mobile data");
+        assert_eq!(radios[1].indicator, Some(Indicator::Off));
+        assert_eq!(radios[1].tooltip, "Enable mobile data");
+        assert_icon(&radios[1], "network-cellular-disabled-symbolic");
+        assert!(matches!(
+            radios[1].left,
+            Action::Send(ref c) if c.value == 1
+        ));
+        assert!(matches!(&panel.rows[1], Row::Buttons(items) if items.len() == 2));
+
+        let unknown = NmState {
+            available: true,
+            ..NmState::default()
+        };
+        let panel = network_panel(&base_input(&unknown, &mm, &bt, &speed));
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
+        };
+        for radio in radios {
+            assert_eq!(radio.indicator, Some(Indicator::Unknown));
+            assert!(radio.left == Action::None);
+        }
+        assert_eq!(radios[0].tooltip, "Wi-Fi radio state is unknown");
+        assert_eq!(radios[1].tooltip, "The mobile radio state is unknown");
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(t) if t == "Wi-Fi state unknown"))
+        );
 
         let unavailable = NmState::default();
-        let panel = wifi_panel(&base_input(&unavailable, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&unavailable, &mm, &bt, &speed));
+        assert_eq!(panel.title, "Network");
         assert_eq!(panel.radio, None);
-        assert_eq!(panel.title, "Wi-Fi");
+        assert!(matches!(&panel.rows[0], Row::Buttons(items) if items.len() == 2));
+        assert!(matches!(&panel.rows[1], Row::Buttons(items) if items.len() == 2));
         assert!(
             panel
                 .rows
                 .iter()
                 .any(|row| matches!(row, Row::Text(t) if t.contains("NetworkManager unavailable")))
         );
-        let Row::Buttons(controls) = &panel.rows[0] else {
-            panic!("expected controls");
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
         };
-        assert!(controls[0].left == Action::None);
+        assert_eq!(radios[0].indicator, Some(Indicator::Unknown));
+        assert_eq!(radios[1].indicator, Some(Indicator::Unknown));
+        assert!(radios[0].left == Action::None);
+        assert!(radios[1].left == Action::None);
+        assert_icon(&radios[0], "network-wireless-offline-symbolic");
+        assert_icon(&radios[1], "network-cellular-offline-symbolic");
     }
 
     #[test]
-    fn mobile_panel_lists_saved_profiles_and_disables_when_radio_off() {
+    fn network_panel_lists_mobile_profiles_and_disables_when_radio_off() {
         let nm = NmState {
             available: true,
             wwan_enabled: Some(false),
@@ -1931,9 +2045,13 @@ mod tests {
         let mm = MmState::default();
         let bt = BtState::default();
         let speed = SpeedRates::default();
-        let panel = mobile_panel(&base_input(&nm, &mm, &bt, &speed));
-        assert_eq!(panel.title, "Mobile broadband");
-        assert_eq!(panel.radio, Some(false));
+        let panel = network_panel(&base_input(&nm, &mm, &bt, &speed));
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").indicator,
+            Some(Indicator::Off)
+        );
         let profile_items: Vec<&Item> = panel
             .rows
             .iter()
@@ -1943,6 +2061,7 @@ mod tests {
             })
             .collect();
         assert_eq!(profile_items.len(), 1);
+        assert_eq!(profile_items[0].id, "mobile-profile-0");
         assert!(profile_items[0].text.contains("SIM: work"));
         assert!(profile_items[0].left == Action::None);
 
@@ -1950,7 +2069,7 @@ mod tests {
             wwan_enabled: Some(true),
             ..nm
         };
-        let panel = mobile_panel(&base_input(&on, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&on, &mm, &bt, &speed));
         let Row::Buttons(profile_row) = panel
             .rows
             .iter()
@@ -1959,6 +2078,7 @@ mod tests {
         else {
             unreachable!()
         };
+        assert_eq!(profile_row[0].id, "mobile-profile-0");
         assert!(matches!(
             &profile_row[0].left,
             Action::Send(c) if c.verb == "profile_activate"
@@ -2058,18 +2178,40 @@ mod tests {
         let keys: Vec<&str> = view.items.keys().map(String::as_str).collect();
         assert_eq!(keys, vec!["bluetooth", "network", "speed"]);
         let panels: Vec<&str> = view.panels.keys().map(String::as_str).collect();
-        assert_eq!(panels, vec!["bluetooth", "mobile", "wifi"]);
+        assert_eq!(panels, vec!["bluetooth", "network"]);
         for (key, items) in &view.items {
             assert_eq!(items.len(), 1);
             assert_eq!(&items[0].id, key);
         }
         assert!(view.screens.is_empty());
         assert_eq!(view.error, None);
-        // Dashboard indicators still have titles and unknown radio state.
-        assert_eq!(view.panels["wifi"].title, "Wi-Fi");
-        assert_eq!(view.panels["wifi"].radio, None);
-        assert_eq!(view.panels["mobile"].title, "Mobile broadband");
-        assert_eq!(view.panels["mobile"].radio, None);
+        // Combined network panel, no legacy Wi-Fi or mobile panels.
+        assert!(!view.panels.contains_key("wifi"));
+        assert!(!view.panels.contains_key("mobile"));
+        assert_eq!(view.panels["network"].title, "Network");
+        assert_eq!(view.panels["network"].radio, None);
+        let bar_network = &view.items["network"][0];
+        assert!(matches!(bar_network.left, Action::Panel(ref p) if p == "network"));
+        assert!(matches!(bar_network.right, Action::Panel(ref p) if p == "network"));
+        assert!(bar_network.middle == Action::None);
+        let Row::Buttons(radios) = &view.panels["network"].rows[0] else {
+            panic!("expected radio controls");
+        };
+        assert_eq!(radios.len(), 2);
+        assert_eq!(radios[0].id, "wifi-radio");
+        assert_eq!(radios[1].id, "mobile-radio");
+        assert_eq!(radios[0].indicator, Some(Indicator::Unknown));
+        assert_eq!(radios[1].indicator, Some(Indicator::Unknown));
+        let Row::Buttons(settings) = &view.panels["network"].rows[1] else {
+            panic!("expected settings controls");
+        };
+        assert_eq!(
+            settings
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wifi-settings", "mobile-settings"]
+        );
         assert_eq!(view.panels["bluetooth"].title, "Bluetooth");
         assert_eq!(view.panels["bluetooth"].radio, None);
     }
@@ -2258,8 +2400,9 @@ mod tests {
         };
         let item = network_item(&wifi, &MmState::default());
         assert_eq!(item.detail, "Home Net");
-        assert!(matches!(item.left, Action::Panel(ref p) if p == "wifi"));
-        assert!(matches!(item.right, Action::Panel(ref p) if p == "mobile"));
+        assert!(matches!(item.left, Action::Panel(ref p) if p == "network"));
+        assert!(matches!(item.right, Action::Panel(ref p) if p == "network"));
+        assert!(item.middle == Action::None);
 
         let long_ssid = "A".repeat(40);
         let long_wifi = NmState {
@@ -2388,22 +2531,28 @@ mod tests {
     }
 
     #[test]
-    fn mobile_panel_first_radio_carries_summary_detail() {
+    fn network_panel_radio_items_carry_summary_details() {
         let nm = NmState::default();
         let mm = MmState::default();
         let bt = BtState::default();
         let speed = SpeedRates::default();
-        let panel = mobile_panel(&base_input(&nm, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&nm, &mm, &bt, &speed));
         let Row::Buttons(controls) = &panel.rows[0] else {
             panic!("expected controls");
         };
-        assert_eq!(controls[0].id, "mobile-radio");
+        assert_eq!(controls[0].id, "wifi-radio");
+        assert_eq!(controls[0].text, "Wi-Fi");
         assert_eq!(controls[0].detail, "Unavailable");
-        assert_eq!(controls[0].text, "Unavailable");
-        assert_eq!(controls[0].tooltip, "NetworkManager is not running");
-        assert!(controls[0].left == Action::None);
-        assert_icon(&controls[0], "network-cellular-offline-symbolic");
-        assert_eq!(panel.title, "Mobile broadband");
+        assert_eq!(controls[0].indicator, Some(Indicator::Unknown));
+        assert_eq!(controls[1].id, "mobile-radio");
+        assert_eq!(controls[1].detail, "Unavailable");
+        assert_eq!(controls[1].text, "Mobile data");
+        assert_eq!(controls[1].tooltip, "NetworkManager is not running");
+        assert_eq!(controls[1].indicator, Some(Indicator::Unknown));
+        assert!(controls[1].left == Action::None);
+        assert_icon(&controls[1], "network-cellular-offline-symbolic");
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
         assert!(
             panel
                 .rows
@@ -2416,9 +2565,17 @@ mod tests {
             wwan_enabled: Some(false),
             ..NmState::default()
         };
-        let panel = mobile_panel(&base_input(&off, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&off, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "Off");
-        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Turn Data On");
+        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Mobile data");
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").tooltip,
+            "Enable mobile data"
+        );
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").indicator,
+            Some(Indicator::Off)
+        );
         assert_icon(
             item_by_id(&panel, "mobile-radio"),
             "network-cellular-disabled-symbolic",
@@ -2441,9 +2598,17 @@ mod tests {
             )],
             ..NmState::default()
         };
-        let panel = mobile_panel(&base_input(&on, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&on, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "SIM: work");
-        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Turn Data Off");
+        assert_eq!(item_by_id(&panel, "mobile-radio").text, "Mobile data");
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").tooltip,
+            "Disable mobile data"
+        );
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").indicator,
+            Some(Indicator::On)
+        );
         assert_icon(
             item_by_id(&panel, "mobile-radio"),
             "network-cellular-connected-symbolic",
@@ -2459,7 +2624,7 @@ mod tests {
             )],
             ..on.clone()
         };
-        let panel = mobile_panel(&base_input(&unsaved_active, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&unsaved_active, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "LTE line");
 
         let modem_mm = MmState {
@@ -2476,13 +2641,13 @@ mod tests {
             active_connections: vec![],
             ..on
         };
-        let panel = mobile_panel(&base_input(&idle_on, &modem_mm, &bt, &speed));
+        let panel = network_panel(&base_input(&idle_on, &modem_mm, &bt, &speed));
         assert_eq!(
             item_by_id(&panel, "mobile-radio").detail,
             "Example Mobile · LTE"
         );
 
-        let panel = mobile_panel(&base_input(&idle_on, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&idle_on, &mm, &bt, &speed));
         assert_eq!(item_by_id(&panel, "mobile-radio").detail, "Not connected");
     }
 
@@ -2526,7 +2691,13 @@ mod tests {
         let mm = MmState::default();
         let bt = BtState::default();
         let speed = SpeedRates::default();
-        let panel = wifi_panel(&base_input(&nm, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&nm, &mm, &bt, &speed));
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
+        assert_eq!(
+            item_by_id(&panel, "wifi-radio").indicator,
+            Some(Indicator::On)
+        );
         assert_eq!(item_by_id(&panel, "wifi-radio").detail, "Home");
         assert_icon(
             item_by_id(&panel, "wifi-radio"),
@@ -2583,7 +2754,7 @@ mod tests {
             nm_owner: Some(":1.10"),
             bt_owner: Some(":1.12"),
         };
-        let password_panel = wifi_panel(&input);
+        let password_panel = network_panel(&input);
         assert_icon(
             item_by_id(&password_panel, "wifi-password-cancel"),
             "window-close-symbolic",
@@ -2612,7 +2783,11 @@ mod tests {
             )],
             ..NmState::default()
         };
-        let panel = mobile_panel(&base_input(&mobile_on, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&mobile_on, &mm, &bt, &speed));
+        assert_eq!(
+            item_by_id(&panel, "mobile-radio").indicator,
+            Some(Indicator::On)
+        );
         assert_icon(
             item_by_id(&panel, "mobile-radio"),
             "network-cellular-connected-symbolic",
@@ -2638,7 +2813,7 @@ mod tests {
             active_connections: vec![],
             ..mobile_on
         };
-        let panel = mobile_panel(&base_input(&mobile_off, &mm, &bt, &speed));
+        let panel = network_panel(&base_input(&mobile_off, &mm, &bt, &speed));
         assert_icon(
             item_by_id(&panel, "mobile-profile-0"),
             "network-cellular-disabled-symbolic",
@@ -2731,5 +2906,199 @@ mod tests {
         );
         assert_icon(item_by_id(&panel, "bt-pair"), "bluetooth-symbolic");
         assert_eq!(item_by_id(&panel, "bt-pair").text, "Open Blueman");
+    }
+
+    #[test]
+    fn network_panel_groups_controls_notices_password_and_lists() {
+        let nm = NmState {
+            available: true,
+            wireless_enabled: Some(true),
+            wwan_enabled: Some(true),
+            wifi_device: Some("/org/freedesktop/NetworkManager/Devices/2".into()),
+            wifi_networks: sample_networks(),
+            saved_profiles: vec![
+                mobile_profile(
+                    "/org/freedesktop/NetworkManager/Settings/10",
+                    "SIM one",
+                    "u-10",
+                ),
+                SavedProfile {
+                    path: "/org/freedesktop/NetworkManager/Settings/7".into(),
+                    id: "Office VPN".into(),
+                    uuid: "u-7".into(),
+                    kind: ProfileKind::Vpn,
+                    ssid_bytes: vec![],
+                    has_security: false,
+                },
+            ],
+            ..NmState::default()
+        };
+        let mm = MmState {
+            available: true,
+            modem: Some(ModemInfo {
+                path: "/org/freedesktop/ModemManager1/Modem/0".into(),
+                signal: Some(67),
+                access_tech: 1 << 14,
+                carrier: "Example Mobile".into(),
+            }),
+        };
+        let bt = BtState::default();
+        let speed = SpeedRates::default();
+        let notices: BTreeMap<&'static str, String> = BTreeMap::from([
+            ("wifi", "Wi-Fi notice".to_string()),
+            ("mobile", "Mobile notice".to_string()),
+        ]);
+        let pending = PendingWifi {
+            ap_path: "/org/freedesktop/NetworkManager/AccessPoint/1".into(),
+            ssid: "Home".into(),
+            ssid_bytes: b"Home".to_vec(),
+            secure: true,
+            personal: Some("wpa-psk".into()),
+        };
+        let input = RenderInput {
+            nm: &nm,
+            mm: &mm,
+            bt: &bt,
+            speed: &speed,
+            pending_wifi: Some(&pending),
+            notices: &notices,
+            nm_owner: Some(":1.10"),
+            bt_owner: Some(":1.12"),
+        };
+        let panel = network_panel(&input);
+        assert_eq!(panel.title, "Network");
+        assert_eq!(panel.radio, None);
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
+        };
+        assert_eq!(
+            radios
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wifi-radio", "mobile-radio"]
+        );
+        assert_eq!(radios[0].detail, "Home");
+        assert_eq!(radios[0].indicator, Some(Indicator::On));
+        assert_eq!(radios[1].detail, "Example Mobile · LTE");
+        assert_eq!(radios[1].indicator, Some(Indicator::On));
+        let Row::Buttons(settings) = &panel.rows[1] else {
+            panic!("expected settings row");
+        };
+        assert_eq!(
+            settings
+                .iter()
+                .map(|item| item.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["wifi-settings", "mobile-settings"]
+        );
+
+        let text_index = |needle: &str| {
+            panel
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Text(text) if text == needle))
+                .unwrap_or_else(|| panic!("missing text {needle}"))
+        };
+        let heading_index = |needle: &str| {
+            panel
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Heading(text) if text == needle))
+                .unwrap_or_else(|| panic!("missing heading {needle}"))
+        };
+        let item_index = |id: &str| {
+            panel
+                .rows
+                .iter()
+                .position(|row| {
+                    matches!(row, Row::Buttons(items) if items.iter().any(|item| item.id == id))
+                })
+                .unwrap_or_else(|| panic!("missing item {id}"))
+        };
+        let wifi_notice = text_index("Wi-Fi notice");
+        let mobile_notice = text_index("Mobile notice");
+        let password = panel
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Password { .. }))
+            .expect("password row");
+        let cancel = item_index("wifi-password-cancel");
+        let mobile_heading = heading_index("Mobile data");
+        let wifi_heading = heading_index("Wi-Fi networks");
+        let vpn_heading = heading_index("VPN");
+        match &panel.rows[password] {
+            Row::Password { label, submit } => {
+                assert_eq!(label, "Password for Home");
+                assert_eq!(submit.verb, "wifi_password");
+                assert_eq!(
+                    decode_text(submit),
+                    vec![
+                        ":1.10",
+                        "/org/freedesktop/NetworkManager/AccessPoint/1",
+                        "Home",
+                        "1",
+                        "wpa-psk"
+                    ]
+                );
+            }
+            _ => panic!("expected password row"),
+        }
+        assert!(wifi_notice < mobile_notice);
+        assert!(mobile_notice < password);
+        assert!(password < cancel);
+        assert!(cancel < mobile_heading);
+        assert!(mobile_heading < wifi_heading);
+        assert!(wifi_heading < vpn_heading);
+        // Mobile details and SIM profiles stay together above Wi-Fi APs.
+        let modem = text_index("Example Mobile · LTE · 67%");
+        let mobile_profile = item_index("mobile-profile-0");
+        assert!(mobile_heading < modem && modem < wifi_heading);
+        assert!(mobile_heading < mobile_profile && mobile_profile < wifi_heading);
+        let wifi_ap = item_index("wifi-network-0");
+        assert!(wifi_heading < wifi_ap && wifi_ap < vpn_heading);
+        let vpn = item_index("wifi-vpn-0");
+        assert!(vpn_heading < vpn);
+    }
+
+    #[test]
+    fn network_panel_radio_details_are_sanitized() {
+        let nm = NmState {
+            available: true,
+            wireless_enabled: Some(true),
+            wwan_enabled: Some(true),
+            wifi_connected: Some(WifiConnected {
+                ssid: " Home\u{202e}\nNet\u{0007} ".into(),
+                strength: 80,
+                frequency: 5180,
+            }),
+            ..NmState::default()
+        };
+        let mm = MmState {
+            available: true,
+            modem: Some(ModemInfo {
+                path: "/org/freedesktop/ModemManager1/Modem/0".into(),
+                signal: Some(60),
+                access_tech: 1 << 14,
+                carrier: "Bad\u{200b}\nCarrier".into(),
+            }),
+        };
+        let bt = BtState::default();
+        let speed = SpeedRates::default();
+        let panel = network_panel(&base_input(&nm, &mm, &bt, &speed));
+        let Row::Buttons(radios) = &panel.rows[0] else {
+            panic!("expected radio controls");
+        };
+        for radio in radios {
+            assert!(
+                !radio
+                    .detail
+                    .chars()
+                    .any(|ch| ch.is_control() || is_format_control(ch))
+            );
+            assert!(radio.detail.chars().count() <= DETAIL_MAX_CHARS);
+        }
+        assert_eq!(radios[0].detail, "Home Net");
+        assert_eq!(radios[1].detail, "Bad Carrier · LTE");
     }
 }

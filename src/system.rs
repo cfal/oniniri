@@ -111,6 +111,53 @@ fn parse_proc_stat(text: &str, include_cores: bool) -> ProcStat {
     out
 }
 
+fn cpu_core_ids_from_stat(text: &str) -> Option<Vec<u32>> {
+    let ids: Vec<u32> = parse_proc_stat(text, true)
+        .cores
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    (!ids.is_empty()).then_some(ids)
+}
+
+fn next_core_usage(
+    previous: Option<&[(u32, CpuTimes)]>,
+    previous_usage: &[(u32, Option<f64>)],
+    cores: &[(u32, CpuTimes)],
+) -> Vec<(u32, Option<f64>)> {
+    let Some(previous) = previous else {
+        return cores.iter().map(|(id, _)| (*id, None)).collect();
+    };
+    if previous.len() != cores.len()
+        || previous
+            .iter()
+            .zip(cores.iter())
+            .any(|((old_id, _), (new_id, _))| old_id != new_id)
+        || previous
+            .iter()
+            .zip(cores.iter())
+            .any(|((_, old), (_, new))| new.total < old.total)
+    {
+        return cores.iter().map(|(id, _)| (*id, None)).collect();
+    }
+    previous
+        .iter()
+        .zip(cores.iter())
+        .enumerate()
+        .map(|(index, ((id, old), (_, new)))| {
+            let usage = if new.total > old.total {
+                Some(cpu_utilization(*old, *new))
+            } else {
+                previous_usage
+                    .get(index)
+                    .filter(|(usage_id, _)| usage_id == id)
+                    .and_then(|(_, usage)| *usage)
+            };
+            (*id, usage)
+        })
+        .collect()
+}
+
 fn cpu_utilization(old: CpuTimes, new: CpuTimes) -> f64 {
     let elapsed = new.total.saturating_sub(old.total);
     if elapsed == 0 {
@@ -527,6 +574,17 @@ struct CpuDetailSample {
     loadavg: Option<[f64; 3]>,
 }
 
+async fn read_cpu_core_ids_async(path: PathBuf) -> Option<Vec<u32>> {
+    tokio::task::spawn_blocking(move || {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|text| cpu_core_ids_from_stat(&text))
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 async fn read_cpu_detail_async(paths: Paths) -> CpuDetailSample {
     tokio::task::spawn_blocking(move || {
         let stat = fs::read_to_string(&paths.cpu_stat)
@@ -935,6 +993,12 @@ impl Demand {
     fn periodic_battery(self) -> bool {
         self.battery || self.profile
     }
+
+    /// Power module, dashboard or power panel visibility: enough reason for
+    /// the one-shot initial CPU core-ID read.
+    fn needs_cpu_ids(self) -> bool {
+        self.cpu || self.battery || self.profile
+    }
 }
 
 fn make_signal_rule(
@@ -1320,9 +1384,14 @@ struct EngineState {
     cpu_prev: Option<CpuTimes>,
     cpu_usage: Option<f64>,
     cpu_count: usize,
+    /// Last observed logical core IDs, retained while the power panel is closed
+    /// so both closed snapshots and reopening show the full grid without waiting.
+    cpu_core_ids: Vec<u32>,
+    /// Whether the one-shot initial core-ID read has been attempted.
+    cpu_ids_attempted: bool,
     demand: Demand,
     detail_times: Option<Vec<(u32, CpuTimes)>>,
-    detail_usage: Option<Vec<(u32, f64)>>,
+    detail_usage: Vec<(u32, Option<f64>)>,
     detail_temp: Option<f64>,
     detail_loadavg: Option<[f64; 3]>,
     backlight: Option<BacklightDevice>,
@@ -1519,18 +1588,31 @@ fn cpu_rows(state: &EngineState) -> Vec<Row> {
         None => "Load average: \u{2014}".to_string(),
     };
     rows.push(Row::Text(load_text));
-    let grid: Vec<(usize, u32)> = state
-        .detail_usage
-        .as_ref()
-        .map(|usages| {
-            usages
-                .iter()
-                .map(|(index, usage)| (*index as usize, cpu_percent(*usage)))
-                .collect::<Vec<(usize, u32)>>()
-        })
-        .unwrap_or_default();
-    rows.push(Row::CpuGrid(grid));
+    rows.push(Row::CpuGrid(cpu_grid(state)));
     rows
+}
+
+fn cpu_grid(state: &EngineState) -> Vec<(usize, Option<u32>)> {
+    if let Some(times) = &state.detail_times {
+        return times
+            .iter()
+            .enumerate()
+            .map(|(index, (id, _))| {
+                let usage = state
+                    .detail_usage
+                    .get(index)
+                    .filter(|(usage_id, _)| usage_id == id)
+                    .and_then(|(_, usage)| *usage)
+                    .map(cpu_percent);
+                (*id as usize, usage)
+            })
+            .collect();
+    }
+    state
+        .cpu_core_ids
+        .iter()
+        .map(|id| (*id as usize, None))
+        .collect()
 }
 
 fn profile_buttons(state: &EngineState) -> Vec<Item> {
@@ -2201,9 +2283,19 @@ impl EngineState {
 
     fn clear_detail(&mut self) {
         self.detail_times = None;
-        self.detail_usage = None;
+        self.detail_usage.clear();
         self.detail_temp = None;
         self.detail_loadavg = None;
+    }
+
+    async fn ensure_cpu_core_ids(&mut self, env: &EngineEnv) {
+        if self.cpu_ids_attempted || !self.cpu_core_ids.is_empty() {
+            return;
+        }
+        self.cpu_ids_attempted = true;
+        if let Some(ids) = read_cpu_core_ids_async(env.paths.cpu_stat.clone()).await {
+            self.cpu_core_ids = ids;
+        }
     }
 
     fn clear_cpu_aggregate(&mut self) {
@@ -2221,6 +2313,9 @@ impl EngineState {
         timers: &mut TimerDeadlines,
     ) {
         let now = Instant::now();
+        if new.needs_cpu_ids() {
+            self.ensure_cpu_core_ids(env).await;
+        }
         if new.cpu && !old.cpu {
             self.clear_cpu_aggregate();
             self.clear_detail();
@@ -2338,46 +2433,9 @@ impl EngineState {
                 self.cpu_prev = Some(aggregate);
             }
             let cores = stat.cores;
-            let previous_usage = self.detail_usage.as_ref();
-            let usage: Option<Vec<(u32, f64)>> = self.detail_times.as_ref().and_then(|previous| {
-                if previous.len() != cores.len()
-                    || previous
-                        .iter()
-                        .zip(cores.iter())
-                        .any(|((old_id, _), (new_id, _))| old_id != new_id)
-                {
-                    return None;
-                }
-                if previous
-                    .iter()
-                    .zip(cores.iter())
-                    .any(|((_, old), (_, new))| new.total < old.total)
-                {
-                    return None;
-                }
-                Some(
-                    previous
-                        .iter()
-                        .zip(cores.iter())
-                        .map(|((id, old), (_, new))| {
-                            let usage = if new.total > old.total {
-                                cpu_utilization(*old, *new)
-                            } else {
-                                previous_usage
-                                    .and_then(|usages| {
-                                        usages
-                                            .iter()
-                                            .find(|(old_id, _)| old_id == id)
-                                            .map(|(_, usage)| *usage)
-                                    })
-                                    .unwrap_or(0.0)
-                            };
-                            (*id, usage)
-                        })
-                        .collect::<Vec<(u32, f64)>>(),
-                )
-            });
-            self.detail_usage = usage;
+            self.cpu_core_ids = cores.iter().map(|(id, _)| *id).collect();
+            self.detail_usage =
+                next_core_usage(self.detail_times.as_deref(), &self.detail_usage, &cores);
             self.detail_times = Some(cores);
         }
         self.detail_temp = sample.temp;
@@ -2440,6 +2498,9 @@ async fn run_engine_loop(
     }
     if initial_demand.profile {
         let _ = state.refresh_profiles(&env, &bus).await;
+    }
+    if initial_demand.needs_cpu_ids() {
+        state.ensure_cpu_core_ids(&env).await;
     }
     publish_view(&ctx, &state);
 
@@ -2670,7 +2731,7 @@ mod tests {
         Arc::new(config)
     }
 
-    fn row_cpu_grid(panel: &Panel) -> Vec<(usize, u32)> {
+    fn row_cpu_grid(panel: &Panel) -> Vec<(usize, Option<u32>)> {
         panel
             .rows
             .iter()
@@ -2736,6 +2797,103 @@ mod tests {
         assert_eq!(parsed.cores.len(), 300);
         assert_eq!(parsed.cores[0].0, 0);
         assert_eq!(parsed.cores[299].0, 299);
+    }
+
+    #[test]
+    fn cpu_core_ids_from_stat_handles_missing_and_sparse_cores() {
+        assert_eq!(
+            cpu_core_ids_from_stat("cpu 1 0 0 1\ncpu0 1 0 0 1\ncpu2 1 0 0 1\nintr 1\n"),
+            Some(vec![0, 2])
+        );
+        assert_eq!(cpu_core_ids_from_stat("cpu 1 0 0 1\nintr 1\n"), None);
+        assert_eq!(cpu_core_ids_from_stat(""), None);
+    }
+
+    #[test]
+    fn core_usage_stays_loading_until_measured_and_handles_hotplug() {
+        let times = |total, idle| CpuTimes { total, idle };
+        let first = vec![(0, times(200, 100)), (1, times(200, 100))];
+        let initial = next_core_usage(None, &[], &first);
+        assert_eq!(initial, vec![(0, None), (1, None)]);
+        // Unchanged counters without a previous measurement stay loading.
+        let unchanged = next_core_usage(Some(&first), &initial, &first);
+        assert_eq!(unchanged, vec![(0, None), (1, None)]);
+
+        let second = vec![(0, times(300, 150)), (1, times(300, 175))];
+        let measured = next_core_usage(Some(&first), &initial, &second);
+        assert_eq!(measured, vec![(0, Some(0.5)), (1, Some(0.25))]);
+        // A core that did not advance keeps its previous measured value.
+        let retained = next_core_usage(Some(&second), &measured, &second);
+        assert_eq!(retained, measured);
+
+        // Hotplug re-baselines every cell to loading instead of faking zeros.
+        let hotplug = vec![
+            (0, times(400, 200)),
+            (1, times(400, 400)),
+            (2, times(10, 5)),
+        ];
+        let reset = next_core_usage(Some(&second), &measured, &hotplug);
+        assert_eq!(reset, vec![(0, None), (1, None), (2, None)]);
+        let reset_counters = vec![(0, times(1, 0)), (1, times(1, 0)), (2, times(1, 0))];
+        let reset = next_core_usage(Some(&hotplug), &reset, &reset_counters);
+        assert_eq!(reset, vec![(0, None), (1, None), (2, None)]);
+    }
+
+    #[test]
+    fn cpu_panel_rows_keep_placeholders_and_loading_grid_until_measured() {
+        let mut state = base_state();
+        state.demand.cpu = true;
+        state.cpu_core_ids = vec![0, 1, 3];
+        let rows = cpu_rows(&state);
+        let row_count = rows.len();
+        assert!(matches!(&rows[0], Row::Heading(text) if text.contains("CPU measuring")));
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "Temperature: \u{2014}"))
+        );
+        assert!(
+            rows.iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "Load average: \u{2014}"))
+        );
+        assert!(rows.last() == Some(&Row::CpuGrid(vec![(0, None), (1, None), (3, None)])));
+
+        // First /proc/stat sample supplies core IDs with usage still loading.
+        state.detail_times = Some(vec![
+            (0, CpuTimes::default()),
+            (1, CpuTimes::default()),
+            (3, CpuTimes::default()),
+        ]);
+        state.detail_usage = vec![(0, None), (1, None), (3, None)];
+        let rows = cpu_rows(&state);
+        assert_eq!(rows.len(), row_count);
+        assert!(rows.last() == Some(&Row::CpuGrid(vec![(0, None), (1, None), (3, None)])));
+
+        // Measured values fill only known cells; summary and text rows remain.
+        state.cpu_usage = Some(0.25);
+        state.cpu_count = 3;
+        state.detail_temp = Some(45.0);
+        state.detail_loadavg = Some([0.42, 0.31, 0.25]);
+        state.detail_usage = vec![(0, Some(0.1)), (1, Some(0.3)), (3, None)];
+        let rows = cpu_rows(&state);
+        assert_eq!(rows.len(), row_count);
+        assert!(matches!(&rows[0], Row::Heading(text) if text.contains("CPU 25% total")));
+        assert!(rows.last() == Some(&Row::CpuGrid(vec![(0, Some(10)), (1, Some(30)), (3, None)])));
+
+        // Closed snapshots retain cached placeholders so opening cannot resize.
+        state.demand.cpu = false;
+        state.detail_times = None;
+        state.detail_usage.clear();
+        state.cpu_usage = None;
+        state.cpu_count = 0;
+        state.detail_temp = None;
+        state.detail_loadavg = None;
+        let rows = cpu_rows(&state);
+        assert_eq!(rows.len(), row_count);
+        assert!(rows.last() == Some(&Row::CpuGrid(vec![(0, None), (1, None), (3, None)])));
+        state.cpu_core_ids.clear();
+        let rows = cpu_rows(&state);
+        assert_eq!(rows.len(), row_count);
+        assert!(rows.last() == Some(&Row::CpuGrid(Vec::new())));
     }
 
     #[test]
@@ -3319,7 +3477,8 @@ mod tests {
         state.cpu_count = 2;
         state.detail_temp = Some(45.0);
         state.detail_loadavg = Some([0.42, 0.31, 0.25]);
-        state.detail_usage = Some(vec![(0, 0.1), (1, 0.3)]);
+        state.detail_times = Some(vec![(0, CpuTimes::default()), (1, CpuTimes::default())]);
+        state.detail_usage = vec![(0, Some(0.1)), (1, Some(0.3))];
         let view = build_view(&state, local_time(2026, 12, 17, 14, 5));
         let panel = &view.panels["power"];
         assert!(matches!(&panel.rows[0], Row::Text(text) if text.contains("Battery: 80%")));
@@ -3353,7 +3512,7 @@ mod tests {
             panel
                 .rows
                 .last()
-                .is_some_and(|row| row == &Row::CpuGrid(vec![(0, 10), (1, 30)]))
+                .is_some_and(|row| row == &Row::CpuGrid(vec![(0, Some(10)), (1, Some(30))]))
         );
         assert!(!view.panels.contains_key("cpu"));
     }
@@ -4543,7 +4702,10 @@ mod tests {
             &view.panels["power"],
             "CPU measuring"
         ));
-        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&view.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
 
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -4581,7 +4743,10 @@ mod tests {
             &hidden.panels["power"],
             "Load average: \u{2014}"
         ));
-        assert!(row_cpu_grid(&hidden.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&hidden.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
 
         // Opening the power panel starts the single CPU sampler immediately.
         settings
@@ -4604,7 +4769,7 @@ mod tests {
         let visible = wait_view(&mut updates, "cpu measured", |v| {
             v.panels.get("power").is_some_and(|p| {
                 panel_heading_contains(p, "CPU 25% total")
-                    && row_cpu_grid(p) == vec![(0, 25), (1, 25)]
+                    && row_cpu_grid(p) == vec![(0, Some(25)), (1, Some(25))]
             })
         })
         .await;
@@ -4623,7 +4788,7 @@ mod tests {
             v.panels.get("power").is_some_and(|p| {
                 panel_heading_contains(p, "CPU measuring")
                     && panel_has_text(p, "Temperature: \u{2014}")
-                    && row_cpu_grid(p).is_empty()
+                    && row_cpu_grid(p) == vec![(0, None), (1, None)]
             })
         })
         .await;
@@ -4638,7 +4803,105 @@ mod tests {
             &cleared.panels["power"],
             "CPU measuring"
         ));
-        assert!(row_cpu_grid(&cleared.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&cleared.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
+
+        drop(commands);
+        let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn power_panel_keeps_core_grid_placeholders_through_open_and_reopen() {
+        let test = TestEnv::new();
+        let (commands, settings, mut updates, handle) = start_engine(test.env.clone());
+        let initial = wait_view(&mut updates, "initial", |v| v.items.contains_key("clock")).await;
+        assert_eq!(
+            row_cpu_grid(&initial.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
+
+        settings
+            .send(settings_with(Arc::new(Config::default()), Some("power")))
+            .unwrap();
+        let opened = wait_view(&mut updates, "open loading grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU measuring")
+                    && panel_has_text(p, "Temperature: 45")
+                    && panel_has_text(p, "Load average: 0.42 / 0.31 / 0.25")
+                    && row_cpu_grid(p) == vec![(0, None), (1, None)]
+            })
+        })
+        .await;
+        let opened_row_count = opened.panels["power"].rows.len();
+        // Unchanged counters must remain loading, never report fake 0% cells.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let still_loading = updates.borrow_and_update().clone();
+        assert!(panel_heading_contains(
+            &still_loading.panels["power"],
+            "CPU measuring"
+        ));
+        assert_eq!(
+            row_cpu_grid(&still_loading.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
+        assert_eq!(still_loading.panels["power"].rows.len(), opened_row_count);
+
+        fs::write(
+            &test.cpu_file,
+            "cpu  110 0 0 130 0 0 0 0\ncpu0 55 0 0 65 0 0 0 0\ncpu1 55 0 0 65 0 0 0 0\n",
+        )
+        .unwrap();
+        let measured = wait_view(&mut updates, "measured grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU 25% total")
+                    && row_cpu_grid(p) == vec![(0, Some(25)), (1, Some(25))]
+            })
+        })
+        .await;
+        assert_eq!(measured.panels["power"].rows.len(), opened_row_count);
+
+        settings
+            .send(settings_with(Arc::new(Config::default()), None))
+            .unwrap();
+        wait_view(&mut updates, "closed keeps cached grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU measuring")
+                    && row_cpu_grid(p) == vec![(0, None), (1, None)]
+            })
+        })
+        .await;
+
+        // Hotplug while closed: reopening shows every new core as loading.
+        fs::write(
+            &test.cpu_file,
+            "cpu  300 0 0 300 0 0 0 0\ncpu0 100 0 0 100 0 0 0 0\ncpu1 100 0 0 100 0 0 0 0\ncpu2 100 0 0 100 0 0 0 0\n",
+        )
+        .unwrap();
+        settings
+            .send(settings_with(Arc::new(Config::default()), Some("power")))
+            .unwrap();
+        wait_view(&mut updates, "reopened hotplug grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU measuring")
+                    && panel_has_text(p, "Temperature: 45")
+                    && row_cpu_grid(p) == vec![(0, None), (1, None), (2, None)]
+            })
+        })
+        .await;
+        fs::write(
+            &test.cpu_file,
+            "cpu  330 0 0 360 0 0 0 0\ncpu0 110 0 0 120 0 0 0 0\ncpu1 110 0 0 120 0 0 0 0\ncpu2 110 0 0 120 0 0 0 0\n",
+        )
+        .unwrap();
+        wait_view(&mut updates, "measured hotplug grid", |v| {
+            v.panels.get("power").is_some_and(|p| {
+                panel_heading_contains(p, "CPU 33% total")
+                    && row_cpu_grid(p) == vec![(0, Some(33)), (1, Some(33)), (2, Some(33))]
+            })
+        })
+        .await;
 
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
@@ -4683,7 +4946,10 @@ mod tests {
             &view.panels["power"],
             "CPU measuring"
         ));
-        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&view.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
 
         // CPU remains gated off under the dashboard.
         fs::write(
@@ -4697,7 +4963,10 @@ mod tests {
             &view.panels["power"],
             "CPU measuring"
         ));
-        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&view.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
 
         settings.send(settings_with(config.clone(), None)).unwrap();
         wait_view(&mut updates, "main closed", |v| {
@@ -4814,7 +5083,7 @@ mod tests {
         wait_view(&mut updates, "power cpu grid", |v| {
             v.panels.get("power").is_some_and(|p| {
                 panel_heading_contains(p, "CPU 25% total")
-                    && row_cpu_grid(p) == vec![(0, 25), (1, 25)]
+                    && row_cpu_grid(p) == vec![(0, Some(25)), (1, Some(25))]
             })
         })
         .await;
@@ -4826,7 +5095,8 @@ mod tests {
                 .get("power")
                 .is_some_and(|items| items[0].text == "\u{2014} \u{2014}")
                 && v.panels.get("power").is_some_and(|p| {
-                    panel_heading_contains(p, "CPU measuring") && row_cpu_grid(p).is_empty()
+                    panel_heading_contains(p, "CPU measuring")
+                        && row_cpu_grid(p) == vec![(0, None), (1, None)]
                 })
         })
         .await;
@@ -4882,7 +5152,10 @@ mod tests {
             &view.panels["power"],
             "CPU measuring"
         ));
-        assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+        assert_eq!(
+            row_cpu_grid(&view.panels["power"]),
+            vec![(0, None), (1, None)]
+        );
 
         // Disabling the module clears battery/profile state.
         settings
@@ -4921,7 +5194,7 @@ mod tests {
         wait_view(&mut updates, "power panel grid", |v| {
             v.panels.get("power").is_some_and(|p| {
                 panel_heading_contains(p, "CPU 20% total")
-                    && row_cpu_grid(p) == vec![(0, 20), (1, 20)]
+                    && row_cpu_grid(p) == vec![(0, Some(20)), (1, Some(20))]
             })
         })
         .await;
@@ -4931,7 +5204,7 @@ mod tests {
         wait_view(&mut updates, "power panel closed", |v| {
             v.panels.get("power").is_some_and(|p| {
                 panel_heading_contains(p, "CPU measuring")
-                    && row_cpu_grid(p).is_empty()
+                    && row_cpu_grid(p) == vec![(0, None), (1, None)]
                     && panel_has_text(p, "Temperature: \u{2014}")
             })
         })
@@ -5040,7 +5313,7 @@ mod tests {
             },
             use_bus: false,
         };
-        let (commands, _settings, mut updates, handle) = start_engine(env);
+        let (commands, settings, mut updates, handle) = start_engine(env);
         let view = wait_view(&mut updates, "full view", |v| {
             v.items.len() == 3 && v.panels.contains_key("power")
         })
@@ -5052,6 +5325,20 @@ mod tests {
         assert!(view.panels["brightness"].title == "Brightness");
         assert!(panel_has_text(&view.panels["power"], "unavailable"));
         assert!(row_cpu_grid(&view.panels["power"]).is_empty());
+
+        // Opening the power panel with missing CPU stats keeps every row and
+        // never invents placeholder cores.
+        settings
+            .send(settings_with(Arc::new(Config::default()), Some("power")))
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let opened = updates.borrow_and_update().clone();
+        let power = &opened.panels["power"];
+        assert!(panel_heading_contains(power, "CPU measuring"));
+        assert!(panel_has_text(power, "Temperature: \u{2014}"));
+        assert!(panel_has_text(power, "Load average: \u{2014}"));
+        assert!(row_cpu_grid(power).is_empty());
+        assert_eq!(power.rows.len(), view.panels["power"].rows.len());
         drop(commands);
         let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
     }
