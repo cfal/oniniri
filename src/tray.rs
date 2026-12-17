@@ -2135,6 +2135,7 @@ impl Coordinator {
             if view.network_applet_id.is_none()
                 && is_network_applet_item(rec)
                 && offers_menu_action
+                && !(rec.menu_failed && rec.menu_tree.is_none())
                 && root_panel
                     .as_ref()
                     .is_some_and(|panel_id| panels.contains_key(panel_id))
@@ -3644,6 +3645,7 @@ mod tests {
     struct FakeNmMenuState {
         loaded_more: bool,
         revision: u32,
+        fail_root_layout: bool,
     }
 
     #[derive(Clone)]
@@ -3718,18 +3720,21 @@ mod tests {
             parent_id: i32,
             _recursion_depth: i32,
             _property_names: Vec<String>,
-        ) -> (u32, LayoutEntry) {
+        ) -> zbus::fdo::Result<(u32, LayoutEntry)> {
             self.calls
                 .lock()
                 .unwrap()
                 .get_layout_parents
                 .push(parent_id);
-            let (revision, loaded_more) = {
+            let (revision, loaded_more, fail_root_layout) = {
                 let state = self.state.lock().unwrap();
-                (state.revision, state.loaded_more)
+                (state.revision, state.loaded_more, state.fail_root_layout)
             };
+            if parent_id == 0 && fail_root_layout {
+                return Err(zbus::fdo::Error::Failed("root layout failed".into()));
+            }
             if parent_id == 0 {
-                (revision, (0, HashMap::new(), nm_applet_root_entries()))
+                Ok((revision, (0, HashMap::new(), nm_applet_root_entries())))
             } else if parent_id == 9 {
                 let children = if loaded_more {
                     vec![
@@ -3764,17 +3769,17 @@ mod tests {
                 let mut props = HashMap::new();
                 props.insert("label".to_string(), ov_str("More networks"));
                 props.insert("children-display".to_string(), ov_str("submenu"));
-                (revision, (9, props, children))
+                Ok((revision, (9, props, children)))
             } else if parent_id == 903 {
                 let mut props = HashMap::new();
                 props.insert("label".to_string(), ov_str("More networks"));
                 props.insert("children-display".to_string(), ov_str("submenu"));
-                (
+                Ok((
                     revision,
                     (903, props, vec![menu_child(9031, "Last resort", true, &[])]),
-                )
+                ))
             } else {
-                (revision, (parent_id, HashMap::new(), Vec::new()))
+                Ok((revision, (parent_id, HashMap::new(), Vec::new())))
             }
         }
 
@@ -4471,6 +4476,7 @@ mod tests {
         blueman_visibility_scenario().await;
         nm_applet_menu_scenario().await;
         network_applet_identity_scenario().await;
+        nm_applet_failed_root_recovery_scenario().await;
     }
 
     async fn dbus_get_name_owner(conn: &Connection, name: &str) -> Option<String> {
@@ -7149,6 +7155,101 @@ mod tests {
         assert!(view.panels.contains_key(&near_panel));
 
         harness.shutdown().await;
+    }
+
+    async fn nm_applet_failed_root_recovery_scenario() {
+        let mut harness = Harness::start();
+        let calls = Arc::new(Mutex::new(FakeCalls::default()));
+        let menu_state = Arc::new(Mutex::new(FakeNmMenuState {
+            fail_root_layout: true,
+            ..Default::default()
+        }));
+        let item_path = "/org/ayatana/NotificationItem/nm_applet";
+        let menu_path = "/org/ayatana/NotificationItem/nm_applet/Menu";
+        let sni_state = Arc::new(Mutex::new(FakeSniState {
+            id: "nm-applet".to_string(),
+            title: "Failed NM".to_string(),
+            icon_name: "network-wireless".to_string(),
+            item_is_menu: false,
+            menu: Some(menu_path.to_string()),
+            pixmap: Vec::new(),
+            tooltip: (String::new(), String::new()),
+            property_delay_ms: 0,
+            scroll_delay_ms: 0,
+            activate_delay_ms: 0,
+            fail_get_all: false,
+        }));
+        let fake = zbus::connection::Builder::session()
+            .unwrap()
+            .serve_at(
+                item_path,
+                FakeSni {
+                    state: sni_state,
+                    calls: calls.clone(),
+                    hang_activate: false,
+                },
+            )
+            .unwrap()
+            .serve_at(
+                menu_path,
+                FakeNmMenu {
+                    state: menu_state.clone(),
+                    calls: calls.clone(),
+                },
+            )
+            .unwrap()
+            .name("org.example.nm_applet_failed")
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        register_item(&fake, item_path).await;
+        let view = harness
+            .wait_view(|v| tray_items(v).iter().any(|i| i.text == "Failed NM"))
+            .await;
+        let item = tray_items(&view)
+            .into_iter()
+            .find(|i| i.text == "Failed NM")
+            .unwrap();
+        let (root_panel, open_cmd) = match &item.right {
+            Action::Open(panel, cmd) => (panel.clone(), cmd.clone()),
+            _ => panic!("failed nm-applet should retain its menu action"),
+        };
+        let view = harness
+            .wait_view(|v| {
+                v.panels.get(&root_panel).is_some_and(|panel| {
+                    panel
+                        .rows
+                        .iter()
+                        .any(|row| matches!(row, Row::Text(t) if t.contains("Menu unavailable")))
+                })
+            })
+            .await;
+        assert!(
+            view.network_applet_id.is_none(),
+            "failed root without a tree must not be selected"
+        );
+        assert!(
+            tray_items(&view).iter().any(|i| i.id == item.id),
+            "failed applet tray item must remain for retries"
+        );
+        assert!(view.panels.contains_key(&root_panel));
+
+        menu_state.lock().unwrap().fail_root_layout = false;
+        harness.send(open_cmd).await;
+        let view = harness
+            .wait_view(|v| {
+                v.network_applet_id.as_deref() == Some(item.id.as_str())
+                    && v.panels.get(&root_panel).is_some_and(|panel| {
+                        panel.rows.iter().any(|row| {
+                            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Edit Connections..."))
+                        })
+                    })
+            })
+            .await;
+        assert_eq!(view.network_applet_id.as_deref(), Some(item.id.as_str()));
+        harness.shutdown().await;
+        let _ = fake;
     }
 
     async fn blueman_visibility_scenario() {

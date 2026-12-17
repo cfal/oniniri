@@ -176,7 +176,6 @@ struct Shell {
     window_menu: Option<WindowMenuContext>,
     tooltip: TooltipState,
     idle_enabled: bool,
-    idle_retry: u64,
     command_error: Option<String>,
     module_centers: ModuleCenters,
     idle_statuses: IdleStatuses,
@@ -213,7 +212,6 @@ impl Shell {
             window_menu: None,
             tooltip: TooltipState::default(),
             idle_enabled: false,
-            idle_retry: 0,
             command_error: None,
             module_centers: Rc::new(RefCell::new(HashMap::new())),
             idle_statuses: Rc::new(RefCell::new(HashMap::new())),
@@ -587,7 +585,6 @@ impl Shell {
         let config = self.snapshot.config.clone();
         let snapshot = self.snapshot.clone();
         let idle_enabled = self.idle_enabled;
-        let idle_retry = self.idle_retry;
         let command_error = self.command_error.clone();
 
         let planned: Vec<(u64, OverflowPlan)> = self
@@ -637,7 +634,6 @@ impl Shell {
                     config.clone(),
                     &snapshot,
                     idle_enabled,
-                    idle_retry,
                     command_error.as_deref(),
                     plan.clone(),
                     window,
@@ -652,7 +648,6 @@ impl Shell {
                             config,
                             &snapshot,
                             idle_enabled,
-                            idle_retry,
                             command_error.as_deref(),
                             plan_retry,
                             window,
@@ -681,7 +676,6 @@ impl Shell {
         let config = self.snapshot.config.clone();
         let snapshot = self.snapshot.clone();
         let idle_enabled = self.idle_enabled;
-        let idle_retry = self.idle_retry;
         let dispatch = self.dispatch.clone();
         let icons = self.icons.clone();
         let centers = self.module_centers.clone();
@@ -702,7 +696,6 @@ impl Shell {
                     icons,
                     &snapshot,
                     idle_enabled,
-                    idle_retry,
                     key,
                     centers.clone(),
                     idle_statuses.clone(),
@@ -868,17 +861,17 @@ impl Shell {
                 }
             }
             Route::ToggleIdle => {
-                let (any_active, any_error) = {
-                    let statuses = self.idle_statuses.borrow();
-                    (
-                        statuses.values().any(|status| status.active),
-                        statuses.values().any(|status| status.error.is_some()),
-                    )
-                };
-                self.idle_enabled =
-                    content::next_idle_enabled(self.idle_enabled, any_active, any_error);
-                self.idle_retry = self.idle_retry.wrapping_add(1);
+                self.idle_enabled = !self.idle_enabled;
                 self.sync_bars(cx);
+                let statuses: Vec<content::IdleStatus> =
+                    self.idle_statuses.borrow().values().cloned().collect();
+                let settled = content::settle_idle_request(self.idle_enabled, &statuses);
+                if settled != self.idle_enabled {
+                    // All current bars failed: clear the outstanding request so
+                    // hotplug cannot inherit it; bars keep their error for display.
+                    self.idle_enabled = settled;
+                    self.sync_bars(cx);
+                }
                 self.sync_popup_snapshot(cx);
             }
             Route::Send {

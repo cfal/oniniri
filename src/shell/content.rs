@@ -30,7 +30,9 @@ pub fn collect_errors(snapshot: &Snapshot) -> Vec<String> {
 }
 
 /// Items for the right-hand modules listed in config.bar.right.
-/// Tray keeps all of its items; workspace/idle are handled separately.
+/// Uses `Snapshot::bar_items`, which also hides applets routed elsewhere (for
+/// example nm-applet when the network module takes over its menu); workspace
+/// and retired idle are handled separately.
 pub fn visible_modules(snapshot: &Snapshot, config: &Config) -> BTreeMap<String, Vec<Item>> {
     let mut modules = BTreeMap::new();
     for name in &config.bar.right {
@@ -194,15 +196,21 @@ pub fn power_removed(old: &Config, new: &Config) -> bool {
     has_power_module(old) && !has_power_module(new)
 }
 
-/// Requested idle state after a click on the Power toggle. If the previous
-/// request failed to create an inhibitor (confirmed off with an error), the
-/// next click retries instead of turning the requested flag off and becoming
-/// a dead click. Otherwise it is a normal toggle.
-pub fn next_idle_enabled(requested: bool, any_active: bool, any_error: bool) -> bool {
-    if requested && !any_active && any_error {
-        true
+/// Settle the outstanding idle-enable request after bars attempted it. If
+/// every current bar failed to create an inhibitor, clear the request so a
+/// later hotplugged bar cannot inherit it and start inhibiting without a new
+/// click; the bars keep their error for display, and an explicit retry is a
+/// normal off->on toggle.
+pub fn settle_idle_request(requested: bool, statuses: &[IdleStatus]) -> bool {
+    if requested
+        && !statuses.is_empty()
+        && statuses
+            .iter()
+            .all(|status| !status.active && status.error.is_some())
+    {
+        false
     } else {
-        !requested
+        requested
     }
 }
 
@@ -540,14 +548,40 @@ mod tests {
     }
 
     #[test]
-    fn next_idle_click_retries_after_failure_and_toggles_normally() {
-        assert!(next_idle_enabled(false, false, false));
-        assert!(!next_idle_enabled(true, true, false));
-        // Previous creation failed: confirmed off + error; click retries ON.
-        assert!(next_idle_enabled(true, false, true));
-        // An explicit request with no active inhibitor and no error (e.g.
-        // Power not in bar config) still turns the requested state off.
-        assert!(!next_idle_enabled(true, false, false));
+    fn failed_idle_request_is_cleared_and_hotplug_does_not_inherit_it() {
+        let failed = IdleStatus {
+            active: false,
+            error: Some("Idle inhibitor unavailable: denied".into()),
+        };
+        let active = IdleStatus {
+            active: true,
+            error: None,
+        };
+        let idle_off = IdleStatus::default();
+
+        // Enable click fails on every current bar: request is cleared while
+        // the confirmed error remains on the bar for display.
+        let mut requested = true;
+        requested = settle_idle_request(requested, std::slice::from_ref(&failed));
+        assert!(!requested);
+        // A bar surface hotplugged now receives requested=false, so it does
+        // not silently start inhibiting.
+        let hotplug_inherits = requested;
+        assert!(!hotplug_inherits);
+        // Explicit retry toggles off->on and attempts again; if it also fails
+        // the request is cleared again and a later hotplug still starts off.
+        requested = !requested;
+        assert!(requested);
+        requested = settle_idle_request(requested, &[failed.clone(), failed.clone()]);
+        assert!(!requested);
+        let hotplug_after_failed_retry = requested;
+        assert!(!hotplug_after_failed_retry);
+        // Success keeps the request and mixed states are not treated as all failed.
+        assert!(settle_idle_request(true, std::slice::from_ref(&active)));
+        assert!(settle_idle_request(true, &[failed.clone(), active]));
+        assert!(settle_idle_request(true, &[idle_off]));
+        assert!(!settle_idle_request(false, std::slice::from_ref(&failed)));
+        assert!(settle_idle_request(true, &[]));
     }
 
     #[test]
@@ -713,6 +747,19 @@ mod tests {
         );
         assert_ne!(off.background, on.background);
         assert_eq!(failed.background, off.background);
+        // Default active item uses the dark teal fill with light text so the
+        // light symbolic icon and green indicator remain readable.
+        assert_eq!(on.background, Some(theme::IDLE_ACTIVE_BG));
+        assert_eq!(on.foreground, Some(theme::IDLE_ACTIVE_FG));
+        assert_eq!(off.background, Some(0x2d3436));
+
+        let mut custom = Config::default();
+        custom.colors.insert("idle_active".into(), 0x203040);
+        custom.colors.insert("idle_active_fg".into(), 0xf0f1f2);
+        let custom_on = power_idle_item(&custom, &on_status);
+        assert_eq!(custom_on.background, Some(0x203040));
+        assert_eq!(custom_on.foreground, Some(0xf0f1f2));
+        assert_eq!(custom_on.indicator, Some(Indicator::On));
     }
 
     #[test]

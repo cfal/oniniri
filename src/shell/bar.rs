@@ -70,7 +70,6 @@ pub(super) struct BarSurface {
     inhibitor: Option<crate::idle::Inhibitor>,
     idle_cache: Option<crate::idle::IdleCache>,
     idle_attempted: bool,
-    idle_retry_seen: u64,
     idle_error: Option<String>,
     dispatch: Dispatch,
     icons: IconView,
@@ -91,7 +90,6 @@ impl BarSurface {
         icons: IconView,
         snapshot: &Snapshot,
         idle_enabled: bool,
-        idle_retry: u64,
         output_key: u64,
         module_centers: ModuleCenters,
         idle_statuses: IdleStatuses,
@@ -120,7 +118,6 @@ impl BarSurface {
             inhibitor: None,
             idle_cache: None,
             idle_attempted: false,
-            idle_retry_seen: idle_retry,
             idle_error: None,
             dispatch,
             icons,
@@ -140,7 +137,6 @@ impl BarSurface {
         config: Arc<Config>,
         snapshot: &Snapshot,
         idle_enabled: bool,
-        idle_retry: u64,
         command_error: Option<&str>,
         plan: OverflowPlan,
         window: &mut Window,
@@ -180,7 +176,7 @@ impl BarSurface {
         self.screen = screen;
         self.config = config;
 
-        self.apply_idle(idle_enabled, idle_retry, window);
+        self.apply_idle(idle_enabled, window);
         self.publish_idle_status();
         let idle_error_changed = self.idle_error != old_idle_error;
 
@@ -213,21 +209,14 @@ impl BarSurface {
         );
     }
 
-    fn apply_idle(&mut self, enabled: bool, idle_retry: u64, window: &mut Window) {
-        if idle_retry != self.idle_retry_seen {
-            self.idle_retry_seen = idle_retry;
-            // An explicit retry after a failed creation must be able to attempt
-            // again instead of becoming a dead click.
-            self.idle_attempted = false;
-        }
+    fn apply_idle(&mut self, enabled: bool, window: &mut Window) {
         // The Power panel toggle is usable via ctl/Quick Settings even when
         // Power is omitted from the bar configuration.
-        let should_inhibit = enabled;
-        if !should_inhibit {
+        if !enabled {
             // Dropping the inhibitor releases it; keep the cache across toggles
-            // and module removal for the lifetime of this surface.
+            // and module removal for the lifetime of this surface. A creation
+            // error stays visible until a later retry succeeds.
             self.inhibitor = None;
-            self.idle_error = None;
             self.idle_attempted = false;
             return;
         }
