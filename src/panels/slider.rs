@@ -260,12 +260,24 @@ impl SliderModel {
     }
 
     pub fn begin_drag_at(&mut self, value: i32, now: Instant) -> SliderDragWrite {
-        let baseline = self.display_value_at(
-            self.last_row_value,
-            self.identity.min,
-            self.identity.max,
-            now,
-        );
+        let pending_unconfirmed = self
+            .pending_value
+            .filter(|pending| *pending != self.last_row_value && !self.pending_expired_at(now));
+        let baseline = if pending_unconfirmed.is_some() {
+            self.last_row_value
+        } else {
+            self.display_value_at(
+                self.last_row_value,
+                self.identity.min,
+                self.identity.max,
+                now,
+            )
+        };
+        let carried_echoes = if pending_unconfirmed.is_some() {
+            std::mem::take(&mut self.pending_stale_echoes)
+        } else {
+            Vec::new()
+        };
         let value = clamp_value(value, self.identity.min, self.identity.max);
         self.dragging = true;
         self.drag_epoch = self.drag_epoch.wrapping_add(1);
@@ -276,13 +288,19 @@ impl SliderModel {
         self.drag_trailing_due = None;
         self.drag_known_values.clear();
         self.record_drag_value(baseline);
-        if value == baseline {
-            return SliderDragWrite::None;
+        if let Some(pending) = pending_unconfirmed {
+            self.record_drag_value(pending);
         }
-        self.drag_last_sent = Some(value);
-        self.drag_last_sent_at = Some(now);
-        self.record_drag_value(value);
-        SliderDragWrite::Send { value }
+        for echo in carried_echoes {
+            self.record_drag_value(echo);
+        }
+        if pending_unconfirmed.is_some() || value != baseline {
+            self.drag_last_sent = Some(value);
+            self.drag_last_sent_at = Some(now);
+            self.record_drag_value(value);
+            return SliderDragWrite::Send { value };
+        }
+        SliderDragWrite::None
     }
 
     #[cfg(test)]
@@ -326,6 +344,14 @@ impl SliderModel {
     #[cfg(test)]
     pub fn drag_to(&mut self, value: i32) -> SliderDragWrite {
         self.drag_to_at(value, Instant::now())
+    }
+
+    /// Keyboard adjustments are ignored while a pointer drag owns the slider.
+    pub fn keyboard_adjustment(&self, current: i32, key: &str, min: i32, max: i32) -> Option<i32> {
+        if self.dragging {
+            return None;
+        }
+        keyboard_adjust(current, key, min, max)
     }
 
     /// Flush the single trailing write scheduled for an active drag once its
@@ -1034,6 +1060,106 @@ mod tests {
         assert_eq!(
             model.flush_trailing_at(later + Duration::from_secs(1)),
             SliderDragWrite::None
+        );
+    }
+
+    #[test]
+    fn new_gesture_retries_unconfirmed_target_and_can_reverse_it() {
+        let t0 = Instant::now();
+        let mut model = audio_slider(50);
+        // The first gesture writes 70, but the write never confirms: the
+        // authoritative value stays 50 while optimistic 70 remains displayed.
+        assert_eq!(model.begin_drag_at(50, t0), SliderDragWrite::None);
+        assert_eq!(
+            model.drag_to_at(70, t0),
+            SliderDragWrite::Send { value: 70 }
+        );
+        let release = model
+            .finish_drag_at_value(70, t0 + Duration::from_millis(10))
+            .expect("active drag");
+        assert!(!release.dispatch);
+        assert_eq!(model.pending_value, Some(70));
+        let failed_at = t0 + Duration::from_millis(20);
+        assert_eq!(model.display_value_at(50, 0, 100, failed_at), 70);
+        model.sync_value_at(50, failed_at);
+        assert_eq!(model.pending_value, Some(70));
+
+        // Clicking the optimistic same position (70) must retry the absolute
+        // write instead of deduping against the unconfirmed pending value.
+        let retry_at = t0 + Duration::from_millis(30);
+        assert_eq!(
+            model.begin_drag_at(70, retry_at),
+            SliderDragWrite::Send { value: 70 }
+        );
+        assert_eq!(
+            model.drag_to_at(70, retry_at + Duration::from_millis(5)),
+            SliderDragWrite::None
+        );
+        let retry_release = model
+            .finish_drag_at_value(70, retry_at + Duration::from_millis(10))
+            .expect("active drag");
+        assert!(!retry_release.dispatch);
+        assert_eq!(model.pending_value, Some(70));
+        assert_eq!(
+            model.display_value_at(50, 0, 100, retry_at + Duration::from_millis(15)),
+            70
+        );
+
+        // A new gesture at the authoritative 50 can still reverse the
+        // outstanding 70 write; release dedupes the already-sent reversal.
+        let reverse_at = t0 + Duration::from_millis(60);
+        assert_eq!(
+            model.begin_drag_at(50, reverse_at),
+            SliderDragWrite::Send { value: 50 }
+        );
+        let reverse_release = model
+            .finish_drag_at_value(50, reverse_at + Duration::from_millis(10))
+            .expect("active drag");
+        assert!(!reverse_release.dispatch);
+        assert_eq!(model.pending_value, Some(50));
+
+        // A late echo of the reversed 70 must not pull the thumb backwards.
+        let stale_echo_at = reverse_at + Duration::from_millis(20);
+        model.sync_value_at(70, stale_echo_at);
+        assert_eq!(model.pending_value, Some(50));
+        assert_eq!(model.display_value_at(70, 0, 100, stale_echo_at), 50);
+        let confirm_at = reverse_at + Duration::from_millis(30);
+        model.sync_value_at(50, confirm_at);
+        assert_eq!(model.pending_value, None);
+        assert_eq!(model.display_value_at(50, 0, 100, confirm_at), 50);
+    }
+
+    #[test]
+    fn pointer_drag_ignores_keyboard_adjustments() {
+        let t0 = Instant::now();
+        let mut model = audio_slider(50);
+        assert_eq!(model.begin_drag_at(50, t0), SliderDragWrite::None);
+        assert_eq!(
+            model.drag_to_at(40, t0),
+            SliderDragWrite::Send { value: 40 }
+        );
+        // End during an active pointer drag must not jump to 100 or leave
+        // pending state that conflicts with the pointer value.
+        assert_eq!(model.keyboard_adjustment(40, "end", 0, 100), None);
+        assert_eq!(model.pending_value, None);
+        assert_eq!(model.display_value_at(50, 0, 100, t0), 40);
+        let release_at = t0 + Duration::from_millis(10);
+        let release = model
+            .finish_drag_at_value(40, release_at)
+            .expect("active drag");
+        assert!(!release.dispatch);
+        assert_eq!(model.pending_value, Some(40));
+        assert_eq!(
+            model.display_value_at(50, 0, 100, release_at + Duration::from_millis(5)),
+            40
+        );
+
+        // After release keyboard adjustment resumes normally.
+        assert_eq!(model.keyboard_adjustment(40, "end", 0, 100), Some(100));
+        model.set_pending_at(100, release_at + Duration::from_millis(10));
+        assert_eq!(
+            model.display_value_at(40, 0, 100, release_at + Duration::from_millis(15)),
+            100
         );
     }
 }

@@ -4795,7 +4795,7 @@ mod tests {
             activate_delay_ms: 0,
             fail_get_all: false,
         }));
-        let _fake2 = build_fake_connection(
+        let fake2 = build_fake_connection(
             "org.example.Fresh",
             FakeSni {
                 state: state2,
@@ -4811,7 +4811,8 @@ mod tests {
             .await;
         assert!(view.error.is_none());
         fresh.shutdown().await;
-        drop(fake);
+        fake2.close().await.unwrap();
+        fake.close().await.unwrap();
     }
 
     async fn transient_timeout_scenario() {
@@ -4830,7 +4831,7 @@ mod tests {
             activate_delay_ms: 0,
             fail_get_all: false,
         }));
-        let _fake = build_fake_connection(
+        let fake = build_fake_connection(
             "org.example.SlowTray",
             FakeSni {
                 state,
@@ -4868,6 +4869,7 @@ mod tests {
             "activation was retried after a timeout"
         );
         harness.shutdown().await;
+        fake.close().await.unwrap();
     }
 
     async fn admission_state_scenario() {
@@ -5012,8 +5014,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(200)).await;
         {
             let view = harness.updates_rx.borrow().clone();
-            assert_eq!(tray_items(&view).len(), 1);
-            assert_eq!(tray_items(&view)[0].text, "Healthy Tray");
+            let items = tray_items(&view);
+            assert_eq!(
+                items.len(),
+                1,
+                "unexpected tray items on fake bus: {:?}",
+                items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(items[0].text, "Healthy Tray");
         }
         let started = Instant::now();
         harness.send(activate).await;
@@ -5032,8 +5040,14 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(1900)).await;
         {
             let view = harness.updates_rx.borrow().clone();
-            assert_eq!(tray_items(&view).len(), 1);
-            assert_eq!(tray_items(&view)[0].text, "Healthy Tray");
+            let items = tray_items(&view);
+            assert_eq!(
+                items.len(),
+                1,
+                "unexpected tray items on fake bus: {:?}",
+                items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>()
+            );
+            assert_eq!(items[0].text, "Healthy Tray");
         }
         drop(stalled);
         harness.shutdown().await;
@@ -6236,6 +6250,8 @@ mod tests {
             "queued stale actions executed after timeout"
         );
         harness.shutdown().await;
+        _scroll_fake.close().await.unwrap();
+        _click_fake.close().await.unwrap();
     }
 
     async fn start_two_level(
@@ -6403,7 +6419,9 @@ mod tests {
                 .iter()
                 .any(|r| matches!(r, Row::Text(t) if t.contains("timed out")))
         }));
+        drop(emitter);
         harness.shutdown().await;
+        fake.close().await.unwrap();
     }
 
     async fn two_level_parent_removed_scenario() {

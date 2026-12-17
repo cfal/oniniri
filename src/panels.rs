@@ -35,7 +35,7 @@ use menu::{
 use password::PasswordField;
 use slider::{
     SliderDragWrite, SliderIdentity, SliderModel, SliderRelease, active_drag_matches,
-    command_with_value, fraction_from_value, keyboard_adjust, normalize_range, value_from_x,
+    command_with_value, fraction_from_value, normalize_range, value_from_x,
 };
 use tray_menu::{
     TRAY_MENU_PADDING, TRAY_MENU_ROW_HEIGHT, TRAY_MENU_SEPARATOR_HEIGHT,
@@ -2263,7 +2263,12 @@ impl Popup {
                 let Some((current, min, max)) = this.slider_row_values(row_ix, &identity) else {
                     return;
                 };
-                if let Some(next) = keyboard_adjust(current, &event.keystroke.key, min, max) {
+                let next = this.sliders.get(&row_ix).and_then(|control| {
+                    control
+                        .model
+                        .keyboard_adjustment(current, &event.keystroke.key, min, max)
+                });
+                if let Some(next) = next {
                     cx.stop_propagation();
                     let deadline = this.slider_set_pending(row_ix, &identity, next, cx);
                     let command = command_with_value(&command, next);
