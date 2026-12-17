@@ -86,8 +86,12 @@ focus() { tree "any(..|objects; .id?==$1 and .focused)"; }
 click() {
     local button=button1
     case ${2:-left} in right) button=button3;; middle) button=button2;; esac
+    # Model pointer motion into a menu. A single warp during a layer resize
+    # can leave the pointer on the underlying client until its next motion.
+    swaymsg -q "seat seat0 cursor set $(($1 - 1)) ${3:-14}"
+    sleep .1
     swaymsg -q "seat seat0 cursor set $1 ${3:-14}"
-    sleep .15
+    sleep .1
     swaymsg -q "seat seat0 cursor press $button"
     sleep .04
     swaymsg -q "seat seat0 cursor release $button"
@@ -95,7 +99,7 @@ click() {
 # Wait for the popup background before moving onto a newly mapped layer.
 # The input region can lag its creation when the software renderer is busy.
 popup_painted() {
-    grim -s 1 -g "$1,43 2x2" -t ppm - | python3 -c '
+    grim -s 1 -g "$1,$2 2x2" -t ppm - | python3 -c '
 import sys
 pixels = sys.stdin.buffer.read().split(b"\n", 3)[-1]
 sys.exit(len(pixels)!=12 or not (pixels[0] < pixels[1] < pixels[2]))
@@ -120,7 +124,7 @@ wait_for focus "$a"
 wait_for active 240
 echo 'Bar reserves space at the top and buttons focus real Sway containers'
 click 720 right
-wait_for popup_painted 760
+wait_for popup_painted 760 58
 click 810 left 54
 wait_for focus "$b"
 wait_for active 720
@@ -144,14 +148,14 @@ swaymsg -q 'workspace 2'
 open D
 sleep .25
 click 1404
-wait_for popup_painted 1100
+wait_for popup_painted 1100 146
 click 1150 left 146
 wait_for focus "$b"
 echo 'Workspace chooser returned to the active leaf on workspace 1'
 # Viewport-relative width controls operate on the selected task and stay open.
 sleep .25
 click 240 right
-wait_for popup_painted 270
+wait_for popup_painted 270 95
 click 445 left 91
 wait_for tree "any(..|objects; .id?==$a and .rect.width==792)"
 click 369 left 91
