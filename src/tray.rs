@@ -1640,7 +1640,12 @@ impl Coordinator {
                             break;
                         }
                     };
-                plan.push((index, node.id, menu_node_label(node)));
+                plan.push((
+                    index,
+                    node.id,
+                    menu_node_label(node),
+                    node.children.is_empty(),
+                ));
                 parent = node;
                 if index + 1 < steps.len() && node.children.is_empty() {
                     let pending = !rec.loaded_submenus.contains(&node.id)
@@ -1659,13 +1664,14 @@ impl Coordinator {
             return;
         };
         let mut resolution_changed = false;
+        let mut populated = Vec::new();
         let replacements = {
             let Some(steps) = rec.active_path.as_mut() else {
                 return;
             };
             let matched_steps = plan.len();
             let mut replacements = Vec::new();
-            for (index, new_id, new_label) in plan {
+            for (index, new_id, new_label, new_is_empty) in plan {
                 let Some(step) = steps.get_mut(index) else {
                     continue;
                 };
@@ -1674,11 +1680,14 @@ impl Coordinator {
                     resolution_changed = true;
                 }
                 step.missing = false;
+                if !new_is_empty {
+                    populated.push(new_id);
+                }
                 if let Some(label) = new_label {
                     step.label = Some(label);
                 }
                 if step.id != new_id {
-                    replacements.push((step.id, new_id));
+                    replacements.push((step.id, new_id, new_is_empty));
                     step.id = new_id;
                 }
             }
@@ -1692,24 +1701,43 @@ impl Coordinator {
             }
             replacements
         };
-        let renamed = !replacements.is_empty();
-        for (old_id, new_id) in replacements {
-            let old_terminal = rec.terminal_submenus.remove(&old_id);
-            let old_attempts = rec.recovery_attempts.remove(&old_id);
+        let transfers = replacements
+            .into_iter()
+            .map(|(old_id, new_id, new_is_empty)| {
+                (
+                    old_id,
+                    new_id,
+                    new_is_empty,
+                    rec.terminal_submenus.get(&old_id).copied(),
+                    rec.recovery_attempts.get(&old_id).copied(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let renamed = !transfers.is_empty();
+        for id in populated {
+            rec.failed_submenus.remove(&id);
+            rec.terminal_submenus.remove(&id);
+            rec.recovery_attempts.remove(&id);
+        }
+        for &(old_id, new_id, _, _, _) in &transfers {
             rec.failed_submenus.remove(&old_id);
+            rec.terminal_submenus.remove(&old_id);
             rec.loaded_submenus.remove(&old_id);
+            rec.recovery_attempts.remove(&old_id);
             cancel_submenu_fetch(rec, old_id);
             rec.loaded_submenus.remove(&new_id);
             rec.terminal_submenus.remove(&new_id);
             rec.failed_submenus.remove(&new_id);
             rec.recovery_attempts.remove(&new_id);
             cancel_submenu_fetch(rec, new_id);
-            if let Some(timed_out) = old_terminal {
+        }
+        for (_, new_id, new_is_empty, old_terminal, old_attempts) in transfers {
+            if new_is_empty && let Some(timed_out) = old_terminal {
                 rec.terminal_submenus.insert(new_id, timed_out);
                 rec.failed_submenus.insert(new_id, timed_out);
-            }
-            if let Some(attempts) = old_attempts {
-                rec.recovery_attempts.insert(new_id, attempts);
+                if let Some(attempts) = old_attempts {
+                    rec.recovery_attempts.insert(new_id, attempts);
+                }
             }
         }
         let unresolved = rec
@@ -1723,6 +1751,9 @@ impl Coordinator {
         for id in unresolved {
             rec.loaded_submenus.remove(&id);
             rec.failed_submenus.remove(&id);
+            if !rec.terminal_submenus.contains_key(&id) {
+                rec.recovery_attempts.remove(&id);
+            }
             cancel_submenu_fetch(rec, id);
         }
         if renamed || resolution_changed {
@@ -4439,23 +4470,34 @@ mod tests {
     }
 
     async fn register_item(client: &Connection, name: &str) {
-        let deadline = Instant::now() + Duration::from_secs(4);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        let body = (name,);
+        let mut last_error = None;
         loop {
-            let result = client
-                .call_method(
-                    Some(WATCHER_NAME),
-                    WATCHER_PATH,
-                    Some(WATCHER_NAME),
-                    "RegisterStatusNotifierItem",
-                    &(name,),
-                )
-                .await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                panic!("watcher never accepted registration: {last_error:?}");
+            }
+            let attempt_deadline = deadline.min(now + Duration::from_secs(1));
+            let call = client.call_method(
+                Some(WATCHER_NAME),
+                WATCHER_PATH,
+                Some(WATCHER_NAME),
+                "RegisterStatusNotifierItem",
+                &body,
+            );
+            let result = match tokio::time::timeout_at(attempt_deadline, call).await {
+                Ok(result) => result,
+                Err(_) => {
+                    last_error = Some("registration call timed out".to_string());
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    continue;
+                }
+            };
             if result.is_ok() {
                 return;
             }
-            if Instant::now() >= deadline {
-                panic!("watcher never accepted registration: {result:?}");
-            }
+            last_error = Some(format!("{result:?}"));
             tokio::time::sleep(Duration::from_millis(40)).await;
         }
     }
@@ -6499,6 +6541,47 @@ mod tests {
         let _ = fake;
     }
 
+    async fn coordinator_with_active_path(
+        tree: wire::MenuTree,
+        path: &[i32],
+    ) -> (
+        Coordinator,
+        watch::Receiver<Arc<View>>,
+        mpsc::Receiver<SessEvent>,
+        watch::Sender<bool>,
+    ) {
+        let conn = Connection::session().await.unwrap();
+        let (event_tx, event_rx) = mpsc::channel(MAX_EVENTS);
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let (updates_tx, updates_rx) = watch::channel(Arc::new(View::default()));
+        let mut coord = Coordinator::new(
+            conn,
+            Arc::new(Mutex::new(WatcherShared::default())),
+            event_tx,
+            stop_rx,
+            updates_tx,
+            Settings::default(),
+        );
+        let mut rec = ItemRecord::new(
+            1,
+            "key".into(),
+            ":1.900".into(),
+            ":1.900".into(),
+            None,
+            "/StatusNotifierItem".into(),
+            ":1.900/StatusNotifierItem".into(),
+        );
+        rec.props.menu_path = Some("/MenuBar".into());
+        rec.menu_tree = Some(tree.clone());
+        rec.menu_revision = tree.revision;
+        rec.active_path = Some(build_active_steps(&tree.root, path, None));
+        coord.items.insert(1, rec);
+        coord.by_key.insert("key".into(), 1);
+        coord.items.get_mut(&1).unwrap().menu_versions.insert(0, 1);
+        coord.on_menu_loaded(1, 0, 1, false, 0, Ok(tree));
+        (coord, updates_rx, event_rx, stop_tx)
+    }
+
     async fn menu_refetch_loop_scenario() {
         let conn = Connection::session().await.unwrap();
         let shared = Arc::new(Mutex::new(WatcherShared::default()));
@@ -6636,6 +6719,283 @@ mod tests {
         assert!(rec.failed_submenus.contains_key(&4));
         let view = updates_rx.borrow().clone();
         assert!(view.panels.keys().any(|k| k.starts_with("tray-menu-1")));
+
+        // A replacement root while a lazy fetch is still in flight cancels the
+        // old request; that cancellation is not a rejected recovery attempt.
+        let more_root = |id: i32, children: Vec<wire::MenuNode>, revision: u32| wire::MenuTree {
+            revision,
+            root: wire::MenuNode {
+                id: 0,
+                children: vec![wire::MenuNode {
+                    id,
+                    label: Some("More".into()),
+                    has_submenu: true,
+                    children,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let tree4 = more_root(4, Vec::new(), 1);
+        let (mut coord2, _updates2, _events2, _stop2) =
+            coordinator_with_active_path(tree4, &[4]).await;
+        assert!(coord2.items[&1].menu_versions.contains_key(&4));
+        assert_eq!(coord2.items[&1].recovery_attempts.get(&4), Some(&1));
+
+        let tree5 = more_root(5, Vec::new(), 2);
+        coord2
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 50);
+        coord2.on_menu_loaded(1, 0, 50, false, 0, Ok(tree5));
+        {
+            let rec = &coord2.items[&1];
+            assert_eq!(rec.active_path.as_ref().unwrap()[0].id, 5);
+            assert!(!rec.menu_versions.contains_key(&4));
+            assert!(
+                rec.menu_versions.contains_key(&5),
+                "superseding renumbered lazy submenu was not refetched"
+            );
+            assert_eq!(rec.recovery_attempts.get(&5), Some(&1));
+            assert!(!rec.failed_submenus.contains_key(&5));
+            assert!(!rec.terminal_submenus.contains_key(&5));
+        }
+
+        // Disappearing mid-fetch cancels the attempt without spending budget,
+        // and a later unique reappearance can fetch the new id.
+        let tree_missing = wire::MenuTree {
+            revision: 3,
+            root: wire::MenuNode::default(),
+        };
+        coord2
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 51);
+        coord2.on_menu_loaded(1, 0, 51, false, 0, Ok(tree_missing));
+        {
+            let rec = &coord2.items[&1];
+            assert!(!rec.menu_versions.contains_key(&5));
+            assert!(
+                !rec.recovery_attempts.contains_key(&5),
+                "cancelled in-flight attempt was treated as a rejection"
+            );
+            assert!(!rec.terminal_submenus.contains_key(&5));
+            assert!(!rec.active_path.as_ref().unwrap()[0].resolved);
+        }
+        let tree6 = more_root(6, Vec::new(), 4);
+        coord2
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 52);
+        coord2.on_menu_loaded(1, 0, 52, false, 0, Ok(tree6));
+        {
+            let rec = &coord2.items[&1];
+            assert_eq!(rec.active_path.as_ref().unwrap()[0].id, 6);
+            assert!(
+                rec.menu_versions.contains_key(&6),
+                "reappeared lazy submenu was not fetched after cancelled attempt"
+            );
+            assert_eq!(rec.recovery_attempts.get(&6), Some(&1));
+            assert!(!rec.failed_submenus.contains_key(&6));
+            assert!(!rec.terminal_submenus.contains_key(&6));
+        }
+
+        // A populated replacement supersedes a failed child fetch and must
+        // clear the old presentation error instead of migrating it.
+        let tree_fail = more_root(4, Vec::new(), 1);
+        let (mut coord3, updates_rx3, _events3, _stop3) =
+            coordinator_with_active_path(tree_fail, &[4]).await;
+        let seq4 = coord3.items[&1].menu_versions[&4];
+        coord3.on_menu_loaded(1, 4, seq4, false, 0, Err(MenuFetchError::Timeout));
+        assert_eq!(coord3.items[&1].failed_submenus.get(&4), Some(&true));
+        assert_eq!(coord3.items[&1].terminal_submenus.get(&4), Some(&true));
+
+        let populated = more_root(
+            5,
+            vec![wire::MenuNode {
+                id: 50,
+                label: Some("Child".into()),
+                ..Default::default()
+            }],
+            2,
+        );
+        coord3
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 60);
+        coord3.on_menu_loaded(1, 0, 60, false, 0, Ok(populated));
+        {
+            let rec = &coord3.items[&1];
+            assert_eq!(rec.active_path.as_ref().unwrap()[0].id, 5);
+            assert!(
+                !rec.failed_submenus.contains_key(&5),
+                "populated replacement kept stale presentation error"
+            );
+            assert!(!rec.terminal_submenus.contains_key(&5));
+            assert!(!rec.recovery_attempts.contains_key(&5));
+        }
+        let view = updates_rx3.borrow().clone();
+        let panel = view
+            .panels
+            .get("tray-menu-1-4")
+            .expect("active panel for populated replacement");
+        assert!(panel.rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Child"))
+        }));
+        assert!(!panel.rows.iter().any(|row| {
+            matches!(row, Row::Text(text) if text.contains("timed out") || text.contains("unavailable"))
+        }));
+
+        // Non-root parent update: missing child one revision, then the same
+        // child id fully populated must clear its obsolete presentation error.
+        let parent_root = |children: Vec<wire::MenuNode>, revision: u32| wire::MenuTree {
+            revision,
+            root: wire::MenuNode {
+                id: 100,
+                label: Some("Parent".into()),
+                has_submenu: true,
+                children,
+                ..Default::default()
+            },
+        };
+        let child_lazy = wire::MenuNode {
+            id: 8413,
+            label: Some("Child".into()),
+            has_submenu: true,
+            ..Default::default()
+        };
+        let tree_parent = wire::MenuTree {
+            revision: 1,
+            root: wire::MenuNode {
+                id: 0,
+                children: vec![wire::MenuNode {
+                    id: 100,
+                    label: Some("Parent".into()),
+                    has_submenu: true,
+                    children: vec![child_lazy],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        let (mut coord4, updates_rx4, _events4, _stop4) =
+            coordinator_with_active_path(tree_parent, &[100, 8413]).await;
+        let seq_child = coord4.items[&1].menu_versions[&8413];
+        coord4.on_menu_loaded(1, 8413, seq_child, false, 0, Err(MenuFetchError::Timeout));
+        assert_eq!(coord4.items[&1].terminal_submenus.get(&8413), Some(&true));
+
+        coord4
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(100, 70);
+        coord4.on_menu_loaded(1, 100, 70, false, 0, Ok(parent_root(Vec::new(), 2)));
+        assert_eq!(coord4.items[&1].failed_submenus.get(&8413), Some(&true));
+        assert!(!coord4.items[&1].active_path.as_ref().unwrap()[1].resolved);
+
+        let populated_parent = parent_root(
+            vec![wire::MenuNode {
+                id: 8413,
+                label: Some("Child".into()),
+                has_submenu: true,
+                children: vec![wire::MenuNode {
+                    id: 9001,
+                    label: Some("Leaf".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            3,
+        );
+        coord4
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(100, 71);
+        coord4.on_menu_loaded(1, 100, 71, false, 0, Ok(populated_parent));
+        {
+            let rec = &coord4.items[&1];
+            assert!(rec.active_path.as_ref().unwrap()[1].resolved);
+            assert!(
+                !rec.failed_submenus.contains_key(&8413),
+                "same-id populated child kept stale error presentation"
+            );
+            assert!(!rec.terminal_submenus.contains_key(&8413));
+            assert!(!rec.recovery_attempts.contains_key(&8413));
+        }
+        let view = updates_rx4.borrow().clone();
+        let panel = view
+            .panels
+            .get("tray-menu-1-100_8413")
+            .expect("active child panel after populated parent update");
+        assert!(panel.rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Leaf"))
+        }));
+
+        // Overlapping renumber 3/4 -> 4/5 must snapshot child state at id 4
+        // before clearing ids for the parent's new id 4.
+        let tree_overlap_start = more_root(
+            3,
+            vec![wire::MenuNode {
+                id: 4,
+                label: Some("Child".into()),
+                has_submenu: true,
+                ..Default::default()
+            }],
+            1,
+        );
+        let (mut coord5, _updates5, _events5, _stop5) =
+            coordinator_with_active_path(tree_overlap_start, &[3, 4]).await;
+        let seq4 = coord5.items[&1].menu_versions[&4];
+        coord5.on_menu_loaded(1, 4, seq4, false, 0, Err(MenuFetchError::Timeout));
+        assert_eq!(coord5.items[&1].terminal_submenus.get(&4), Some(&true));
+        assert_eq!(coord5.items[&1].recovery_attempts.get(&4), Some(&1));
+
+        let overlap_tree = more_root(
+            4,
+            vec![wire::MenuNode {
+                id: 5,
+                label: Some("Child".into()),
+                has_submenu: true,
+                ..Default::default()
+            }],
+            2,
+        );
+        coord5
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 80);
+        coord5.on_menu_loaded(1, 0, 80, false, 0, Ok(overlap_tree));
+        {
+            let rec = &coord5.items[&1];
+            let ids = rec
+                .active_path
+                .as_ref()
+                .unwrap()
+                .iter()
+                .map(|step| step.id)
+                .collect::<Vec<_>>();
+            assert_eq!(ids, vec![4, 5]);
+            assert!(
+                !rec.menu_versions.contains_key(&5),
+                "overlapping renumber lost child rejection and refetched"
+            );
+            assert_eq!(rec.terminal_submenus.get(&5), Some(&true));
+            assert_eq!(rec.failed_submenus.get(&5), Some(&true));
+            assert_eq!(rec.recovery_attempts.get(&5), Some(&1));
+        }
     }
 
     async fn sustained_input_scenario() {
