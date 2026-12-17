@@ -318,9 +318,7 @@ pub fn next_rate(current_mhz: u32, rates: &[u32]) -> Option<u32> {
         .or_else(|| rates.first().copied())
 }
 
-pub fn round_hz(mhz: u32) -> u32 {
-    ((mhz as f64) / 1000.0).round() as u32
-}
+pub(super) use super::super::rates::round_hz;
 
 pub fn rate_matches_resolution(output: &Output, mhz: u32) -> bool {
     let Some(current) = current_mode(output) else {

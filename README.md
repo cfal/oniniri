@@ -1,10 +1,10 @@
 # Oniniri
 
-Oniniri is a top bar and Quick Settings for Niri. Window buttons follow the column order on each monitor. You can use the bar to pair two windows, rearrange columns, or stack windows without entering Overview. One GPUI application shares device state and a tray host across monitors.
+Oniniri is a Wayland top bar with window buttons, Quick Settings and a system tray for Niri and Sway. Each monitor shows the tasks on its active workspace. The bar follows Niri's column order or Sway's container tree. One GPUI application shares device state and the tray across monitors.
 
 ## Build and try it
 
-The target environment is Fedora 45 with Niri 26.04, a Wayland session, Vulkan, and a session D-Bus. The repository pins Rust 1.100.0, GPUI 0.3.0 and the Niri IPC crate. Build with Rustup, a C toolchain, pkg-config and the Wayland and xkbcommon development files. Noto Sans, Font Awesome and a desktop icon theme provide the default typography and symbols.
+The target environment is Fedora 45 with Niri 26.04 or Sway 1.12, a Wayland session, Vulkan, and a session D-Bus. The repository pins Rust 1.100.0, GPUI 0.3.0 and the Niri IPC crate. Build with Rustup, a C toolchain, pkg-config and the Wayland and xkbcommon development files. Noto Sans, Font Awesome and a desktop icon theme provide the default typography and symbols.
 
 ```sh
 cargo +1.100.0 build --release --locked
@@ -12,7 +12,7 @@ cargo +1.100.0 build --release --locked
 ./target/release/oniniri --no-tray
 ```
 
-Run the last command from a Niri terminal. **The preview adds a second bar** if Waybar is running. It reserves space until you exit it. The flag keeps the existing tray owner in charge, even across configuration reloads. Device controls still operate real devices. The build and preview leave your login startup, keyboard bindings and desktop configuration files alone.
+Run the last command from a terminal inside the compositor you want to use. **The preview adds a second bar** if Waybar or swaybar is running. It reserves space until you exit it. The flag keeps the existing tray owner in charge, even across configuration reloads. Device controls still operate real devices. The build and preview leave your login startup, keyboard bindings and desktop configuration files alone.
 
 From a second terminal in this checkout, try the calendar and then close the preview.
 
@@ -27,7 +27,25 @@ Run without `--no-tray` for a replacement session. The tray needs the `org.kde.S
 
 If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for the trial. For a temporary handoff, quit the preview, stop the existing Waybar process, verify that the watcher name is free, then run `./target/release/oniniri` in the foreground. Check the network menu, Bluetooth and the tray icons of your running apps. To roll back, quit Oniniri and run `niri msg action spawn -- waybar`. Check the tray again. With the original startup entry intact, a fresh Niri login starts Waybar. Leave autostart alone until real applets, idle lock, suspend, hotplug and power use have been checked.
 
-## Using the strip
+### Start on Sway
+
+To use Oniniri as your only bar, install the release binary where your Sway session can find it.
+
+```sh
+install -Dm755 target/release/oniniri ~/.local/bin/oniniri
+```
+
+In `~/.config/sway/config`, replace the stock `bar { ... }` block with this line and start a fresh session.
+
+```sway
+exec ~/.local/bin/oniniri
+```
+
+Oniniri reads `SWAYSOCK` from Sway and `NIRI_SOCKET` from Niri. If both are set in a nested session, it checks the Wayland display in Niri's socket name and falls back to the desktop name for custom socket paths. If detection is ambiguous, unset the outer session's socket variable before starting the bar.
+
+On Sway, click a task to focus it, middle-click to close it and right-click to open its menu. Use the split button on a different tiled task to place it beside the focused window, or right-click the button to place it below. Sway controls the final sizes and redistributes space when a window closes. The workspace chooser switches to the selected workspace's last active window. The Power panel uses the current monitor's available modes. Confirmed logout runs `swaymsg exit`.
+
+### Using the Niri strip
 
 | Gesture | Result |
 | --- | --- |
@@ -73,7 +91,7 @@ Audio uses `pactl` against PipeWire's PulseAudio interface. Networking uses Netw
 
 Without a configuration file the bar uses its defaults. [Example configuration](examples/config.toml) shows the module order, colors and laptop interface list. Change the interfaces to match `ip link` on another computer. Oniniri watches `$XDG_CONFIG_HOME/oniniri/config.toml`, normally `~/.config/oniniri/config.toml`. A bad edit shows a diagnostic and keeps the last working configuration. Run `oniniri check` to validate a file without starting the UI.
 
-Use the following commands with the compiled binary. An accepted command is queued for the running session. Its result is reflected in the desktop or the panel. The control socket lives under the user runtime directory and accepts a fixed set of operations.
+The panel and quit commands work on both compositors. These examples use Niri window IDs and include Niri-specific actions such as Undo, Overview and the dedicated scratchpad. An accepted command is queued for the running session. Its result is reflected in the desktop or the panel. The control socket lives under the user runtime directory and accepts a fixed set of operations.
 
 ```sh
 ./target/release/oniniri ctl split next
@@ -98,8 +116,11 @@ cargo +1.100.0 test --locked
 cargo +1.100.0 clippy --locked --all-targets -- -D warnings
 cargo +1.100.0 build --locked
 tests/nested.sh target/debug/oniniri
+tests/sway.sh target/debug/oniniri
 ```
 
-The nested test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
+The Sway test starts a headless compositor with a private home directory and bus. It uses foot, swaymsg, dbus-run-session, jq, grim and Python 3 to verify the bar reservation, focus, menu, splits, close, workspace switching, resizing and output hotplug.
+
+The nested Niri test needs Sway, Niri, dbus-run-session, busctl, Alacritty, jq, wlrctl, wtype, grim, Python 3 and a working Vulkan driver. It uses a private home directory, a separate session bus and headless Wayland sockets. It checks a 2880 × 1800 output at 160%, window actions, visible panel content, dismissal, idle inhibition, configuration changes and tray ownership. Set `KEEP_LOGS=1` to keep its temporary directory for inspection.
 
 GPUI passes file drags to the bar but filters out link-only drags on Wayland. The strip currently handles one drag on one output at a time. The [design](DESIGN.md) describes later work on group selection, cross-monitor drags, timed display-profile rollback and additional scratchpads. The nested test cannot establish physical battery life, refresh-rate behavior, mobile coverage or actual suspend and lock behavior.

@@ -40,7 +40,7 @@ const MAX_BUTTON_MIN_WIDTH: u32 = 1024;
 const MAX_SPEED_INTERVAL_SECONDS: u64 = 3600;
 
 const USAGE: &str = "\
-oniniri - Niri bar and control panels
+oniniri - Niri and Sway bar and control panels
 
 USAGE:
   oniniri [--no-tray]
@@ -60,16 +60,16 @@ USAGE:
   oniniri ctl split previous
   oniniri ctl split ID
       Pair the focused window with the next or previous column, or with the
-      Niri window ID.
+      Niri window ID or Sway container ID.
 
   oniniri ctl cycle-width
       Cycle the focused window width: maximized, half, third, maximized.
 
   oniniri ctl undo
-      Undo the last split.
+      Undo the last Niri split.
 
   oniniri ctl scratchpad
-      Toggle the dedicated scratchpad terminal.
+      Toggle the dedicated Niri scratchpad terminal.
 
   oniniri ctl overview
       Toggle the Niri overview.

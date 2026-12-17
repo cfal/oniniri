@@ -15,20 +15,13 @@ use tokio::sync::mpsc;
 
 const EVENT_QUEUE: usize = 256;
 
-const BACKEND: Backend = Backend {
+pub(super) const BACKEND: Backend = Backend {
     run: |ctx| Box::pin(run_with_source(ctx, SocketSource::Env)),
     logout: LogoutCommand {
         program: "niri",
         args: &["msg", "action", "quit", "--skip-confirmation"],
     },
 };
-
-pub(super) fn detect() -> Option<Backend> {
-    SocketSource::Env
-        .path()
-        .filter(|path| !path.as_os_str().is_empty())
-        .map(|_| BACKEND)
-}
 
 async fn run_with_source(mut ctx: Context, source: SocketSource) {
     let mut settings = ctx.settings.clone();

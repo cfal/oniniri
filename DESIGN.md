@@ -1,17 +1,17 @@
 # Oniniri
 
-**Design proposal · 17 December 2026 · Fedora 45 / Niri 26.04**
+**Design proposal · 17 December 2026 · Fedora 45 / Niri 26.04 / Sway 1.12**
 
 [Reference review](#what-to-take-from-niri-bar) · [Window interactions](#window-interactions) · [Panels](#panels-and-controls) · [Implementation](#implementation) · [Rollout](#delivery-and-acceptance)
 
-Oniniri is a Niri-only taskbar and set of quick settings panels written in Rust with GPUI. Its main job is to let you arrange windows directly from the bar. The first release should be able to replace the current Waybar session without giving up its window controls, tray, cellular support or battery life.
+Oniniri is a taskbar and set of quick settings panels for Niri and Sway written in Rust with GPUI. The original interaction proposal below describes Niri. Its main job is to let you arrange windows directly from the bar. The first release should be able to replace the current Waybar session without giving up its window controls, tray, cellular support or battery life.
 
 **The first interaction to build is Shift+click to split any two windows.** Suppose the strip reads `Editor | Files | Browser | Terminal` and Editor has focus. Shift+click Browser. Editor and Browser now occupy the left and right halves of the screen, Files moves after them, and typing still goes to Editor. A later “Undo split” can put Browser back. No trip through Overview, no counting columns.
 
 ## Scope and decisions
 
-- One application owns the bar, popups, tray host and hardware state. Each monitor gets a view of that state. Niri owns layout and focus. Existing services such as NetworkManager remain authoritative for their devices.
-- Start with the existing horizontal top bar. Support multiple outputs and fractional scaling from the first prototype. Keep Fuzzel, Mako, swaylock, swayidle, polkit, nm-applet and Blueman. No dock, notification server, clipboard history, plugin ABI or abstraction over other compositors.
+- One application owns the bar, popups, tray host and hardware state. Each monitor gets a view of that state. The compositor owns layout and focus. Existing services such as NetworkManager remain authoritative for their devices.
+- Start with the existing horizontal top bar. Support multiple outputs and fractional scaling from the first prototype. Keep Fuzzel, Mako, swaylock, swayidle, polkit, nm-applet and Blueman. No dock, notification server, clipboard history, or plugin ABI.
 - Use GPUI for the new UI. Prove placement, input, rendering cost and idle inhibition before committing to a full port. Pin matching GPUI packages to one tested revision and commit the lockfile. [GPUI versioning](https://gpui.rs/docs/reference/versioning/)
 - Write the implementation in Oniniri. Use the reference projects for behavior and test cases. Review provenance before importing source. No Oniniri license has been chosen.
 
@@ -143,9 +143,9 @@ Use one Rust workspace. Keep state, layout math, command planning and protocol f
 
 ### Desktop backend
 
-Niri is the only supported compositor. The entry point calls `desktop::detect` once after local commands such as `check` have returned. A backend supplies one worker for all outputs and the command used by the confirmed logout action. The runtime owns the worker lifetime, panel settings, resume notifications and the bounded queue shared by clicks and CLI commands.
+Oniniri supports Niri and Sway. The entry point calls `desktop::detect` once after local commands such as `check` have returned. A backend supplies one worker for all outputs and the command used by the confirmed logout action. The runtime owns the worker lifetime, panel settings, resume notifications and the bounded queue shared by clicks and CLI commands.
 
-Each backend owns its native data structures, IPC, reconnection and validation. The Niri adapter in `src/desktop/niri/` translates columns and tiles into a display-ordered task list. A tree-based adapter could traverse its containers in display order instead. The bar never needs to construct artificial columns for those containers.
+Each backend owns its native data structures, IPC, reconnection and validation. The Niri adapter in `src/desktop/niri/` translates columns and tiles into a display-ordered task list. The Sway adapter in `src/desktop/sway/` traverses tiled and floating containers in tree order. It subscribes before reading the initial tree and outputs. A dedicated reader handles Sway events while a second socket handles requests. A short batching interval combines event bursts, and the worker reads fresh geometry before and after actions. An IPC disconnect clears the published tasks. A new connection generation rejects controls from the previous session, even when a container ID is reused.
 
 * Publish a `Screen` per output with the connector name, logical bounds, focus, connection epoch and ordered tasks. Treat task and workspace IDs as opaque. A focus revision preserves focus changes through coalesced updates.
 * Support `focus` and `close` by ID. Supply window menus under `window-<id>` and build their rows from valid actions. Supply workspace and mode buttons only when supported.

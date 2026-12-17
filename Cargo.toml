@@ -3,7 +3,7 @@ name = "oniniri"
 version = "0.1.0"
 edition = "2024"
 publish = false
-description = "A column-aware GPUI bar and control panels for Niri"
+description = "A GPUI bar and control panels for Niri and Sway"
 
 [dependencies]
 anyhow = "1"

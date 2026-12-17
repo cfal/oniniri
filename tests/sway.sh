@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# Isolated native Sway session with private home, sockets and bus.
+app=$(realpath "${1:-target/debug/oniniri}")
+test -x "$app" || exit 1
+for cmd in sway swaymsg foot grim jq dbus-run-session python3; do
+    command -v "$cmd" >/dev/null || { echo "Missing test dependency $cmd" >&2; exit 1; }
+done
+set -euo pipefail
+test_dir="$(mktemp -d)"
+trap 'rm -rf "$test_dir"' EXIT
+cd "$test_dir"
+unset DISPLAY WAYLAND_DISPLAY WAYLAND_SOCKET NIRI_SOCKET SWAYSOCK I3SOCK DBUS_SESSION_BUS_ADDRESS
+export XDG_RUNTIME_DIR=$PWD HOME=$PWD/home XDG_CONFIG_HOME=$PWD/config
+export XDG_CACHE_HOME=$PWD/cache XDG_DATA_HOME=$PWD/data XDG_STATE_HOME=$PWD/state
+export DBUS_SYSTEM_BUS_ADDRESS=unix:path=$PWD/missing PULSE_SERVER=unix:$PWD/no-pulse
+export WLR_BACKENDS=headless WLR_HEADLESS_OUTPUTS=1 WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
+export LIBGL_ALWAYS_SOFTWARE=1 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway
+mkdir -p "$HOME" config/oniniri
+cat >private.conf <<'EOF'
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <policy context="default">
+    <allow own="*"/><allow send_destination="*"/><allow receive_sender="*"/>
+  </policy>
+</busconfig>
+EOF
+timeout 80 dbus-run-session --config-file="$PWD/private.conf" -- bash -seu -o pipefail -- "$app" <<'INNER'
+app=$1
+trap 'jobs -pr | xargs -r kill 2>/dev/null || true; wait || true' EXIT
+trap 'echo "Failed at line $LINENO: $BASH_COMMAND"; tail -n 8 app.log sway.log 2>/dev/null || true' ERR
+wait_for() {
+    for _ in {1..100}; do
+        if "$@"; then return 0; fi
+        sleep .05
+    done
+    echo "Timed out waiting for $*" >&2
+    return 1
+}
+printf 'output * mode 1440x900\nfocus_follows_mouse no\ndefault_border pixel 0\n' >sway.conf
+sway -c "$PWD/sway.conf" >sway.log 2>&1 &
+pid=$!
+export WAYLAND_DISPLAY=wayland-1 SWAYSOCK=$PWD/sway-ipc.$UID.$pid.sock
+wait_for test -S "$SWAYSOCK"
+wait_for test -S "$WAYLAND_DISPLAY"
+# Keep a pointer attached to seat0. The headless backend has no devices,
+# so a Wayland client otherwise starts without wl_pointer capabilities.
+python3 - <<'PY' &
+import os, socket, struct
+s = socket.socket(socket.AF_UNIX)
+s.connect(os.path.join(os.environ['XDG_RUNTIME_DIR'], os.environ['WAYLAND_DISPLAY']))
+def send(obj, op, data):
+    s.sendall(struct.pack('=II', obj, (len(data)+8)<<16 | op) + data)
+send(1, 1, struct.pack('=I', 2))  # wl_display.get_registry
+while True:
+    header = s.recv(8, socket.MSG_WAITALL)
+    if not header:
+        break
+    obj, code = struct.unpack('=II', header)
+    data = s.recv((code>>16)-8, socket.MSG_WAITALL)
+    if obj == 2 and code & 0xffff == 0:
+        name, n = struct.unpack_from('=II',data)
+        if data[8:8+n-1] == b'zwlr_virtual_pointer_manager_v1':
+            send(2, 0, data[:8+((n+3)//4)*4] + struct.pack('=II', 1, 3))
+            send(3, 0, struct.pack('=II', 0, 4))  # create_virtual_pointer
+PY
+has_pointer() { swaymsg -rt get_seats | jq -e 'any(.[]; .capabilities % 2 == 1)' >/dev/null; }
+wait_for has_pointer
+tree() { swaymsg -rt get_tree | jq -e "$1" >/dev/null; }
+open() {
+    foot -a "$1" -T "$1" sleep 90 >"$1.log" 2>&1 &
+    wait_for tree "any(..|objects;.app_id?==\"$1\" and .focused)"
+}
+winid() { swaymsg -rt get_tree|jq -r --arg a "$1" '..|objects|select(.app_id?==$a)|.id'; }
+printf '[bar]\nright = []\n' >config/oniniri/config.toml
+"$app" --no-tray >app.log 2>&1 &
+bar=$!
+open A
+open B
+open C
+a=$(winid A); b=$(winid B); c=$(winid C)
+focus() { tree "any(..|objects; .id?==$1 and .focused)"; }
+click() {
+    local button=button1
+    case ${2:-left} in right) button=button3;; middle) button=button2;; esac
+    swaymsg -q "seat seat0 cursor set $1 ${3:-14}"
+    sleep .15
+    swaymsg -q "seat seat0 cursor press $button; seat seat0 cursor release $button"
+}
+# The amber focus line must move to the correct third of the bar.
+active() {
+    grim -s 1 -g '0,0 1440x2' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"1440", b"2"] and s.readline().strip()==b"255"
+pixels=s.read()
+lit = [x for x in (240,720,1200) if all(abs(a-b)<12 for a,b in zip(pixels[3*x:3*x+3], (246,200,95)))]
+sys.exit(lit != [int(sys.argv[1])])
+' "$1"
+}
+wait_for tree 'any(..|objects; .app_id?=="C" and .rect.y==30 and .rect.height==870)'
+wait_for active 1200
+click 240
+wait_for focus "$a"
+wait_for active 240
+echo 'Bar reserves space at the top and buttons focus real Sway containers'
+click 720 right
+sleep .25
+click 810 left 54
+wait_for focus "$b"
+wait_for active 720
+click 240
+wait_for focus "$a"
+# A | B, followed by A | (B / C).
+click 948
+wait_for tree "any(..|objects; .id?==$a and .rect.width==360) and any(..|objects; .id?==$b and .rect.x==360)"
+wait_for focus "$a"
+click 720
+wait_for focus "$b"
+click 1428 right
+wait_for tree "any(..|objects; .id?==$a and .rect.x==0 and .rect.width==720) and any(..|objects; .id?==$b and .rect.x==720 and .rect.y==30 and .rect.height==435) and any(..|objects; .id?==$c and .rect.x==720 and .rect.y==465 and .rect.height==435)"
+wait_for focus "$b"
+tree 'all(..|objects; (.marks? // []) == [])'
+echo 'Sway split gestures preserved both sides and the original focus'
+click 1200 middle
+wait_for tree "all(..|objects; .id? != $c) and any(..|objects; .id?==$b and .rect.height==870)"
+echo 'Closing the lower task let Sway fill the right side'
+swaymsg -q 'workspace 2'
+open D
+sleep .25
+click 1404
+sleep .3
+click 1150 left 146
+wait_for focus "$b"
+echo 'Workspace chooser returned to the active leaf on workspace 1'
+# Viewport-relative width controls operate on the selected task and stay open.
+sleep .25
+click 240 right
+sleep .3
+click 445 left 91
+wait_for tree "any(..|objects; .id?==$a and .rect.width==792)"
+click 369 left 91
+wait_for tree "any(..|objects; .id?==$a and .rect.width==720)"
+click 240 left 350
+echo 'Window menu resized a tile in both directions'
+# Hotplug, then leave an inactive connector in the output list.
+swaymsg -q create_output
+wait_for tree 'any(..|objects; .name?=="HEADLESS-2")'
+swaymsg -q 'output HEADLESS-1 position 0 0; output HEADLESS-2 mode 1180x710 position 1440 0; focus output HEADLESS-2'
+open E
+wait_for tree 'any(..|objects; .app_id?=="E" and .rect.y==30 and .rect.x==1440)'
+sleep .3
+click 240
+wait_for focus "$a"
+click 1800
+wait_for focus "$(winid E)"
+swaymsg -q 'output HEADLESS-2 disable'
+swaymsg -q "[con_id=$b] focus"
+sleep .3
+click 240
+wait_for focus "$a"
+echo 'Buttons remained usable across output addition and removal'
+"$app" ctl quit
+wait "$bar"
+wait_for tree "any(..|objects; .id?==$a and .rect.y==0)"
+echo 'Shutdown released the reserved area'
+INNER

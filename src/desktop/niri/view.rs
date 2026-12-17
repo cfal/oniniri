@@ -82,61 +82,12 @@ fn focused_output(state: &NiriState) -> Option<String> {
         .and_then(|ws| ws.output.clone())
 }
 
-const RATE_ACTIVE_BACKGROUND: u32 = 0x63e1a2;
-const RATE_ACTIVE_FOREGROUND: u32 = 0x10151c;
-
-fn precise_hz(mhz: u32) -> String {
-    let whole = mhz / 1000;
-    let fraction = mhz % 1000;
-    if fraction == 0 {
-        format!("{whole}")
-    } else {
-        let mut digits = format!("{fraction:03}");
-        while digits.ends_with('0') {
-            digits.pop();
-        }
-        format!("{whole}.{digits}")
-    }
-}
-
 fn rate_buttons(state: &NiriState, output: &Output) -> Vec<Item> {
     let Some(current) = plan::current_mode(output) else {
         return Vec::new();
     };
     let rates = plan::rates_at_current_resolution(output);
-    let mut rounded_counts: BTreeMap<u32, usize> = BTreeMap::new();
-    for &mhz in &rates {
-        *rounded_counts.entry(plan::round_hz(mhz)).or_default() += 1;
-    }
-    rates
-        .into_iter()
-        .map(|mhz| {
-            let active = mhz == current.refresh_rate;
-            let rounded = plan::round_hz(mhz);
-            let hz = if rounded_counts.get(&rounded).copied().unwrap_or(0) > 1 {
-                precise_hz(mhz)
-            } else {
-                rounded.to_string()
-            };
-            let label = format!("{hz} Hz");
-            let mut item = Item {
-                id: format!("rate-{}-{mhz}", output.name),
-                text: label.clone(),
-                tooltip: if active {
-                    format!("Active refresh rate on {}: {label}", output.name)
-                } else {
-                    format!("Set {} to {label}", output.name)
-                },
-                left: Action::Send(cmd(state, "set-rate", format!("{},{}", output.name, mhz))),
-                ..Default::default()
-            };
-            if active {
-                item.background = Some(RATE_ACTIVE_BACKGROUND);
-                item.foreground = Some(RATE_ACTIVE_FOREGROUND);
-            }
-            item
-        })
-        .collect()
+    super::super::rates::buttons(state.epoch, &output.name, current.refresh_rate, &rates)
 }
 
 fn workspace_label(workspace: &Workspace) -> String {
