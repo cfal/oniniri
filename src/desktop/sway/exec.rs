@@ -371,6 +371,7 @@ mod tests {
                 width: true,
                 height: true,
             },
+            ..Default::default()
         }
     }
 

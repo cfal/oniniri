@@ -109,6 +109,7 @@ fn task_from_window(window: &Window, focused: Option<u64>) -> Task {
         urgent: window.urgent,
         casting: false,
         floating: window.floating,
+        in_view: None,
         group: window.group,
     }
 }
@@ -263,6 +264,7 @@ fn build_window_panel(
     ]));
 
     if !window.fullscreen
+        && layout.on_screen(window)
         && let Some(workspace) = layout.workspace(window.workspace)
         && workspace.rect.width > 0
         && workspace.rect.height > 0
@@ -349,25 +351,51 @@ pub(super) fn build(
     focus_revision: u64,
 ) -> crate::model::View {
     let hidden = &settings.config.hidden_apps;
+    let all = settings.config.sway.workspace_layouts();
+    let mut members = BTreeMap::<u64, usize>::new();
+    if all {
+        // Count every tile before filtering. A hidden sibling still owns space.
+        for w in &layout.windows {
+            if !w.floating && !w.scratchpad {
+                *members.entry(w.workspace).or_default() += 1;
+            }
+        }
+    }
     let mut screens = Vec::with_capacity(layout.outputs.len());
     let mut task_ids = BTreeSet::new();
     for output in &layout.outputs {
         let current = current_workspace(layout, output);
-        let tasks: Vec<Task> = current
-            .map(|workspace| {
-                layout
-                    .windows
-                    .iter()
-                    .filter(|window| window.workspace == workspace.id && !is_hidden(window, hidden))
-                    .map(|window| task_from_window(window, layout.presentation_focus()))
-                    .collect()
+        let on_output = workspaces_on_output(layout, &output.name);
+        let spaces: BTreeSet<_> = on_output.iter().map(|ws| ws.id).collect();
+        // The tree already visits workspaces and leaves in display order.
+        let tasks: Vec<_> = layout
+            .windows
+            .iter()
+            .filter(|w| {
+                if all {
+                    spaces.contains(&w.workspace) && w.eligible(hidden)
+                } else {
+                    current.is_some_and(|ws| ws.id == w.workspace) && !is_hidden(w, hidden)
+                }
             })
-            .unwrap_or_default();
+            .map(|w| {
+                let mut task = task_from_window(w, layout.presentation_focus());
+                if all {
+                    let here = current.is_some_and(|ws| ws.id == w.workspace);
+                    task.in_view = Some(here && w.visible);
+                    task.group = (!w.floating && members[&w.workspace] > 1).then_some(w.workspace);
+                    task.actions.cycle = false;
+                    task.actions.maximize = false;
+                    task.actions.reorder &= here;
+                    task.actions.stack &= here;
+                }
+                task
+            })
+            .collect();
         for task in &tasks {
             task_ids.insert(task.id);
         }
-        let on_output = workspaces_on_output(layout, &output.name);
-        let workspace = current.and_then(|displayed| {
+        let workspace = current.filter(|_| !all).and_then(|displayed| {
             (on_output.len() > 1).then(|| workspace_chooser(output, displayed, &on_output))
         });
         screens.push(Screen {
@@ -520,6 +548,73 @@ mod tests {
             })
             .flatten()
             .collect()
+    }
+
+    #[test]
+    fn workspace_selection_tracks_live_membership_and_keeps_outputs_separate() {
+        let r = rect(0, 0, 1200, 800);
+        let mut state = layout(
+            vec![
+                output("DP", r, true, Some("1")),
+                output("HDMI", r, false, Some("3")),
+            ],
+            vec![
+                workspace(10, "1", "DP", r),
+                workspace(20, "2", "DP", r),
+                workspace(30, "3", "HDMI", r),
+            ],
+            vec![
+                window(1, "a", 10, r),
+                window(2, "hidden", 10, r),
+                window(3, "c", 20, r),
+                window(4, "floater", 20, r),
+                window(5, "sway.f1.ghostty", 10, r),
+                window(6, "scratch", 10, r),
+                window(7, "a", 30, r),
+            ],
+            Some(1),
+        );
+        state.windows[0].visible = true;
+        state.windows[3].floating = true;
+        state.windows[5].scratchpad = true;
+        let mut settings = settings(Some("window-3"), &["hidden"]);
+        Arc::make_mut(&mut settings.config).sway.layout_mode = crate::model::LayoutMode::Manual;
+        let view = build(&state, &settings, 42, 7);
+        let screen = &view.screens[0];
+        assert!(screen.workspace.is_none());
+        assert_eq!(
+            screen
+                .tasks
+                .iter()
+                .map(|t| (t.id, t.group, t.in_view))
+                .collect::<Vec<_>>(),
+            [
+                (1, Some(10), Some(true)),
+                (3, None, Some(false)),
+                (4, None, Some(false))
+            ]
+        );
+        assert!(
+            screen
+                .tasks
+                .iter()
+                .all(|t| !t.actions.cycle && !t.actions.maximize)
+        );
+        assert_eq!(view.screens[1].tasks[0].id, 7);
+        assert!(!view.panels["window-3"].rows.is_empty());
+        assert!(!view.panels.contains_key("window-5"));
+        for id in [2, 5, 6, 99] {
+            assert_eq!(state.selection(id, &settings.config.hidden_apps), None);
+        }
+        state.windows[2].x11_id = Some(321);
+        state.windows[3].transient_for = Some(321);
+        state.workspaces[1].active_window = Some(4);
+        assert_eq!(state.selection(3, &[]), Some(4));
+        state.windows[2].workspace = 30;
+        assert_eq!(state.selection(3, &[]), Some(3));
+        let moved = build(&state, &settings, 42, 7);
+        assert!(!moved.screens[0].tasks.iter().any(|t| t.id == 3));
+        assert_eq!(moved.screens[1].tasks.len(), 2);
     }
 
     #[test]

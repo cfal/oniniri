@@ -201,6 +201,7 @@ fn task_from_window(
         title: truncate(window.title.as_deref().unwrap_or(""), 512),
         app_id: truncate(window.app_id.as_deref().unwrap_or(""), 256),
         workspace: workspace_id,
+        in_view: None,
         group: if stacked {
             plan::tiled_pos(window).map(|(column, _)| column as u64)
         } else {

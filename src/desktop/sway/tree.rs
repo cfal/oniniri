@@ -60,6 +60,10 @@ pub(super) struct Window {
     pub fullscreen: bool,
     pub resize: ResizeAxes,
     pub group: Option<u64>,
+    pub visible: bool,
+    pub scratchpad: bool,
+    pub x11_id: Option<u64>,
+    pub transient_for: Option<u64>,
 }
 
 #[derive(Default, Debug, Clone)]
@@ -100,12 +104,16 @@ struct Node {
     window_properties: Option<X11>,
     pid: Option<i64>,
     shell: Option<String>,
+    visible: Option<bool>,
+    scratchpad_state: Option<String>,
+    window: Option<u64>,
 }
 
 #[derive(Deserialize)]
 struct X11 {
     class: Option<String>,
     instance: Option<String>,
+    transient_for: Option<u64>,
 }
 
 impl Node {
@@ -188,6 +196,13 @@ impl Node {
                     resize
                 },
                 group: if floating { None } else { group },
+                visible: self.visible.unwrap_or(true),
+                scratchpad: self
+                    .scratchpad_state
+                    .as_deref()
+                    .is_some_and(|s| s != "none"),
+                x11_id: self.window,
+                transient_for: x11.and_then(|x| x.transient_for),
             });
             return;
         }
@@ -212,7 +227,35 @@ impl Node {
     }
 }
 
+impl Window {
+    pub(super) fn eligible(&self, hidden: &[String]) -> bool {
+        !self.scratchpad && self.app_id != "sway.f1.ghostty" && !hidden.contains(&self.app_id)
+    }
+}
+
 impl Layout {
+    /// Keep an owner's active transient in front. Native Wayland clients
+    /// handle modality themselves. Sway exposes transient_for for X11.
+    pub(super) fn selection(&self, id: u64, hidden: &[String]) -> Option<u64> {
+        let target = self.window(id)?;
+        if !target.eligible(hidden) {
+            return None;
+        }
+        let active = self
+            .workspace(target.workspace)?
+            .active_window
+            .and_then(|id| self.window(id));
+        if let Some(child) = active
+            && child.workspace == target.workspace
+            && child.floating
+            && child.transient_for.is_some()
+            && child.transient_for == target.x11_id
+        {
+            return Some(child.id);
+        }
+        Some(id)
+    }
+
     pub(super) fn parse(tree: Value, outputs: Value) -> Result<Self> {
         let root: Node = serde_json::from_value(tree)?;
         ensure!(root.kind == "root", "Expected a Sway tree");

@@ -70,6 +70,26 @@ async fn read_layout(client: &mut ipc::Client) -> Result<Layout> {
     Layout::parse(client.tree().await?, client.outputs().await?)
 }
 
+// Resolve at commit time. The window may have moved to a different live
+// layout while the pointer was down or the switcher was open.
+async fn select_window(
+    client: &mut ipc::Client,
+    layout: &mut Layout,
+    id: u64,
+    hidden: &[String],
+) -> Result<Option<String>> {
+    let Some(target) = layout.selection(id, hidden) else {
+        return Ok(None);
+    };
+    if layout.focused == Some(target) {
+        return Ok(None);
+    }
+    let accepted = client.command(&format!("[con_id={target}] focus")).await?;
+    *layout = read_layout(client).await?;
+    Ok((!accepted || layout.focused != Some(target))
+        .then(|| "Sway did not focus the selected window".into()))
+}
+
 async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
     let (mut client, mut events) = ipc::connect(path).await?;
     let mut layout = read_layout(&mut client).await?;
@@ -107,7 +127,12 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     }
                     layout = read_layout(&mut client).await?;
                     refresh = None;
-                    if !matches!(cmd.verb.as_str(), "outputs" | "resume")
+                    let config = ctx.settings.borrow().config.clone();
+                    if config.sway.workspace_layouts() && cmd.verb == "focus" {
+                        if let Ok(id) = cmd.target.parse() {
+                            error = select_window(&mut client, &mut layout, id, &config.hidden_apps).await?;
+                        }
+                    } else if !matches!(cmd.verb.as_str(), "outputs" | "resume")
                         && let Some(action) = exec::plan(&layout, &cmd)
                     {
                         if !client.command(&action).await? {

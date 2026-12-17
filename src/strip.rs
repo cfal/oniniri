@@ -708,8 +708,9 @@ fn group_badges(tasks: &[Task]) -> HashMap<u64, GroupBadge> {
         *counts.entry(id).or_default() += 1;
     }
     let mut badges = HashMap::new();
-    for id in tasks.iter().filter_map(|task| task.group) {
-        if counts[&id] > 1 {
+    for task in tasks {
+        let Some(id) = task.group else { continue };
+        if task.in_view.is_some() || counts[&id] > 1 {
             let next = badges.len() + 1;
             badges.entry(id).or_insert_with(|| {
                 let text = next.to_string();
@@ -1435,7 +1436,7 @@ impl StripModel {
             return;
         }
 
-        if !task.focused {
+        if !task.focused || task.in_view.is_some() {
             effects.action(self.desktop("focus", id.to_string()), window_x);
             return;
         }
@@ -2002,15 +2003,28 @@ impl Render for Strip {
             let label = sanitize_label(&task.title);
             let icon_data = Icon::Name(task.app_id.clone());
             let badge = task.group.and_then(|id| self.model.badges.get(&id));
-            let icon_element = (self.icons)(&icon_data, ICON_SIZE, cx);
+            // Keep the membership number legible in a narrow slot even
+            // when the split control occupies the right edge.
+            let compact = badge.is_some_and(|b| {
+                slot.width < b.width + PADDING_X + ICON_SIZE + ICON_GAP + SPLIT_GLYPH_WIDTH
+            });
+            let icon_element = (!compact).then(|| (self.icons)(&icon_data, ICON_SIZE, cx));
             let text_color = if focused {
                 TEXT
             } else if urgent {
                 URGENT_TEXT
+            } else if task.in_view == Some(false) {
+                0x97a5b3
             } else {
                 TEXT_DIM
             };
-            let button_bg = if focused { ACTIVE_BG } else { BAR_BG };
+            let button_bg = if focused {
+                ACTIVE_BG
+            } else if task.in_view == Some(true) {
+                0x23303b
+            } else {
+                BAR_BG
+            };
             let hover_bg = if focused { 0x1d222b } else { HOVER_BG };
             let hovered =
                 self.model.drag.as_ref().is_some_and(|drag| {
@@ -2031,7 +2045,7 @@ impl Render for Strip {
                 .flex_row()
                 .items_center()
                 .gap(px(ICON_GAP))
-                .px(px(PADDING_X))
+                .px(px(if compact { 2.0 } else { PADDING_X }))
                 .overflow_hidden()
                 .bg(rgb(if stack_target {
                     0x1c332a
@@ -2058,15 +2072,17 @@ impl Render for Strip {
                             .bg(rgb(FOCUS_STRIPE)),
                     )
                 })
-                .child(
-                    div()
-                        .flex_none()
-                        .size(px(ICON_SIZE))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(icon_element),
-                )
+                .when_some(icon_element, |button, icon| {
+                    button.child(
+                        div()
+                            .flex_none()
+                            .size(px(ICON_SIZE))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(icon),
+                    )
+                })
                 .when_some(badge, |button, group| button.child(group.element()))
                 .child(
                     div()

@@ -6,10 +6,30 @@ use tokio::sync::{mpsc, watch};
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub bar: BarConfig,
+    pub sway: SwayConfig,
     pub speed: SpeedConfig,
     pub icons: BTreeMap<String, String>,
     pub colors: BTreeMap<String, u32>,
     pub hidden_apps: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SwayConfig {
+    pub layout_mode: LayoutMode,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutMode {
+    #[default]
+    Native,
+    Manual,
+}
+impl SwayConfig {
+    pub fn workspace_layouts(&self) -> bool {
+        self.layout_mode != LayoutMode::Native
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -201,8 +221,9 @@ pub struct Task {
     pub title: String,
     pub app_id: String,
     pub workspace: u64,
-    /// Opaque group identity within this screen's active workspace. The strip
-    /// assigns display numbers after hidden windows have been filtered out.
+    /// A backend listing multiple layouts can distinguish exposed windows.
+    pub in_view: Option<bool>,
+    /// Opaque group identity within this screen. The strip assigns numbers.
     pub group: Option<u64>,
     pub actions: TaskActions,
     pub focused: bool,
