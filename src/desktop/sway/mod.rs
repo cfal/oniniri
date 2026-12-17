@@ -5,6 +5,7 @@
 mod exec;
 mod ipc;
 mod placement;
+mod switcher;
 mod tree;
 mod view;
 
@@ -98,6 +99,7 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
     // desktop. Never replay one against a new set of container IDs.
     while ctx.commands.try_recv().is_ok() {}
     let mut placement = placement::Placement::adopt(&layout);
+    let mut switcher = switcher::Switcher::default();
     let mut revision = 1u64;
     let mut settings_open = true;
     let mut refresh = None;
@@ -110,7 +112,9 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                 .await?
                 .or(error);
         }
+        switcher.refresh(&layout, &settings.config);
         let mut view = view::build(&layout, &settings, epoch, revision);
+        view.switcher = switcher.preview(&layout, epoch);
         view.error = error.take();
         ctx.publish(view);
         loop {
@@ -125,6 +129,24 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     match event? {
                         Change::Shutdown => bail!("Sway shut down"),
                         Change::Focus => revision = revision.wrapping_add(1),
+                        Change::Focused(id) => {
+                            revision = revision.wrapping_add(1);
+                            if settings.config.sway.workspace_layouts() {
+                                switcher.focused(id);
+                            }
+                        }
+                        Change::Switch { reverse } => {
+                            if settings.config.sway.workspace_layouts() {
+                                layout = read_layout(&mut client).await?;
+                                refresh = None;
+                                switcher.advance(&layout, &settings.config, reverse);
+                                break;
+                            }
+                        }
+                        Change::CancelSwitch => {
+                            switcher.cancel();
+                            break;
+                        }
                         Change::New(id) if settings.config.sway.workspace_layouts() => placement.mapped(id),
                         Change::Moved(id) => placement.moved(id),
                         Change::New(_) | Change::Layout | Change::Output => {}
@@ -139,7 +161,14 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     layout = read_layout(&mut client).await?;
                     refresh = None;
                     let config = ctx.settings.borrow().config.clone();
-                    if cmd.verb.starts_with("open-") {
+                    if matches!(cmd.verb.as_str(), "switch-commit" | "switch-cancel") {
+                        if let Ok(serial) = cmd.target.parse()
+                            && let Some(id) = switcher.finish(serial)
+                            && cmd.verb == "switch-commit" && config.sway.workspace_layouts()
+                        {
+                            error = select_window(&mut client, &mut layout, id, &config.hidden_apps).await?;
+                        }
+                    } else if cmd.verb.starts_with("open-") {
                         error = placement.launch(&cmd, &layout, &config);
                     } else if config.sway.workspace_layouts() && cmd.verb == "focus" {
                         if let Ok(id) = cmd.target.parse() {

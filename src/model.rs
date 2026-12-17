@@ -258,8 +258,24 @@ pub struct Screen {
     pub rates: Vec<Item>,
 }
 
+/// A read-only switcher presentation. The backend owns the actual targets.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SwitchPreview {
+    pub epoch: u64,
+    pub serial: u64,
+    pub labels: Vec<SwitchEntry>,
+    pub selected: usize,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SwitchEntry {
+    pub title: String,
+    pub location: String,
+}
+
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct View {
+    pub switcher: Option<SwitchPreview>,
     /// Non-tray modules have a single item per module. Tray may have many.
     pub items: BTreeMap<String, Vec<Item>>,
     /// Tray slot whose right-click action opens NetworkManager's applet menu.

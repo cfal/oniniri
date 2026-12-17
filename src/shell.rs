@@ -9,6 +9,7 @@ mod monitor;
 mod overflow;
 mod popup_view;
 mod route;
+mod switcher;
 mod theme;
 mod tooltip_state;
 mod tooltip_view;
@@ -175,6 +176,7 @@ struct Shell {
     popup_window: Option<PopupWindow>,
     window_menu: Option<WindowMenuContext>,
     tooltip: TooltipState,
+    switcher: Option<switcher::Picker>,
     idle_enabled: bool,
     command_error: Option<String>,
     module_centers: ModuleCenters,
@@ -211,6 +213,7 @@ impl Shell {
             popup_window: None,
             window_menu: None,
             tooltip: TooltipState::default(),
+            switcher: None,
             idle_enabled: false,
             command_error: None,
             module_centers: Rc::new(RefCell::new(HashMap::new())),
@@ -334,6 +337,7 @@ impl Shell {
         }
         self.snapshot = snapshot;
         self.update_screen_matches();
+        self.sync_switcher(cx);
         self.validate_window_menu(cx);
         self.sync_bars(cx);
         self.sync_popup_snapshot(cx);
@@ -1537,6 +1541,7 @@ impl Shell {
     }
 
     fn on_window_closed(&mut self, window_id: WindowId, cx: &mut Context<Self>) {
+        self.switch_window_closed(window_id, cx);
         let was_tooltip = self
             .tooltip
             .window

@@ -40,6 +40,9 @@ pub(super) enum Change {
     New(u64),
     Moved(u64),
     Focus,
+    Focused(u64),
+    Switch { reverse: bool },
+    CancelSwitch,
     Output,
     Shutdown,
 }
@@ -278,6 +281,7 @@ fn map_event(typ: u32, payload: &[u8]) -> anyhow::Result<Change> {
                 && let Some(id) = value["container"]["id"].as_u64()
             {
                 match change {
+                    "focus" => return Ok(Change::Focused(id)),
                     "new" => return Ok(Change::New(id)),
                     "move" | "close" => return Ok(Change::Moved(id)),
                     _ => {}
@@ -291,7 +295,13 @@ fn map_event(typ: u32, payload: &[u8]) -> anyhow::Result<Change> {
         }
         // A binding such as focus parent or resize can change selection or
         // geometry without a corresponding window event.
-        EVENT_BINDING => Ok(Change::Layout),
+        // In-process binding events preserve order even for rapid chords.
+        EVENT_BINDING => Ok(match value["binding"]["command"].as_str() {
+            Some("nop oniniri-next") => Change::Switch { reverse: false },
+            Some("nop oniniri-previous") => Change::Switch { reverse: true },
+            Some("nop oniniri-cancel") => Change::CancelSwitch,
+            _ => Change::Layout,
+        }),
         EVENT_OUTPUT => Ok(Change::Output),
         EVENT_SHUTDOWN => Ok(Change::Shutdown),
         _ => bail!("unexpected Sway IPC event type {typ:#x}"),
