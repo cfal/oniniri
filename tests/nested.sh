@@ -397,15 +397,25 @@ wlrctl pointer move -4000 -4000
 wlrctl pointer move 1788 14
 sleep .38
 wlrctl pointer click
-wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and all(.[0:2][]; (.layout.tile_size[0]-900 | fabs)<3)'
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and all(.[0:2][]; (.layout.tile_size[0]-360 | fabs)<3)'
 "$app" ctl undo
 wait_for windows "$original"
-echo 'Pointer split and undo passed'
+echo 'Pointer split divided a 720 px column into two 360 px columns and Undo restored both'
 # Reverse the anchor. The left-hand partner moves toward Browser, the
 # focused right-hand window stays put, and the unrelated middle column
 # must still be present when the original widths and order are restored.
 niri msg action focus-window --id "$browser"
 wait_for windows "any(.[]; .id==$browser and .is_focused)"
+wait_for strip_matches 2 0
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 588 14
+sleep .15
+wlrctl pointer click
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Files","Browser","Editor"] and .[1].is_focused and all(.[1:3][]; (.layout.tile_size[0]-540 | fabs)<3)'
+"$app" ctl undo
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[2].is_focused and ((.[0].layout.tile_size[0]-720|fabs)<3) and ((.[2].layout.tile_size[0]-1080|fabs)<3)'
+echo 'Pointer split placed a left-hand partner to the right and retained focus'
+# The original full-screen pairing command keeps the old relative order.
 "$app" ctl split "$editor"
 wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Files","Editor","Browser"] and .[2].is_focused and all(.[1:3][]; (.layout.tile_size[0]-900 | fabs)<3)'
 "$app" ctl undo
@@ -426,6 +436,24 @@ wtype -k Return
 wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
 wait_for windows "any(.[]; .id==$editor and .is_focused)"
 echo 'Window menu selection survived a title change between Down and Enter'
+# A right-click on the glyph divides the focused column horizontally,
+# even if this column previously had a manual height and tabbed display.
+niri msg action set-window-height 65%
+niri msg action set-column-display tabbed
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1788 14
+sleep .25
+wlrctl pointer click right
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Browser","Files"] and .[0].is_focused and .[0].layout.pos_in_scrolling_layout==[1,1] and .[1].layout.pos_in_scrolling_layout==[1,2] and all(.[0:2][]; (.layout.tile_size[0]-720|fabs)<3 and (.layout.tile_size[1]-547.5|fabs)<3)'
+layers 'all(.[]; .namespace!="oniniri-popup")'
+niri msg action expel-window-from-column
+niri msg action focus-window --id "$browser"
+niri msg action move-column-to-index 3
+niri msg action set-window-width 60%
+niri msg action focus-window --id "$editor"
+niri msg action reset-window-height
+wait_for windows "$original"
+echo 'Right-click on the split control kept the column width and placed the partner below'
 # Also exercise the dedicated F1 workspace. A task menu takes keyboard
 # focus, but the strip must still show the apps on the ordinary workspace.
 niri msg action unset-workspace-name terminal

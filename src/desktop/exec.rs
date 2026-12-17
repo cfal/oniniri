@@ -17,7 +17,6 @@ use niri_ipc::{Action, ConfiguredMode, SizeChange, WorkspaceReferenceArg};
 
 const WIDTH_SETTLE_TIMEOUT: Duration = Duration::from_millis(500);
 const WIDTH_SETTLE_POLL: Duration = Duration::from_millis(15);
-const SPLIT_TARGET_SHARE: f64 = 0.5;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -180,6 +179,7 @@ async fn wait_split_widths_settled(
     client: &Client,
     state: &NiriState,
     expected_epoch: u64,
+    target_share: f64,
     workspace_id: u64,
     expected_columns: &[(usize, Vec<u64>)],
     expected_focus: Option<u64>,
@@ -213,9 +213,9 @@ async fn wait_split_widths_settled(
             return SettleOutcome::Conflict;
         }
         let focused_settled = window_width_share(&windows, state, focused_id)
-            .is_some_and(|share| share_matches(share, SPLIT_TARGET_SHARE));
+            .is_some_and(|share| share_matches(share, target_share));
         let chosen_settled = window_width_share(&windows, state, chosen_id)
-            .is_some_and(|share| share_matches(share, SPLIT_TARGET_SHARE));
+            .is_some_and(|share| share_matches(share, target_share));
         if focused_settled && chosen_settled {
             return SettleOutcome::Verified(windows);
         }
@@ -526,9 +526,16 @@ async fn handle_command_with_client(client: &Client, state: &mut NiriState, comm
         }
         "tab" => toggle_tabbed(client, &target, &input).await,
         "detach" => detach_window(client, &target, &input).await,
-        "split" => {
-            if let Some(partner) = parse_id(&target) {
-                split_with_partner(client, state, partner, &input).await;
+        "split" | "split-right" | "split-below" => {
+            let kind = match command.verb.as_str() {
+                "split-right" => SplitKind::Right,
+                "split-below" => SplitKind::Below,
+                _ => SplitKind::Screen,
+            };
+            if let Some(partner) = parse_id(&target)
+                && (kind == SplitKind::Screen || !input.is_empty())
+            {
+                split_with_partner(client, state, partner, &input, kind).await;
             }
         }
         "split-next" => split_neighbor(client, state, plan::SplitDirection::Next).await,
@@ -796,11 +803,21 @@ async fn detach_window(client: &Client, target: &str, expected_focus: &str) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SplitKind {
+    /// The existing Shift, menu and ctl actions preserve left-to-right order.
+    Screen,
+    /// The strip control always places the partner after the focused tile.
+    Right,
+    Below,
+}
+
 async fn split_with_partner(
     client: &Client,
     state: &mut NiriState,
     partner_id: u64,
     expected_focus: &str,
+    kind: SplitKind,
 ) {
     let expected_focus_id = if expected_focus.is_empty() {
         None
@@ -850,7 +867,6 @@ async fn split_with_partner(
     else {
         return;
     };
-    let before = plan::layout_snap(&windows, &state.workspaces, &state.outputs, &[workspace_id]);
     execute_split(
         client,
         state,
@@ -858,7 +874,7 @@ async fn split_with_partner(
         focused_id,
         partner_id,
         workspace_id,
-        before,
+        kind,
     )
     .await;
 }
@@ -880,7 +896,6 @@ async fn split_neighbor(client: &Client, state: &mut NiriState, direction: plan:
     else {
         return;
     };
-    let before = plan::layout_snap(&windows, &state.workspaces, &state.outputs, &[workspace_id]);
     execute_split(
         client,
         state,
@@ -888,7 +903,62 @@ async fn split_neighbor(client: &Client, state: &mut NiriState, direction: plan:
         focused_id,
         chosen_id,
         workspace_id,
-        before,
+        SplitKind::Screen,
+    )
+    .await;
+}
+
+/// Join exactly two single-window columns. A pre-existing tabbed display
+/// or manual height must not turn this into tabs or an uneven stack.
+async fn split_below(
+    client: &Client,
+    state: &mut NiriState,
+    mut windows: Windows,
+    workspace_id: u64,
+    focused_id: u64,
+    chosen_id: u64,
+    mut columns: Vec<(usize, Vec<u64>)>,
+) {
+    let Some(anchor) = columns
+        .windows(2)
+        .position(|pair| pair[0].1 == [focused_id] && pair[1].1 == [chosen_id])
+    else {
+        return;
+    };
+    for action in [
+        Action::SetColumnDisplay {
+            display: niri_ipc::ColumnDisplay::Normal,
+        },
+        Action::ConsumeWindowIntoColumn {},
+    ] {
+        if plan::focused_window_id(&windows) != Some(focused_id)
+            || column_signature(&windows, workspace_id) != columns
+            || !act(client, action).await
+        {
+            return;
+        }
+        let Ok(updated) = fresh_windows(client).await else {
+            return;
+        };
+        windows = updated;
+    }
+    columns[anchor].1.push(chosen_id);
+    columns.remove(anchor + 1);
+    for (index, _) in &mut columns[anchor + 1..] {
+        *index -= 1;
+    }
+    if plan::focused_window_id(&windows) != Some(focused_id)
+        || column_signature(&windows, workspace_id) != columns
+    {
+        return;
+    }
+    state.windows = windows;
+    let _ = act(
+        client,
+        Action::SetWindowHeight {
+            id: Some(focused_id),
+            change: SizeChange::SetProportion(50.0),
+        },
     )
     .await;
 }
@@ -900,7 +970,7 @@ async fn execute_split(
     focused_id: u64,
     chosen_id: u64,
     workspace_id: u64,
-    before: LayoutSnap,
+    kind: SplitKind,
 ) {
     if focused_id == chosen_id {
         return;
@@ -910,6 +980,15 @@ async fn execute_split(
     };
     let Some(initial_chosen_share) = window_width_share(&initial, state, chosen_id) else {
         return;
+    };
+    let before = plan::layout_snap(&initial, &state.workspaces, &state.outputs, &[workspace_id]);
+    // A fixed width names the client area. Size both tiles from the original
+    // focused tile, subtracting each client's own Niri decorations.
+    let half_width = initial[&focused_id].layout.tile_size.0 / 2.0;
+    let target_share = if kind == SplitKind::Right {
+        initial_focused_share / 2.0
+    } else {
+        0.5
     };
     let mut current = initial;
     if current
@@ -978,7 +1057,13 @@ async fn execute_split(
     if focused_col == chosen_col {
         return;
     }
-    let Some(target_index) = plan::split_target_index(focused_col, chosen_col) else {
+    let target_index = match kind {
+        SplitKind::Screen => plan::split_target_index(focused_col, chosen_col),
+        SplitKind::Right | SplitKind::Below => {
+            plan::move_target_index(chosen_col, focused_col, true)
+        }
+    };
+    let Some(target_index) = target_index else {
         return;
     };
     let Some(focused_members) = column_ids_at(&current, workspace_id, focused_col) else {
@@ -1029,25 +1114,21 @@ async fn execute_split(
             Ok(windows) => windows,
             Err(_) => return,
         };
-        if !split_layout_valid(
-            &latest,
-            workspace_id,
-            &expected_columns,
-            Some(chosen_id),
-            focused_id,
-            focused_col,
-            &focused_members,
-            chosen_id,
-            target_index,
-            &chosen_members,
-        ) {
-            return;
-        }
-    } else if !split_layout_valid(
+    }
+    // Removing a partner from the left shifts the anchor one column left
+    // when the partner crosses it. Derive its new position from the plan.
+    let Some(focused_col) = expected_columns
+        .iter()
+        .find_map(|(column, ids)| (ids == &focused_members).then_some(*column))
+    else {
+        return;
+    };
+    let expected_focus = Some(owned_focus.unwrap_or(focused_id));
+    if !split_layout_valid(
         &latest,
         workspace_id,
         &expected_columns,
-        Some(focused_id),
+        expected_focus,
         focused_id,
         focused_col,
         &focused_members,
@@ -1059,11 +1140,41 @@ async fn execute_split(
     }
 
     state.undo = None;
-    let expected_focus = Some(if owned_focus.is_some() {
-        chosen_id
-    } else {
-        focused_id
-    });
+    if kind == SplitKind::Below {
+        // Consume acts on the column immediately right of the focused one.
+        // Restore focus only while the temporary move still owns it.
+        if let Some(owned) = owned_focus {
+            let Some(restored) = restore_split_owned_focus(
+                client,
+                owned,
+                focused_id,
+                workspace_id,
+                &expected_columns,
+                focused_id,
+                focused_col,
+                &focused_members,
+                chosen_id,
+                target_index,
+                &chosen_members,
+            )
+            .await
+            else {
+                return;
+            };
+            latest = restored;
+        }
+        split_below(
+            client,
+            state,
+            latest,
+            workspace_id,
+            focused_id,
+            chosen_id,
+            expected_columns,
+        )
+        .await;
+        return;
+    }
     for id in [focused_id, chosen_id] {
         latest = match fresh_windows(client).await {
             Ok(windows) => windows,
@@ -1110,10 +1221,17 @@ async fn execute_split(
             }
             return;
         }
+        let change = if kind == SplitKind::Right {
+            let layout = &latest[&id].layout;
+            let decoration = (layout.tile_size.0 - f64::from(layout.window_size.0)).max(0.0);
+            SizeChange::SetFixed((half_width - decoration).round().max(1.0) as i32)
+        } else {
+            SizeChange::SetProportion(50.0)
+        };
         if client
             .action(Action::SetWindowWidth {
                 id: Some(id),
-                change: SizeChange::SetProportion(50.0),
+                change,
             })
             .await
             .is_err()
@@ -1141,6 +1259,7 @@ async fn execute_split(
         client,
         state,
         state.epoch,
+        target_share,
         workspace_id,
         &expected_columns,
         expected_focus,
@@ -1206,7 +1325,7 @@ async fn execute_split(
     } else {
         after_windows
     };
-    // Zero-gap and rounded widths can land just outside exact 0.5; the bounded
+    // Rounded widths can land just outside the requested share; the bounded
     // settle wait above tolerates rounding, and this final guard rejects any
     // concurrent reorder/focus/width conflict before recording undo.
     if !split_layout_valid(
@@ -1224,9 +1343,9 @@ async fn execute_split(
         return;
     }
     if !window_width_share(&final_windows, state, focused_id)
-        .is_some_and(|share| share_matches(share, SPLIT_TARGET_SHARE))
+        .is_some_and(|share| share_matches(share, target_share))
         || !window_width_share(&final_windows, state, chosen_id)
-            .is_some_and(|share| share_matches(share, SPLIT_TARGET_SHARE))
+            .is_some_and(|share| share_matches(share, target_share))
     {
         return;
     }

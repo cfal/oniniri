@@ -371,6 +371,7 @@ struct LayoutModel {
     reject_move_index: bool,
     reject_set_width: bool,
     steal_focus_after_focus: Option<u64>,
+    steal_focus_on_display: Option<u64>,
     close_after_focus: bool,
     close_after_set_width: Option<u64>,
     steal_focus_on_set_width: Option<u64>,
@@ -403,6 +404,7 @@ impl LayoutModel {
             reject_move_index: false,
             reject_set_width: false,
             steal_focus_after_focus: None,
+            steal_focus_on_display: None,
             close_after_focus: false,
             close_after_set_width: None,
             steal_focus_on_set_width: None,
@@ -645,14 +647,25 @@ impl LayoutModel {
             Action::CloseWindow { id: Some(id) } => {
                 self.remove_window_state(id);
             }
+            Action::SetColumnDisplay { .. } => {
+                if let Some(focus) = self.steal_focus_on_display.take() {
+                    self.focused = Some(focus);
+                }
+            }
             Action::SetWindowWidth {
                 id: Some(id),
-                change: SizeChange::SetProportion(percent),
+                change,
             } => {
                 if self.reject_set_width {
                     return Err("width rejected".to_string());
                 }
-                let share = percent / 100.0;
+                let share = match change {
+                    SizeChange::SetProportion(percent) => percent / 100.0,
+                    SizeChange::SetFixed(width) => {
+                        f64::from(width) / self.workspace_width(self.windows[&id].workspace)
+                    }
+                    _ => panic!("unexpected relative width"),
+                };
                 if self.delay_width_apply_reads == 0 {
                     self.apply_window_width(id, share);
                 } else {
@@ -1664,6 +1677,97 @@ async fn power_rate_buttons_target_exact_fractional_modes_and_reject_stale_or_mi
         shared.lock().unwrap().output_requests.len(),
         requests_before
     );
+    server.abort();
+}
+
+#[tokio::test]
+async fn glyph_split_uses_focused_width_and_places_partner_after_anchor_from_either_side() {
+    for (anchor, partner, final_order) in [
+        (1, 3, vec![vec![1], vec![3], vec![2]]),
+        (3, 1, vec![vec![2], vec![3], vec![1]]),
+        (2, 1, vec![vec![2], vec![1], vec![3]]),
+    ] {
+        let mut model = LayoutModel::new();
+        let original = vec![vec![1], vec![2], vec![3]];
+        model.set_columns(10, original.clone());
+        model.set_focus(Some(anchor));
+        model.set_width(anchor, 0.4);
+        model.set_width(partner, 0.7);
+        model.delay_width_apply_reads = 2;
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut cmd = desktop_cmd("split-right", &partner.to_string());
+        cmd.input = anchor.to_string();
+        exec::handle_command(&path, &mut state, cmd).await;
+        {
+            let model = shared.lock().unwrap();
+            assert_eq!(model.focused, Some(anchor));
+            assert_eq!(model.columns[&10], final_order);
+            assert_eq!(model.widths[&anchor], 0.2);
+            assert_eq!(model.widths[&partner], 0.2);
+            assert!(state.undo_valid());
+        }
+        exec::handle_command(&path, &mut state, desktop_cmd("undo", "")).await;
+        let model = shared.lock().unwrap();
+        assert_eq!(model.columns[&10], original);
+        assert_eq!(model.focused, Some(anchor));
+        assert_eq!(model.widths[&anchor], 0.4);
+        assert_eq!(model.widths[&partner], 0.7);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn glyph_below_preserves_width_and_rechecks_focus_before_consuming() {
+    for (anchor, partner, final_order) in [
+        (1, 3, vec![vec![1, 3], vec![2]]),
+        (3, 1, vec![vec![2], vec![3, 1]]),
+        (1, 2, vec![vec![1, 2], vec![3]]),
+    ] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3]]);
+        model.set_focus(Some(anchor));
+        model.set_width(anchor, 0.4);
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut cmd = desktop_cmd("split-below", &partner.to_string());
+        cmd.input = anchor.to_string();
+        exec::handle_command(&path, &mut state, cmd).await;
+        let model = shared.lock().unwrap();
+        assert_eq!(model.focused, Some(anchor));
+        assert_eq!(model.columns[&10], final_order);
+        assert_eq!(model.widths[&anchor], 0.4);
+        assert_eq!(model.widths[&partner], 0.4);
+        assert!(
+            matches!(model.actions.as_slice(), [.., Action::SetColumnDisplay {display: niri_ipc::ColumnDisplay::Normal}, Action::ConsumeWindowIntoColumn {}, Action::SetWindowHeight {id: Some(id), change: SizeChange::SetProportion(50.0)}] if *id == anchor)
+        );
+        assert!(state.undo.is_none());
+        server.abort();
+    }
+
+    let mut model = LayoutModel::new();
+    model.set_columns(10, vec![vec![1], vec![2], vec![3]]);
+    model.set_focus(Some(1));
+    model.steal_focus_on_display = Some(3);
+    let (_dir, path, shared, server) = start_layout_mock(model).await;
+    let mut state = state_for(&shared.lock().unwrap());
+    for verb in ["split-below", "split-right"] {
+        for invalid in ["", "3"] {
+            let mut cmd = desktop_cmd(verb, "2");
+            cmd.input = invalid.into();
+            exec::handle_command(&path, &mut state, cmd).await;
+        }
+    }
+    assert!(shared.lock().unwrap().actions.is_empty());
+    let mut cmd = desktop_cmd("split-below", "2");
+    cmd.input = "1".into();
+    exec::handle_command(&path, &mut state, cmd).await;
+    let model = shared.lock().unwrap();
+    assert_eq!(model.focused, Some(3));
+    assert!(matches!(
+        model.actions.as_slice(),
+        [Action::SetColumnDisplay { .. }]
+    ));
     server.abort();
 }
 

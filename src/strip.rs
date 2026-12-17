@@ -45,7 +45,8 @@ const FONT_FAMILY: &str = "Noto Sans";
 const SCROLL_CONTROL_WIDTH: f32 = 20.0;
 const SPLIT_GLYPH_WIDTH: f32 = 24.0;
 const SPLIT_GLYPH_MIN_BUTTON_WIDTH: f32 = 48.0;
-const SPLIT_GLYPH_TOOLTIP: &str = "Split with focused window";
+const SPLIT_GLYPH_TOOLTIP: &str =
+    "Split with focused window · Click for right, right-click for below";
 const DROP_EDGE_FRACTION: f32 = 0.33;
 const DRAG_THRESHOLD: f32 = 4.0;
 const CYCLE_DELAY: Duration = Duration::from_millis(400);
@@ -683,6 +684,7 @@ struct StripModel {
     reveal_pending: bool,
     pending_cycle: Option<PendingCycle>,
     drag: Option<DragState>,
+    right_split: Option<(u64, PressFocus)>,
     external: Option<ExternalHover>,
     feedback: Option<Feedback>,
     hovered_task: Option<u64>,
@@ -710,6 +712,7 @@ impl StripModel {
             reveal_pending: focus.is_some(),
             pending_cycle: None,
             drag: None,
+            right_split: None,
             external: None,
             feedback: None,
             hovered_task: None,
@@ -844,6 +847,7 @@ impl StripModel {
             self.reveal_pending = false;
             self.scroll = 0.0;
             self.menu_original_focus = None;
+            self.right_split = None;
             self.hovered_task = None;
             if self.pending_cycle.take().is_some() {
                 effects.cancel_cycle = true;
@@ -887,6 +891,12 @@ impl StripModel {
             effects.changed = true;
         }
 
+        if self
+            .right_split
+            .is_some_and(|(id, _)| self.task(id).is_none())
+        {
+            self.right_split = None;
+        }
         let drag_missing = self
             .drag
             .as_ref()
@@ -951,6 +961,7 @@ impl StripModel {
         modifiers: Modifiers,
         click_count: usize,
     ) -> Effects {
+        self.right_split = None;
         let mut effects = Effects::default();
         self.clear_feedback(&mut effects);
         let layout = self.layout();
@@ -1030,6 +1041,7 @@ impl StripModel {
     }
 
     fn mouse_down_aux(&mut self, window_x: f32, window_y: f32, button: MouseButton) -> Effects {
+        self.right_split = None;
         let mut effects = Effects::default();
         self.clear_feedback(&mut effects);
         if self.drag.take().is_some() {
@@ -1055,12 +1067,37 @@ impl StripModel {
                     effects.action(self.desktop("close", id.to_string()), window_x);
                 }
                 MouseButton::Right => {
-                    self.menu_original_focus = self.current_focus();
-                    effects.action(Action::Panel(format!("window-{id}")), window_x);
+                    let focused = self.current_focus();
+                    if split_glyph_task_at(&layout, &self.screen.tasks, focused, x, y) == Some(id) {
+                        self.right_split = Some((
+                            id,
+                            PressFocus {
+                                focused,
+                                generation: self.focus_generation,
+                            },
+                        ));
+                        effects.cancel_cycle = self.pending_cycle.take().is_some();
+                    } else {
+                        self.menu_original_focus = focused;
+                        effects.action(Action::Panel(format!("window-{id}")), window_x);
+                    }
                 }
                 _ => {}
             },
             _ => {}
+        }
+        effects
+    }
+
+    fn mouse_up_right(&mut self, window_x: f32, window_y: f32) -> Effects {
+        let mut effects = Effects::default();
+        if let Some((id, press)) = self.right_split.take() {
+            let (x, y) = self.local_coords(window_x, window_y);
+            if split_glyph_task_at(&self.layout(), &self.screen.tasks, press.focused, x, y)
+                == Some(id)
+            {
+                self.handle_task_split(id, window_x, press, "split-below", &mut effects);
+            }
         }
         effects
     }
@@ -1079,6 +1116,7 @@ impl StripModel {
         }
 
         if external {
+            self.right_split = None;
             if self.drag.take().is_some() {
                 effects.notify = true;
             }
@@ -1198,7 +1236,13 @@ impl StripModel {
                 // A glyph click must start and end inside the same glyph region;
                 // mismatched down/up is cancelled instead of falling back to focus.
                 if drag.glyph_down && glyph_up {
-                    self.handle_task_split(id, window_x, drag.press_focus, &mut effects);
+                    self.handle_task_split(
+                        id,
+                        window_x,
+                        drag.press_focus,
+                        "split-right",
+                        &mut effects,
+                    );
                 }
                 return effects;
             }
@@ -1224,6 +1268,7 @@ impl StripModel {
         id: u64,
         window_x: f32,
         press_focus: PressFocus,
+        verb: &'static str,
         effects: &mut Effects,
     ) {
         let Some(task) = self.task(id).cloned() else {
@@ -1269,7 +1314,7 @@ impl StripModel {
         // Never send a follow-up focus command here: it would race with
         // validation failures and could override a conflict. Carry the
         // originally focused window ID in `input` for its validation.
-        let mut command = Command::new(Service::Desktop, "split", id.to_string());
+        let mut command = Command::new(Service::Desktop, verb, id.to_string());
         command.input = focused.id.to_string();
         command.epoch = self.screen.epoch;
         effects.action(Action::Send(command), window_x);
@@ -1289,7 +1334,7 @@ impl StripModel {
         };
 
         if shift {
-            self.handle_task_split(id, window_x, press_focus, effects);
+            self.handle_task_split(id, window_x, press_focus, "split", effects);
             return;
         }
 
@@ -1428,6 +1473,7 @@ impl StripModel {
     }
 
     fn cancel_pointer_gesture(&mut self) -> Effects {
+        self.right_split = None;
         let mut effects = Effects::default();
         if self.drag.take().is_some() {
             effects.notify = true;
@@ -1761,6 +1807,21 @@ impl Render for Strip {
                 }),
             )
             .on_mouse_up(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseUpEvent, window, cx| {
+                    let effects = this
+                        .model
+                        .mouse_up_right(ev.position.x.as_f32(), ev.position.y.as_f32());
+                    this.apply_effects(effects, window, cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, _ev: &MouseUpEvent, _, _| {
+                    this.model.right_split = None;
+                }),
+            )
+            .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseUpEvent, window, cx| {
                     let external = cx.has_active_drag();
@@ -1786,11 +1847,12 @@ impl Render for Strip {
                 let pointer_y = ev.position.y.as_f32();
                 let external = cx.has_active_drag();
                 let effects = this.model.mouse_move(pointer_x, pointer_y, external);
-                let tooltip = if external || this.model.drag.is_some() {
-                    None
-                } else {
-                    this.tooltip_text_at(window, pointer_x, pointer_y)
-                };
+                let tooltip =
+                    if external || this.model.drag.is_some() || this.model.right_split.is_some() {
+                        None
+                    } else {
+                        this.tooltip_text_at(window, pointer_x, pointer_y)
+                    };
                 crate::shell::tooltip(window, cx, tooltip, pointer_x);
                 this.apply_effects(effects, window, cx);
             }))
@@ -2562,7 +2624,7 @@ mod tests {
         let effects = click(&mut glyph, 388.0, 15.0, Modifiers::none());
         let commands = sent_commands(&effects);
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].verb, "split");
+        assert_eq!(commands[0].verb, "split-right");
         assert_eq!(commands[0].target, "9");
         assert_eq!(commands[0].input, "5");
     }
@@ -3232,7 +3294,10 @@ mod tests {
 
     #[test]
     fn split_glyph_region_geometry_and_visibility_rules() {
-        assert_eq!(SPLIT_GLYPH_TOOLTIP, "Split with focused window");
+        assert_eq!(
+            SPLIT_GLYPH_TOOLTIP,
+            "Split with focused window · Click for right, right-click for below"
+        );
         let tasks = vec![task(1, "Editor", true), task(2, "Browser", false)];
         let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
         assert!(split_glyph_rect(&layout, &tasks, &layout.buttons[0]).is_none());
@@ -3287,6 +3352,43 @@ mod tests {
     }
 
     #[test]
+    fn right_click_on_glyph_splits_below_only_on_matching_release() {
+        let mut model = model_with(vec![task(1, "A", true), task(2, "B", false)], 400.0);
+        model.screen.epoch = 7;
+        click(&mut model, 40.0, 15.0, Modifiers::none());
+        let press = |m: &mut StripModel| m.mouse_down_aux(388.0, 15.0, MouseButton::Right);
+        let down = press(&mut model);
+        assert!(down.actions.is_empty() && down.cancel_cycle);
+        let up = model.mouse_up_right(388.0, 15.0);
+        assert_sent(&up, &[(Service::Desktop, "split-below", "2")]);
+        let cmd = &sent_commands(&up)[0];
+        assert_eq!(cmd.input, "1");
+        assert_eq!(cmd.epoch, 7);
+        press(&mut model);
+        assert!(model.mouse_up_right(270.0, 15.0).actions.is_empty());
+        press(&mut model);
+        let mut screen = model.screen.clone();
+        screen.focus_revision += 1;
+        model.sync(screen, model.config.clone());
+        assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
+        press(&mut model);
+        let mut screen = model.screen.clone();
+        screen.epoch += 1;
+        model.sync(screen, model.config.clone());
+        assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
+        model.screen.tasks[1].stacked = true;
+        press(&mut model);
+        assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
+        assert_eq!(
+            model.feedback.as_ref().unwrap().text,
+            "Stacked windows cannot be split"
+        );
+        let menu = model.mouse_down_aux(270.0, 15.0, MouseButton::Right);
+        assert!(matches!(menu.actions.as_slice(), [(Action::Panel(key), _)] if key == "window-2"));
+        assert!(model.mouse_up_right(388.0, 15.0).actions.is_empty());
+    }
+
+    #[test]
     fn glyph_click_splits_with_validation_and_requires_matching_down_up() {
         let tasks = vec![task(1, "Editor", true), task(2, "Browser", false)];
         let mut model = model_with(tasks.clone(), 400.0);
@@ -3298,7 +3400,7 @@ mod tests {
 
         // Clicking the far-right 24px region (376..400) dispatches split only.
         let effects = click(&mut model, 388.0, 15.0, Modifiers::none());
-        assert_sent(&effects, &[(Service::Desktop, "split", "2")]);
+        assert_sent(&effects, &[(Service::Desktop, "split-right", "2")]);
         assert!(model.feedback.is_none());
 
         // The rest of the button still performs a plain focus click.
@@ -3431,7 +3533,7 @@ mod tests {
         .expect("glyph on real tiled target");
         assert!(glyph.contains(388.0, 15.0));
         let effects = click(&mut glyph_model, 388.0, 15.0, Modifiers::none());
-        assert_sent(&effects, &[(Service::Desktop, "split", "2")]);
+        assert_sent(&effects, &[(Service::Desktop, "split-right", "2")]);
         assert!(glyph_model.feedback.is_none());
 
         // Stacked (2,2) alongside (2,1) in the same column is not a single
@@ -3661,7 +3763,7 @@ mod tests {
         let up = glyph_model.mouse_up_left(388.0, 15.0, Modifiers::none(), 1, false);
         let commands = sent_commands(&up);
         assert_eq!(commands.len(), 1);
-        assert_eq!(commands[0].verb, "split");
+        assert_eq!(commands[0].verb, "split-right");
         assert_eq!(commands[0].target, "2");
         assert_eq!(commands[0].input, "1");
         assert!(glyph_model.fire_cycle(token).is_none());
@@ -3705,7 +3807,7 @@ mod tests {
         // A fresh press after the revision change can split normally.
         glyph.mouse_down_left(388.0, 15.0, Modifiers::none(), 1);
         let up = glyph.mouse_up_left(388.0, 15.0, Modifiers::none(), 1, false);
-        assert_sent(&up, &[(Service::Desktop, "split", "2")]);
+        assert_sent(&up, &[(Service::Desktop, "split-right", "2")]);
 
         // Shift gesture is invalidated by the same coalesced revision bump.
         let mut shift_model = model_with(tasks, 600.0);

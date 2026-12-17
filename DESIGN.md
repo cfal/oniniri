@@ -49,6 +49,8 @@ Measure the right side first. Split the remainder evenly among window buttons, d
 | Click the focused window or press Super+R | Cycle maximized → half → third → maximized. The final step uses Niri's maximize-to-edges action, like F2. |
 | Double-click / middle-click / right-click | Maximize or restore / request close / show a window menu with width, split, float, center, tab, move and close actions. |
 | Shift+click | Split the focused window and the chosen window 50/50. Preserve their relative left-to-right order. |
+| Click **◫** on a partner | Divide the focused tile's current width equally and place the partner on its right. Keep the original focus. |
+| Right-click **◫** | Stack the partner below the focused tile in its column. Use normal column display and equal heights. |
 | Drag between buttons | Preview an insertion marker. Drop to move the column, preserving stacked siblings. Offer an explicit detach action to move one member instead. |
 | Wheel over an overflowing task strip | Scroll buttons without changing focus. No accidental resizing. |
 | Drag a file or link over a button | After 500 ms, focus the target so the application can take the drop. The bar never opens the payload. |

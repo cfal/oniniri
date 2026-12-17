@@ -32,13 +32,16 @@ If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for 
 | Gesture | Result |
 | --- | --- |
 | Click a window | Focus it. Clicking the focused task cycles maximized, half, third, then maximized. |
-| Hover another tiled window and click its **◫** | Pair it with the focused window at 50/50 and keep the original focus. The target covers the last 24 logical pixels of the button. |
+| Hover another tiled window and click its **◫** | Divide the focused window's current width in half. The chosen window goes on the right, even if it started on the left. |
+| Right-click **◫** | Keep the focused column's width and divide its available height equally. The chosen window goes below the focused one. Use Detach in the window menu to separate them. |
 | Drag to the left or right third of a button | Move the column before or after the destination, including its stacked siblings. |
 | Drag to the middle third | Stack at the destination. Use the window menu to detach a member. |
 | Double-click, middle-click, right-click | Maximize or restore, request close, or open a compact menu of available window actions. Close is at the bottom. |
 | Wheel over overflowing tasks | Scroll without changing focus. Hover a truncated title for the full text. |
 
-The split control works on two single-window tiled columns on the same workspace. Shift+click uses the same command when a modifier event is available. Niri can withhold keyboard modifiers from an unfocused layer. The **◫** control works while the editor retains keyboard focus. Floating windows sit at the end of the list and stay out of column calculations. The dedicated F1 Ghostty and Xwayland Video Bridge are hidden.
+The **◫** control covers the last 24 logical pixels of the button. Both clicks keep keyboard focus on the original window and require two single-window tiled columns on the same workspace. Niri applies its normal gaps and application size constraints. Shift+click on the title, the window menu's split action and `ctl split` still give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
+
+Floating windows sit at the end of the list and stay out of column calculations. The dedicated F1 Ghostty and Xwayland Video Bridge are hidden.
 
 If F1 opens before any other window, the first workspace can end up named `terminal`. Normal apps there still get buttons. When Ghostty has focus, the bar keeps the usual workspace's buttons in view if it has any. Use the workspace chooser to reach apps sharing Ghostty's workspace.
 
