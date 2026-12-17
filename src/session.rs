@@ -1940,11 +1940,17 @@ right = ["power", "power"]"#,
         let example: Config = toml::from_str(include_str!("../examples/config.toml")).unwrap();
         let right = Config::default().bar.right;
         assert_eq!(example.bar.right, right);
-        assert!(
-            right
-                .windows(5)
-                .any(|group| { group == ["tray", "sound", "network", "brightness", "power"] })
-        );
+        assert!(right.windows(6).any(|group| {
+            group
+                == [
+                    "tray",
+                    "sound",
+                    "bluetooth",
+                    "network",
+                    "brightness",
+                    "power",
+                ]
+        }));
     }
 
     #[test]

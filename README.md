@@ -55,9 +55,9 @@ Click a module again or press Escape to dismiss its panel. Right-click Bluetooth
 
 | Module | Controls |
 | --- | --- |
-| Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
 | Tray | Keep `nm-applet` running and the tray enabled for its network list, VPNs, radio toggles and connection editor. Oniniri hides the duplicate icon while Network can open that menu. |
 | Sound | Drag the output and microphone sliders to adjust volume as you move. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
+| Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
 | Network | Click for Wi-Fi, mobile data and VPNs in one panel. Right-click opens the NetworkManager applet menu when available and the Network panel otherwise. If the applet temporarily removes a submenu during a scan, choose **Open Network** or wait for the list to return. |
 | Brightness | Click the sun and drag the slider to adjust the screen as you move. Use − and + for 20-point steps or scroll for smaller steps. Reads on resume never set a level. |
 | Power | Shows battery percentage, the profile icon and a green dot while charging. Click for power profiles, the idle inhibitor, the current monitor’s supported refresh rates, session actions and per-core CPU meters. The meters show “Loading…” in place while the first readings arrive. Right-click cycles profiles. Middle-click toggles remaining time. |

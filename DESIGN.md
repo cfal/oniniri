@@ -33,7 +33,7 @@ Keep our titled, equal-width buttons and module-specific panels. Skip executable
 ## The bar at a glance
 
 ```text
-[ Editor ][ Browser ][ Files ][ Terminal ]  sound · signal · BT · sun · tray · power · clock · speed
+[ Editor ][ Browser ][ Files ][ Terminal ]  tray · sound · BT · signal · sun · power · clock · speed
 <──────────── flexible width ────────────>  <──────────────────── measured right-hand modules ────────────────────────────────>
 ```
 
@@ -91,14 +91,14 @@ Apply brightness and audio changes during pointer drags. Limit intermediate writ
 
 Power controls a Wayland idle inhibitor bound to each bar surface. Dismissing the panel leaves inhibition in effect. Release it when disabled, when Power is removed or when the surface closes. Leave locking before suspend to swayidle.
 
-Keep the percent sign on the battery level. Omit it for compact signal, sound and brightness readings. Preserve the current interface list in the local profile.
+Omit the percent sign on compact battery, signal, sound and brightness readings. Keep it in the battery tooltip and Power panel. Preserve the current interface list in the local profile.
 
 ```toml
 # Proposed ~/.config/oniniri/config.toml
 [bar]
 height = 30
 button_min_width = 80
-right = ["bluetooth", "tray", "sound", "network",
+right = ["tray", "sound", "bluetooth", "network",
          "brightness", "power", "clock", "speed"]
 
 [speed]
