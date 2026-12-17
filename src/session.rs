@@ -62,6 +62,9 @@ USAGE:
       Pair the focused window with the next or previous column, or with the
       Niri window ID or Sway container ID.
 
+  oniniri ctl open alone|beside|below [LAUNCHER]
+      Launch a configured program in Sway workspace mode (default terminal).
+
   oniniri ctl cycle-width
       Cycle the focused window width: maximized, half, third, maximized.
 
@@ -204,15 +207,41 @@ impl PanelName {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "kebab-case", deny_unknown_fields)]
 enum CtlRequest {
-    Panel { name: PanelName },
+    Panel {
+        name: PanelName,
+    },
     SplitNext,
     SplitPrevious,
-    Split { id: u64 },
+    Split {
+        id: u64,
+    },
+    Open {
+        placement: Placement,
+        launcher: String,
+    },
     CycleWidth,
     Undo,
     Scratchpad,
     Overview,
     Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Placement {
+    Alone,
+    Beside,
+    Below,
+}
+
+impl Placement {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Alone => "open-alone",
+            Self::Beside => "open-beside",
+            Self::Below => "open-below",
+        }
+    }
 }
 
 impl CtlRequest {
@@ -311,6 +340,21 @@ fn parse_ctl(args: &[String]) -> Result<Cli, String> {
                 },
             }
         }
+        "open" => {
+            let placement = match rest.first().map(String::as_str) {
+                Some("alone") => Placement::Alone,
+                Some("beside") => Placement::Beside,
+                Some("below") => Placement::Below,
+                _ => return Err("usage: oniniri ctl open alone|beside|below [LAUNCHER]".into()),
+            };
+            if rest.len() > 2 {
+                return Err("expected at most one launcher name".into());
+            }
+            CtlRequest::Open {
+                placement,
+                launcher: rest.get(1).cloned().unwrap_or_else(|| "terminal".into()),
+            }
+        }
         "cycle-width" => {
             no_extra(command, rest)?;
             CtlRequest::CycleWidth
@@ -371,6 +415,7 @@ fn parse_ctl_request(bytes: &[u8]) -> Result<CtlRequest, String> {
         .ok_or_else(|| "invalid control request: missing string field 'cmd'".to_string())?;
     let expected: &[&str] = match command {
         "panel" => &["cmd", "name"],
+        "open" => &["cmd", "placement", "launcher"],
         "split" => &["cmd", "id"],
         "split-next" | "split-previous" | "cycle-width" | "undo" | "scratchpad" | "overview"
         | "quit" => &["cmd"],
@@ -906,6 +951,17 @@ fn validate_config(config: &Config) -> Result<(), String> {
     }
     for key in config.colors.keys() {
         validate_entry_key("colors", key, &mut errors);
+    }
+    for (name, argv) in &config.sway.launchers {
+        if name.trim().is_empty()
+            || argv.first().is_none_or(|a| a.trim().is_empty())
+            || argv.iter().any(|arg| arg.contains(char::from(0)))
+        {
+            errors.push("sway.launchers must contain named, nonempty argument vectors".into());
+        }
+    }
+    if config.sway.reserved_workspaces.contains(&0) {
+        errors.push("sway.reserved_workspaces must be positive".into());
     }
     for app in &config.hidden_apps {
         if app.trim().is_empty() {
@@ -1507,6 +1563,16 @@ async fn dispatch_request(
             )
             .await
         }
+        CtlRequest::Open {
+            placement,
+            launcher,
+        } => {
+            deliver_command(
+                commands,
+                Command::new(Service::Desktop, placement.verb(), launcher),
+            )
+            .await
+        }
         CtlRequest::CycleWidth => {
             deliver_command(commands, Command::new(Service::Desktop, "cycle", "")).await
         }
@@ -1933,6 +1999,47 @@ right = ["power", "power"]"#,
     #[test]
     fn defaults_are_valid() {
         validate_config(&Config::default()).unwrap();
+    }
+
+    #[test]
+    fn sway_open_uses_named_launchers_only() {
+        let strings =
+            |args: &[&str]| -> Vec<String> { args.iter().map(|arg| arg.to_string()).collect() };
+        for (position, placement) in [
+            ("beside", Placement::Beside),
+            ("below", Placement::Below),
+            ("alone", Placement::Alone),
+        ] {
+            assert_eq!(
+                parse_cli(&strings(&["ctl", "open", position])).unwrap(),
+                Cli::Ctl(CtlRequest::Open {
+                    placement,
+                    launcher: "terminal".into()
+                })
+            );
+            let named = CtlRequest::Open {
+                placement,
+                launcher: "editor".into(),
+            };
+            assert_eq!(
+                parse_cli(&strings(&["ctl", "open", position, "editor"])).unwrap(),
+                Cli::Ctl(named.clone())
+            );
+            assert_eq!(
+                parse_ctl_request(&serde_json::to_vec(&named).unwrap()).unwrap(),
+                named
+            );
+        }
+        for args in [
+            &["ctl", "open"][..],
+            &["ctl", "open", "somewhere"],
+            &["ctl", "open", "below", "app", "extra"],
+        ] {
+            assert!(parse_cli(&strings(args)).is_err());
+        }
+        let mut c = Config::default();
+        c.sway.launchers.insert("app".into(), vec![]);
+        assert!(validate_config(&c).is_err());
     }
 
     #[test]

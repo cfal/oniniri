@@ -19,6 +19,9 @@ pub struct SwayConfig {
     pub layout_mode: LayoutMode,
     /// Workspace numbers reserved for named layouts or output assignments.
     pub reserved_workspaces: Vec<u32>,
+    pub native_apps: Vec<String>,
+    /// Named argument vectors, executed directly without a shell.
+    pub launchers: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -27,6 +30,7 @@ pub enum LayoutMode {
     #[default]
     Native,
     Manual,
+    Solo,
 }
 impl SwayConfig {
     pub fn workspace_layouts(&self) -> bool {

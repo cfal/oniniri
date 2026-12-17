@@ -37,6 +37,8 @@ const SUBSCRIBED_EVENTS: &str = r#"["workspace","window","output","binding","shu
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Change {
     Layout,
+    New(u64),
+    Moved(u64),
     Focus,
     Output,
     Shutdown,
@@ -272,6 +274,15 @@ fn map_event(typ: u32, payload: &[u8]) -> anyhow::Result<Change> {
                 .get("change")
                 .and_then(Value::as_str)
                 .context("Sway workspace/window event is missing string change")?;
+            if typ == EVENT_WINDOW
+                && let Some(id) = value["container"]["id"].as_u64()
+            {
+                match change {
+                    "new" => return Ok(Change::New(id)),
+                    "move" | "close" => return Ok(Change::Moved(id)),
+                    _ => {}
+                }
+            }
             if change == "focus" {
                 Ok(Change::Focus)
             } else {

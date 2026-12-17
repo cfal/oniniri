@@ -61,6 +61,8 @@ pub(super) struct Window {
     pub resize: ResizeAxes,
     pub group: Option<u64>,
     pub visible: bool,
+    pub pid: Option<u32>,
+    pub utility: bool,
     pub scratchpad: bool,
     pub x11_id: Option<u64>,
     pub transient_for: Option<u64>,
@@ -114,6 +116,7 @@ struct X11 {
     class: Option<String>,
     instance: Option<String>,
     transient_for: Option<u64>,
+    window_type: Option<String>,
 }
 
 impl Node {
@@ -197,6 +200,10 @@ impl Node {
                 },
                 group: if floating { None } else { group },
                 visible: self.visible.unwrap_or(true),
+                pid: self.pid.and_then(|pid| u32::try_from(pid).ok()),
+                utility: x11
+                    .and_then(|x| x.window_type.as_deref())
+                    .is_some_and(|kind| kind != "normal" && kind != "unknown"),
                 scratchpad: self
                     .scratchpad_state
                     .as_deref()

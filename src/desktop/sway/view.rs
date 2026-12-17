@@ -347,6 +347,27 @@ fn build_window_panel(
         ),
     ]));
 
+    if all
+        && layout.presentation_focus() == Some(window_id)
+        && !window.fullscreen
+        && !window.floating
+    {
+        rows.push(Row::Buttons(
+            ["alone", "beside", "below"]
+                .into_iter()
+                .map(|place| {
+                    let mut launch = cmd(epoch, &format!("open-{place}"), "terminal");
+                    launch.input = id_text.clone();
+                    cmd_button(
+                        format!("window-{window_id}-open-{place}"),
+                        format!("Open {place}"),
+                        Some(launch),
+                        format!("Open a new terminal {place}"),
+                    )
+                })
+                .collect(),
+        ));
+    }
     if all && super::exec::can_separate(layout, window) {
         rows.push(Row::Buttons(vec![cmd_button(
             format!("window-{window_id}-separate"),

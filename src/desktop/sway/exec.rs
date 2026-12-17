@@ -60,7 +60,7 @@ fn free_mark(layout: &Layout, anchor: u64, partner: u64) -> String {
 }
 
 /// Split `anchor` horizontally/vertically and move `partner` after it.
-fn split_command(layout: &Layout, anchor: u64, partner: u64, vertical: bool) -> String {
+pub(super) fn split_command(layout: &Layout, anchor: u64, partner: u64, vertical: bool) -> String {
     let mark = free_mark(layout, anchor, partner);
     let direction = if vertical { "splitv" } else { "splith" };
     format!(

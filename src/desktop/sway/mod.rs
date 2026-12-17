@@ -4,6 +4,7 @@
 
 mod exec;
 mod ipc;
+mod placement;
 mod tree;
 mod view;
 
@@ -96,12 +97,20 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
     // Even untagged CLI actions queued before readiness belong to the old
     // desktop. Never replay one against a new set of container IDs.
     while ctx.commands.try_recv().is_ok() {}
+    let mut placement = placement::Placement::adopt(&layout);
     let mut revision = 1u64;
     let mut settings_open = true;
     let mut refresh = None;
     let mut error = None;
     loop {
-        let mut view = view::build(&layout, &ctx.settings.borrow_and_update(), epoch, revision);
+        let settings = ctx.settings.borrow_and_update().clone();
+        if placement.pending() && refresh.is_none() {
+            error = placement
+                .apply(&mut client, &mut layout, &settings.config)
+                .await?
+                .or(error);
+        }
+        let mut view = view::build(&layout, &settings, epoch, revision);
         view.error = error.take();
         ctx.publish(view);
         loop {
@@ -116,7 +125,9 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     match event? {
                         Change::Shutdown => bail!("Sway shut down"),
                         Change::Focus => revision = revision.wrapping_add(1),
-                        Change::Layout | Change::Output => {}
+                        Change::New(id) if settings.config.sway.workspace_layouts() => placement.mapped(id),
+                        Change::Moved(id) => placement.moved(id),
+                        Change::New(_) | Change::Layout | Change::Output => {}
                     }
                     refresh.get_or_insert_with(|| Instant::now() + BATCH);
                 }
@@ -128,7 +139,9 @@ async fn session(ctx: &mut Context, path: &Path, epoch: u64) -> Result<()> {
                     layout = read_layout(&mut client).await?;
                     refresh = None;
                     let config = ctx.settings.borrow().config.clone();
-                    if config.sway.workspace_layouts() && cmd.verb == "focus" {
+                    if cmd.verb.starts_with("open-") {
+                        error = placement.launch(&cmd, &layout, &config);
+                    } else if config.sway.workspace_layouts() && cmd.verb == "focus" {
                         if let Ok(id) = cmd.target.parse() {
                             error = select_window(&mut client, &mut layout, id, &config.hidden_apps).await?;
                         }
