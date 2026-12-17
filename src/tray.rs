@@ -659,6 +659,12 @@ struct ActiveMenuStep {
     resolved: bool,
     /// True when the latest loaded layout no longer lists this submenu.
     missing: bool,
+    /// Terminal rejection state for this logical step across id changes.
+    terminal: Option<bool>,
+    /// Presentation failure state (`timed_out`) for this logical step.
+    failed: Option<bool>,
+    /// Automatic reload attempts spent while this step is open.
+    attempts: u32,
 }
 
 fn menu_node_label(node: &wire::MenuNode) -> Option<String> {
@@ -688,6 +694,9 @@ fn build_active_steps_with_keys(
             label,
             resolved: true,
             missing: false,
+            terminal: None,
+            failed: None,
+            attempts: 0,
         });
     }
     steps
@@ -781,6 +790,49 @@ fn cancel_submenu_fetch(rec: &mut ItemRecord, id: i32) {
     if seq.is_some() && rec.open_seq == seq {
         rec.open_seq = None;
         rec.open_abort = None;
+    }
+}
+
+fn sync_active_menu_state(rec: &mut ItemRecord) {
+    let projected = rec
+        .active_path
+        .as_ref()
+        .into_iter()
+        .flatten()
+        .map(|step| {
+            (
+                step.id,
+                step.resolved,
+                step.failed,
+                step.terminal,
+                step.attempts,
+            )
+        })
+        .collect::<Vec<_>>();
+    let resolved_ids = projected
+        .iter()
+        .filter(|(_, resolved, _, _, _)| *resolved)
+        .map(|(id, _, _, _, _)| *id)
+        .collect::<HashSet<_>>();
+    for (id, resolved, failed, terminal, attempts) in projected {
+        if !resolved && resolved_ids.contains(&id) {
+            continue;
+        }
+        if let Some(timed_out) = failed {
+            rec.failed_submenus.insert(id, timed_out);
+        } else {
+            rec.failed_submenus.remove(&id);
+        }
+        if let Some(timed_out) = terminal {
+            rec.terminal_submenus.insert(id, timed_out);
+        } else {
+            rec.terminal_submenus.remove(&id);
+        }
+        if attempts > 0 {
+            rec.recovery_attempts.insert(id, attempts);
+        } else {
+            rec.recovery_attempts.remove(&id);
+        }
     }
 }
 
@@ -1570,6 +1622,15 @@ impl Coordinator {
                         if parent_id == 0 {
                             rec.failed_submenus.clear();
                         } else {
+                            if let Some(step) = rec.active_path.as_mut().and_then(|steps| {
+                                steps
+                                    .iter_mut()
+                                    .find(|step| step.resolved && step.id == parent_id)
+                            }) {
+                                step.terminal = None;
+                                step.failed = None;
+                                step.attempts = 0;
+                            }
                             rec.failed_submenus.remove(&parent_id);
                             rec.terminal_submenus.remove(&parent_id);
                             rec.recovery_attempts.remove(&parent_id);
@@ -1579,6 +1640,14 @@ impl Coordinator {
                     }
                     MenuApply::RefreshRoot => {
                         if parent_id != 0 {
+                            if let Some(step) = rec.active_path.as_mut().and_then(|steps| {
+                                steps
+                                    .iter_mut()
+                                    .find(|step| step.resolved && step.id == parent_id)
+                            }) {
+                                step.terminal = Some(false);
+                                step.failed = Some(false);
+                            }
                             rec.terminal_submenus.insert(parent_id, false);
                             rec.failed_submenus.insert(parent_id, false);
                             changed = true;
@@ -1595,6 +1664,14 @@ impl Coordinator {
                         }
                     } else {
                         let timed_out = err == MenuFetchError::Timeout;
+                        if let Some(step) = rec.active_path.as_mut().and_then(|steps| {
+                            steps
+                                .iter_mut()
+                                .find(|step| step.resolved && step.id == parent_id)
+                        }) {
+                            step.terminal = Some(timed_out);
+                            step.failed = Some(timed_out);
+                        }
                         rec.loaded_submenus.remove(&parent_id);
                         rec.terminal_submenus.insert(parent_id, timed_out);
                         rec.failed_submenus.insert(parent_id, timed_out);
@@ -1602,12 +1679,13 @@ impl Coordinator {
                     }
                 }
             }
+            sync_active_menu_state(rec);
         }
         if refresh_root {
             self.schedule_menu_fetch(slot, 0, false, false);
         }
         if applied {
-            self.reconcile_active_path(slot);
+            self.reconcile_active_path(slot, parent_id);
             self.cancel_orphaned_menu_fetches(slot);
             self.schedule_active_path_reloads(slot);
         }
@@ -1616,7 +1694,7 @@ impl Coordinator {
         }
     }
 
-    fn reconcile_active_path(&mut self, slot: u64) {
+    fn reconcile_active_path(&mut self, slot: u64, applied_parent: i32) {
         let (plan, missing_from) = {
             let Some(rec) = self.items.get(&slot) else {
                 return;
@@ -1630,6 +1708,7 @@ impl Coordinator {
             let mut parent = &tree.root;
             let mut plan = Vec::new();
             let mut missing_from = None;
+            let mut supplied = applied_parent == 0;
             for (index, step) in steps.iter().enumerate() {
                 let node =
                     match select_replacement_menu_node(parent, step.id, step.label.as_deref()) {
@@ -1640,18 +1719,21 @@ impl Coordinator {
                             break;
                         }
                     };
+                if applied_parent != 0 && node.id == applied_parent {
+                    supplied = true;
+                }
                 plan.push((
                     index,
                     node.id,
                     menu_node_label(node),
                     node.children.is_empty(),
+                    supplied,
                 ));
                 parent = node;
                 if index + 1 < steps.len() && node.children.is_empty() {
                     let pending = !rec.loaded_submenus.contains(&node.id)
-                        && !rec.terminal_submenus.contains_key(&node.id)
-                        && rec.recovery_attempts.get(&node.id).copied().unwrap_or(0)
-                            < MAX_SUBMENU_RECOVERY_ATTEMPTS;
+                        && step.terminal.is_none()
+                        && step.attempts < MAX_SUBMENU_RECOVERY_ATTEMPTS;
                     if !pending {
                         missing_from = Some(index + 1);
                     }
@@ -1664,14 +1746,13 @@ impl Coordinator {
             return;
         };
         let mut resolution_changed = false;
-        let mut populated = Vec::new();
-        let replacements = {
+        let (replacements, active_ids, resolved_ids, unresolved_ids, active_id_counts) = {
             let Some(steps) = rec.active_path.as_mut() else {
                 return;
             };
             let matched_steps = plan.len();
             let mut replacements = Vec::new();
-            for (index, new_id, new_label, new_is_empty) in plan {
+            for (index, new_id, new_label, new_is_empty, supplied) in plan {
                 let Some(step) = steps.get_mut(index) else {
                     continue;
                 };
@@ -1680,15 +1761,21 @@ impl Coordinator {
                     resolution_changed = true;
                 }
                 step.missing = false;
-                if !new_is_empty {
-                    populated.push(new_id);
+                if supplied && !new_is_empty {
+                    step.terminal = None;
+                    step.failed = None;
+                    step.attempts = 0;
                 }
                 if let Some(label) = new_label {
                     step.label = Some(label);
                 }
                 if step.id != new_id {
-                    replacements.push((step.id, new_id, new_is_empty));
+                    replacements.push((step.id, new_id));
                     step.id = new_id;
+                    if step.terminal.is_none() {
+                        step.failed = None;
+                        step.attempts = 0;
+                    }
                 }
             }
             for (offset, step) in steps.iter_mut().skip(matched_steps).enumerate() {
@@ -1698,64 +1785,55 @@ impl Coordinator {
                     resolution_changed = true;
                 }
                 step.missing = missing_from.is_some_and(|from| index >= from);
-            }
-            replacements
-        };
-        let transfers = replacements
-            .into_iter()
-            .map(|(old_id, new_id, new_is_empty)| {
-                (
-                    old_id,
-                    new_id,
-                    new_is_empty,
-                    rec.terminal_submenus.get(&old_id).copied(),
-                    rec.recovery_attempts.get(&old_id).copied(),
-                )
-            })
-            .collect::<Vec<_>>();
-        let renamed = !transfers.is_empty();
-        for id in populated {
-            rec.failed_submenus.remove(&id);
-            rec.terminal_submenus.remove(&id);
-            rec.recovery_attempts.remove(&id);
-        }
-        for &(old_id, new_id, _, _, _) in &transfers {
-            rec.failed_submenus.remove(&old_id);
-            rec.terminal_submenus.remove(&old_id);
-            rec.loaded_submenus.remove(&old_id);
-            rec.recovery_attempts.remove(&old_id);
-            cancel_submenu_fetch(rec, old_id);
-            rec.loaded_submenus.remove(&new_id);
-            rec.terminal_submenus.remove(&new_id);
-            rec.failed_submenus.remove(&new_id);
-            rec.recovery_attempts.remove(&new_id);
-            cancel_submenu_fetch(rec, new_id);
-        }
-        for (_, new_id, new_is_empty, old_terminal, old_attempts) in transfers {
-            if new_is_empty && let Some(timed_out) = old_terminal {
-                rec.terminal_submenus.insert(new_id, timed_out);
-                rec.failed_submenus.insert(new_id, timed_out);
-                if let Some(attempts) = old_attempts {
-                    rec.recovery_attempts.insert(new_id, attempts);
+                if step.terminal.is_none() {
+                    step.failed = None;
+                    step.attempts = 0;
                 }
             }
-        }
-        let unresolved = rec
-            .active_path
-            .as_ref()
-            .into_iter()
-            .flatten()
-            .filter(|step| !step.resolved)
-            .map(|step| step.id)
-            .collect::<Vec<_>>();
-        for id in unresolved {
-            rec.loaded_submenus.remove(&id);
-            rec.failed_submenus.remove(&id);
-            if !rec.terminal_submenus.contains_key(&id) {
-                rec.recovery_attempts.remove(&id);
+            let active_ids = steps.iter().map(|step| step.id).collect::<HashSet<_>>();
+            let resolved_ids = steps
+                .iter()
+                .filter(|step| step.resolved)
+                .map(|step| step.id)
+                .collect::<HashSet<_>>();
+            let unresolved_ids = steps
+                .iter()
+                .filter(|step| !step.resolved)
+                .map(|step| step.id)
+                .collect::<Vec<_>>();
+            let mut active_id_counts = HashMap::new();
+            for step in steps.iter() {
+                *active_id_counts.entry(step.id).or_insert(0usize) += 1;
             }
-            cancel_submenu_fetch(rec, id);
+            (
+                replacements,
+                active_ids,
+                resolved_ids,
+                unresolved_ids,
+                active_id_counts,
+            )
+        };
+        let renamed = !replacements.is_empty();
+        for &(old_id, new_id) in &replacements {
+            if !active_ids.contains(&old_id) {
+                rec.failed_submenus.remove(&old_id);
+                rec.terminal_submenus.remove(&old_id);
+                rec.recovery_attempts.remove(&old_id);
+                rec.loaded_submenus.remove(&old_id);
+                cancel_submenu_fetch(rec, old_id);
+            }
+            if new_id != applied_parent && active_id_counts.get(&new_id) == Some(&1) {
+                rec.loaded_submenus.remove(&new_id);
+                cancel_submenu_fetch(rec, new_id);
+            }
         }
+        for id in unresolved_ids {
+            if !resolved_ids.contains(&id) {
+                rec.loaded_submenus.remove(&id);
+                cancel_submenu_fetch(rec, id);
+            }
+        }
+        sync_active_menu_state(rec);
         if renamed || resolution_changed {
             rec.menu_generation = rec.menu_generation.wrapping_add(1);
         }
@@ -1792,8 +1870,15 @@ impl Coordinator {
 
     fn schedule_active_path_reloads(&mut self, slot: u64) {
         enum ReloadPlan {
-            Fetch(i32, u32),
-            Fail(i32),
+            Fetch {
+                index: usize,
+                id: i32,
+                attempts: u32,
+            },
+            Fail {
+                index: usize,
+                id: i32,
+            },
             None,
         }
         let plan = {
@@ -1808,30 +1893,29 @@ impl Coordinator {
             };
             let mut current = &tree.root;
             let mut plan = ReloadPlan::None;
-            for step in path {
+            for (index, step) in path.iter().enumerate() {
                 let id = step.id;
                 if !step.resolved {
-                    plan = ReloadPlan::Fail(id);
+                    plan = ReloadPlan::Fail { index, id };
                     break;
                 }
                 let Some(node) = current.children.iter().find(|node| node.id == id) else {
-                    plan = ReloadPlan::Fail(id);
+                    plan = ReloadPlan::Fail { index, id };
                     break;
                 };
                 if !node.visible || !is_submenu_node(node) {
-                    plan = ReloadPlan::Fail(id);
+                    plan = ReloadPlan::Fail { index, id };
                     break;
                 }
                 if node.children.is_empty() && !rec.loaded_submenus.contains(&id) {
-                    if rec.terminal_submenus.contains_key(&id) {
-                        plan = ReloadPlan::Fail(id);
+                    if step.terminal.is_some() || step.attempts >= MAX_SUBMENU_RECOVERY_ATTEMPTS {
+                        plan = ReloadPlan::Fail { index, id };
                     } else {
-                        let attempts = rec.recovery_attempts.get(&id).copied().unwrap_or(0);
-                        if attempts >= MAX_SUBMENU_RECOVERY_ATTEMPTS {
-                            plan = ReloadPlan::Fail(id);
-                        } else {
-                            plan = ReloadPlan::Fetch(id, attempts + 1);
-                        }
+                        plan = ReloadPlan::Fetch {
+                            index,
+                            id,
+                            attempts: step.attempts + 1,
+                        };
                     }
                     break;
                 }
@@ -1840,22 +1924,43 @@ impl Coordinator {
             plan
         };
         match plan {
-            ReloadPlan::Fetch(id, attempts) => {
+            ReloadPlan::Fetch {
+                index,
+                id,
+                attempts,
+            } => {
                 if let Some(rec) = self.items.get_mut(&slot) {
-                    rec.recovery_attempts.insert(id, attempts);
-                    rec.failed_submenus.remove(&id);
+                    if let Some(step) = rec
+                        .active_path
+                        .as_mut()
+                        .and_then(|steps| steps.get_mut(index))
+                    {
+                        step.attempts = attempts;
+                        step.failed = None;
+                    }
+                    sync_active_menu_state(rec);
                 }
                 self.schedule_menu_fetch(slot, id, false, true);
             }
-            ReloadPlan::Fail(id) => {
+            ReloadPlan::Fail { index, id } => {
                 if let Some(rec) = self.items.get_mut(&slot) {
-                    let timed_out = rec
-                        .terminal_submenus
-                        .get(&id)
-                        .copied()
-                        .or_else(|| rec.failed_submenus.get(&id).copied())
-                        .unwrap_or(false);
-                    rec.failed_submenus.insert(id, timed_out);
+                    if let Some(step) = rec
+                        .active_path
+                        .as_mut()
+                        .and_then(|steps| steps.get_mut(index))
+                    {
+                        let timed_out = step.terminal.or(step.failed).unwrap_or(false);
+                        step.failed = Some(timed_out);
+                    } else {
+                        let timed_out = rec
+                            .terminal_submenus
+                            .get(&id)
+                            .copied()
+                            .or_else(|| rec.failed_submenus.get(&id).copied())
+                            .unwrap_or(false);
+                        rec.failed_submenus.insert(id, timed_out);
+                    }
+                    sync_active_menu_state(rec);
                 }
                 self.publish();
             }
@@ -2127,12 +2232,8 @@ impl Coordinator {
                         match target {
                             None => rec.active_path = None,
                             Some(steps) => {
-                                for step in &steps {
-                                    rec.recovery_attempts.remove(&step.id);
-                                    rec.terminal_submenus.remove(&step.id);
-                                    rec.failed_submenus.remove(&step.id);
-                                }
                                 rec.active_path = Some(steps);
+                                sync_active_menu_state(rec);
                             }
                         }
                     }
@@ -2975,9 +3076,18 @@ fn walk_menu_node(
     let key_path = menu_key_path(rec, &path);
     if is_submenu_node(node) {
         let pid = menu_panel_id(rec.slot, &key_path);
-        let mut rows = if let Some(timed_out) = rec.failed_submenus.get(&node.id) {
+        let active_failure = rec
+            .active_path
+            .as_deref()
+            .and_then(|steps| {
+                let step = steps.get(path.len().checked_sub(1)?)?;
+                (step.resolved && step.id == node.id).then_some(step.failed)
+            })
+            .flatten();
+        let failure = active_failure.or_else(|| rec.failed_submenus.get(&node.id).copied());
+        let mut rows = if let Some(timed_out) = failure {
             vec![Row::Text(
-                if *timed_out {
+                if timed_out {
                     "Submenu timed out"
                 } else {
                     "Menu unavailable"
@@ -3062,11 +3172,10 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
         for (i, step) in steps.iter().enumerate() {
             key_prefix.push(step.key);
             let pid = menu_panel_id(rec.slot, &key_prefix);
-            let failure = steps[..=i].iter().enumerate().find_map(|(index, step)| {
-                rec.failed_submenus
-                    .get(&step.id)
-                    .map(|timed_out| (index, *timed_out))
-            });
+            let failure = steps[..=i]
+                .iter()
+                .enumerate()
+                .find_map(|(index, step)| step.failed.map(|timed_out| (index, timed_out)));
             let (parent_key_path, parent_node_id) = nearest_resolved_parent(steps, i);
             if let Some((failure_index, timed_out)) = failure {
                 if !timed_out && is_network_applet_item(rec) && steps[failure_index].missing {
@@ -6655,6 +6764,9 @@ mod tests {
             label: Some("More".into()),
             resolved: true,
             missing: false,
+            terminal: None,
+            failed: None,
+            attempts: 0,
         }]);
         coord.items.insert(1, rec);
         coord.by_key.insert("key".into(), 1);
@@ -6991,6 +7103,156 @@ mod tests {
             assert!(
                 !rec.menu_versions.contains_key(&5),
                 "overlapping renumber lost child rejection and refetched"
+            );
+            assert_eq!(rec.terminal_submenus.get(&5), Some(&true));
+            assert_eq!(rec.failed_submenus.get(&5), Some(&true));
+            assert_eq!(rec.recovery_attempts.get(&5), Some(&1));
+        }
+
+        // A successful sibling-only subtree graft must not clear failures for
+        // a cached active branch outside that update.
+        let cached_tree = wire::MenuTree {
+            revision: 1,
+            root: wire::MenuNode {
+                id: 0,
+                children: vec![
+                    wire::MenuNode {
+                        id: 4,
+                        label: Some("More".into()),
+                        has_submenu: true,
+                        children: vec![wire::MenuNode {
+                            id: 41,
+                            label: Some("Entry".into()),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    wire::MenuNode {
+                        id: 9,
+                        label: Some("VPN".into()),
+                        has_submenu: true,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        };
+        let (mut coord6, updates_rx6, _events6, _stop6) =
+            coordinator_with_active_path(cached_tree, &[4]).await;
+        coord6
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(4, 90);
+        coord6.on_menu_loaded(1, 4, 90, false, 0, Err(MenuFetchError::Timeout));
+        assert_eq!(coord6.items[&1].failed_submenus.get(&4), Some(&true));
+        assert_eq!(coord6.items[&1].terminal_submenus.get(&4), Some(&true));
+
+        let vpn_update = wire::MenuTree {
+            revision: 2,
+            root: wire::MenuNode {
+                id: 9,
+                label: Some("VPN".into()),
+                has_submenu: true,
+                children: vec![wire::MenuNode {
+                    id: 91,
+                    label: Some("Sibling".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        };
+        coord6
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(9, 91);
+        coord6.on_menu_loaded(1, 9, 91, false, 0, Ok(vpn_update));
+        {
+            let rec = &coord6.items[&1];
+            assert_eq!(rec.failed_submenus.get(&4), Some(&true));
+            assert_eq!(rec.terminal_submenus.get(&4), Some(&true));
+        }
+        let view = updates_rx6.borrow().clone();
+        let panel = view
+            .panels
+            .get("tray-menu-1-4")
+            .expect("failed active branch panel");
+        assert!(!panel.rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Entry"))
+        }));
+        assert!(
+            panel
+                .rows
+                .iter()
+                .any(|row| { matches!(row, Row::Text(text) if text.contains("timed out")) })
+        );
+
+        // Partial overlap: 3/4 rejected child -> root supplies empty More 4 ->
+        // non-root More 4 supplies lazy Child 5; child rejection and budget
+        // stay on the logical step and 5 is not fetched.
+        let partial_start = more_root(
+            3,
+            vec![wire::MenuNode {
+                id: 4,
+                label: Some("Child".into()),
+                has_submenu: true,
+                ..Default::default()
+            }],
+            1,
+        );
+        let (mut coord7, _updates7, _events7, _stop7) =
+            coordinator_with_active_path(partial_start, &[3, 4]).await;
+        let seq_child4 = coord7.items[&1].menu_versions[&4];
+        coord7.on_menu_loaded(1, 4, seq_child4, false, 0, Err(MenuFetchError::Timeout));
+        let partial_root = more_root(4, Vec::new(), 2);
+        coord7
+            .items
+            .get_mut(&1)
+            .unwrap()
+            .menu_versions
+            .insert(0, 100);
+        coord7.on_menu_loaded(1, 0, 100, false, 0, Ok(partial_root));
+        let seq_parent4 = {
+            let rec = &coord7.items[&1];
+            let steps = rec.active_path.as_ref().unwrap();
+            assert_eq!(steps[0].id, 4);
+            assert!(steps[0].resolved);
+            assert_eq!(steps[1].id, 4);
+            assert!(!steps[1].resolved);
+            assert_eq!(steps[1].terminal, Some(true));
+            assert_eq!(steps[1].failed, Some(true));
+            assert_eq!(steps[1].attempts, 1);
+            rec.menu_versions[&4]
+        };
+        let mut partial_child = more_root(
+            4,
+            vec![wire::MenuNode {
+                id: 5,
+                label: Some("Child".into()),
+                has_submenu: true,
+                ..Default::default()
+            }],
+            3,
+        );
+        partial_child.root = partial_child.root.children.remove(0);
+        coord7.on_menu_loaded(1, 4, seq_parent4, false, 0, Ok(partial_child));
+        {
+            let rec = &coord7.items[&1];
+            let steps = rec.active_path.as_ref().unwrap();
+            assert_eq!(
+                steps.iter().map(|step| step.id).collect::<Vec<_>>(),
+                vec![4, 5]
+            );
+            assert!(steps[1].resolved);
+            assert_eq!(steps[1].terminal, Some(true));
+            assert_eq!(steps[1].failed, Some(true));
+            assert_eq!(steps[1].attempts, 1);
+            assert!(
+                !rec.menu_versions.contains_key(&5),
+                "rejected child was refetched after partial overlap renumber"
             );
             assert_eq!(rec.terminal_submenus.get(&5), Some(&true));
             assert_eq!(rec.failed_submenus.get(&5), Some(&true));
