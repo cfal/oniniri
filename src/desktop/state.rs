@@ -8,13 +8,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoKind {
     Split,
+    // A fixed-width split needs the original client geometry. Output
+    // proportions account for gaps and cannot reconstruct that geometry.
+    SplitRight { client_widths: [(u64, i32); 2] },
     Move,
 }
 
 impl UndoKind {
     pub fn label(self) -> &'static str {
         match self {
-            UndoKind::Split => "Undo split",
+            UndoKind::Split | UndoKind::SplitRight { .. } => "Undo split",
             UndoKind::Move => "Undo move",
         }
     }

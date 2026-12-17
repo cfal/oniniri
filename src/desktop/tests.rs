@@ -363,6 +363,7 @@ struct LayoutModel {
     windows: BTreeMap<u64, SimWindow>,
     columns: BTreeMap<u64, Vec<Vec<u64>>>,
     widths: BTreeMap<u64, f64>,
+    gap: f64,
     focused: Option<u64>,
     prev_focus: Option<u64>,
     actions: Vec<Action>,
@@ -396,6 +397,7 @@ impl LayoutModel {
             windows: BTreeMap::new(),
             columns: BTreeMap::new(),
             widths: BTreeMap::new(),
+            gap: 0.0,
             focused: None,
             prev_focus: None,
             actions: Vec::new(),
@@ -660,7 +662,10 @@ impl LayoutModel {
                     return Err("width rejected".to_string());
                 }
                 let share = match change {
-                    SizeChange::SetProportion(percent) => percent / 100.0,
+                    SizeChange::SetProportion(percent) => {
+                        let output = self.workspace_width(self.windows[&id].workspace);
+                        ((output - self.gap) * percent / 100.0 - self.gap) / output
+                    }
                     SizeChange::SetFixed(width) => {
                         f64::from(width) / self.workspace_width(self.windows[&id].workspace)
                     }
@@ -1693,6 +1698,9 @@ async fn glyph_split_uses_focused_width_and_places_partner_after_anchor_from_eit
         model.set_focus(Some(anchor));
         model.set_width(anchor, 0.4);
         model.set_width(partner, 0.7);
+        // Proportions account for Niri's inter-column gaps. Restoring a
+        // raw client width as a fraction of output width would be too small.
+        model.gap = 16.0;
         model.delay_width_apply_reads = 2;
         let (_dir, path, shared, server) = start_layout_mock(model).await;
         let mut state = state_for(&shared.lock().unwrap());
@@ -1705,6 +1713,16 @@ async fn glyph_split_uses_focused_width_and_places_partner_after_anchor_from_eit
             assert_eq!(model.columns[&10], final_order);
             assert_eq!(model.widths[&anchor], 0.2);
             assert_eq!(model.widths[&partner], 0.2);
+            assert!(matches!(
+                &model.actions[..],
+                [
+                    Action::FocusWindow { id: moved },
+                    Action::MoveColumnToIndex { .. },
+                    Action::FocusWindow { id: restored },
+                    Action::SetWindowWidth { .. },
+                    Action::SetWindowWidth { .. },
+                ] if *moved == partner && *restored == anchor
+            ));
             assert!(state.undo_valid());
         }
         exec::handle_command(&path, &mut state, desktop_cmd("undo", "")).await;
@@ -1713,6 +1731,34 @@ async fn glyph_split_uses_focused_width_and_places_partner_after_anchor_from_eit
         assert_eq!(model.focused, Some(anchor));
         assert_eq!(model.widths[&anchor], 0.4);
         assert_eq!(model.widths[&partner], 0.7);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn rejected_glyph_move_restores_anchor_without_resizing_or_consuming() {
+    for verb in ["split-right", "split-below"] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2]]);
+        model.set_focus(Some(2));
+        model.reject_move_index = true;
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut cmd = desktop_cmd(verb, "1");
+        cmd.input = "2".into();
+        exec::handle_command(&path, &mut state, cmd).await;
+        let model = shared.lock().unwrap();
+        assert_eq!(model.focused, Some(2));
+        assert_eq!(model.columns[&10], vec![vec![1], vec![2]]);
+        assert!(matches!(
+            model.actions.as_slice(),
+            [
+                Action::FocusWindow { id: 1 },
+                Action::MoveColumnToIndex { index: 2 },
+                Action::FocusWindow { id: 2 },
+            ]
+        ));
+        assert!(state.undo.is_none());
         server.abort();
     }
 }

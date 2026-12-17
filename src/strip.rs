@@ -45,8 +45,7 @@ const FONT_FAMILY: &str = "Noto Sans";
 const SCROLL_CONTROL_WIDTH: f32 = 20.0;
 const SPLIT_GLYPH_WIDTH: f32 = 24.0;
 const SPLIT_GLYPH_MIN_BUTTON_WIDTH: f32 = 48.0;
-const SPLIT_GLYPH_TOOLTIP: &str =
-    "Split with focused window · Click for right, right-click for below";
+const SPLIT_GLYPH_TOOLTIP: &str = "Click to split right · Right-click to split below";
 const DROP_EDGE_FRACTION: f32 = 0.33;
 const DRAG_THRESHOLD: f32 = 4.0;
 const CYCLE_DELAY: Duration = Duration::from_millis(400);
@@ -1232,6 +1231,7 @@ impl StripModel {
             let focused_id = drag.press_focus.focused;
             let glyph_up =
                 split_glyph_task_at(&layout, &self.screen.tasks, focused_id, x, y) == Some(id);
+            let shift = modifiers.shift || drag.down_modifiers.shift;
             if drag.glyph_down || glyph_up {
                 // A glyph click must start and end inside the same glyph region;
                 // mismatched down/up is cancelled instead of falling back to focus.
@@ -1240,7 +1240,7 @@ impl StripModel {
                         id,
                         window_x,
                         drag.press_focus,
-                        "split-right",
+                        if shift { "split" } else { "split-right" },
                         &mut effects,
                     );
                 }
@@ -1250,7 +1250,6 @@ impl StripModel {
                 effects.action(self.desktop("maximize", id.to_string()), window_x);
                 return effects;
             }
-            let shift = modifiers.shift || drag.down_modifiers.shift;
             self.handle_task_click(
                 id,
                 window_x,
@@ -3296,7 +3295,7 @@ mod tests {
     fn split_glyph_region_geometry_and_visibility_rules() {
         assert_eq!(
             SPLIT_GLYPH_TOOLTIP,
-            "Split with focused window · Click for right, right-click for below"
+            "Click to split right · Right-click to split below"
         );
         let tasks = vec![task(1, "Editor", true), task(2, "Browser", false)];
         let layout = compute_layout(400.0, 30.0, &tasks, None, 80.0, 0.0);
@@ -3402,6 +3401,17 @@ mod tests {
         let effects = click(&mut model, 388.0, 15.0, Modifiers::none());
         assert_sent(&effects, &[(Service::Desktop, "split-right", "2")]);
         assert!(model.feedback.is_none());
+
+        // Shift anywhere on the button keeps the original screen pairing.
+        let shift = Modifiers {
+            shift: true,
+            ..Default::default()
+        };
+        for (down, up) in [(shift, Modifiers::none()), (Modifiers::none(), shift)] {
+            model.mouse_down_left(388.0, 15.0, down, 1);
+            let effects = model.mouse_up_left(388.0, 15.0, up, 1, false);
+            assert_sent(&effects, &[(Service::Desktop, "split", "2")]);
+        }
 
         // The rest of the button still performs a plain focus click.
         let effects = click(&mut model, 250.0, 15.0, Modifiers::none());

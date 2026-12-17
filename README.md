@@ -39,7 +39,7 @@ If your Niri config includes `spawn-at-startup "waybar"`, leave it in place for 
 | Double-click, middle-click, right-click | Maximize or restore, request close, or open a compact menu of available window actions. Close is at the bottom. |
 | Wheel over overflowing tasks | Scroll without changing focus. Hover a truncated title for the full text. |
 
-The **◫** control covers the last 24 logical pixels of the button. Both clicks keep keyboard focus on the original window and require two single-window tiled columns on the same workspace. Niri applies its normal gaps and application size constraints. Shift+click on the title, the window menu's split action and `ctl split` still give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
+The **◫** control covers the last 24 logical pixels of the button. Both clicks keep keyboard focus on the original window and require two single-window tiled columns on the same workspace. Niri applies its normal gaps and application size constraints. Shift+click anywhere on the button, the window menu's split action and `ctl split` still give each window half the screen and preserve their relative order. Niri can withhold keyboard modifiers from an unfocused layer.
 
 Floating windows sit at the end of the list and stay out of column calculations. The dedicated F1 Ghostty and Xwayland Video Bridge are hidden.
 

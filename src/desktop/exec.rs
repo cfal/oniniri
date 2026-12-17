@@ -985,6 +985,14 @@ async fn execute_split(
     // A fixed width names the client area. Size both tiles from the original
     // focused tile, subtracting each client's own Niri decorations.
     let half_width = initial[&focused_id].layout.tile_size.0 / 2.0;
+    let undo_kind = if kind == SplitKind::Right {
+        UndoKind::SplitRight {
+            client_widths: [focused_id, chosen_id]
+                .map(|id| (id, initial[&id].layout.window_size.0)),
+        }
+    } else {
+        UndoKind::Split
+    };
     let target_share = if kind == SplitKind::Right {
         initial_focused_share / 2.0
     } else {
@@ -1099,21 +1107,38 @@ async fn execute_split(
         {
             return;
         }
-        owned_focus = Some(chosen_id);
         state.undo = None;
-        if client
-            .action(Action::MoveColumnToIndex {
+        let moved = act(
+            client,
+            Action::MoveColumnToIndex {
                 index: target_index,
-            })
-            .await
-            .is_err()
-        {
-            return;
-        }
+            },
+        )
+        .await;
         latest = match fresh_windows(client).await {
             Ok(windows) => windows,
             Err(_) => return,
         };
+        // A glyph needs the partner focused only during the move. Give
+        // keyboard input back before a client can delay or reject a resize.
+        // On failure the compositor may still have applied the move.
+        if !moved || kind != SplitKind::Screen {
+            let actual = column_signature(&latest, workspace_id);
+            if plan::focused_window_id(&latest) != Some(chosen_id)
+                || !(actual == expected_columns || (!moved && actual == pre_move_columns))
+            {
+                return;
+            }
+            latest = match focus_and_confirm(client, focused_id, workspace_id, &actual).await {
+                FocusCheck::Confirmed(windows) => windows,
+                _ => return,
+            };
+            if !moved {
+                return;
+            }
+        } else {
+            owned_focus = Some(chosen_id);
+        }
     }
     // Removing a partner from the left shifts the anchor one column left
     // when the partner crosses it. Derive its new position from the plan.
@@ -1141,28 +1166,6 @@ async fn execute_split(
 
     state.undo = None;
     if kind == SplitKind::Below {
-        // Consume acts on the column immediately right of the focused one.
-        // Restore focus only while the temporary move still owns it.
-        if let Some(owned) = owned_focus {
-            let Some(restored) = restore_split_owned_focus(
-                client,
-                owned,
-                focused_id,
-                workspace_id,
-                &expected_columns,
-                focused_id,
-                focused_col,
-                &focused_members,
-                chosen_id,
-                target_index,
-                &chosen_members,
-            )
-            .await
-            else {
-                return;
-            };
-            latest = restored;
-        }
         split_below(
             client,
             state,
@@ -1366,7 +1369,7 @@ async fn execute_split(
         (Vec::new(), None)
     };
     state.undo = Some(UndoRecord {
-        kind: UndoKind::Split,
+        kind: undo_kind,
         before,
         after,
         affected_ids,
@@ -1872,8 +1875,18 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
     state.undo = None;
     let width_restores = match record.kind {
         UndoKind::Move => Vec::new(),
-        UndoKind::Split => {
-            plan::changed_width_restores(&record.before, &record.after, &record.affected_ids)
+        UndoKind::Split | UndoKind::SplitRight { .. } => {
+            let tolerance = if record.kind == UndoKind::Split {
+                plan::WIDTH_TOLERANCE
+            } else {
+                0.0
+            };
+            plan::changed_width_restores(
+                &record.before,
+                &record.after,
+                &record.affected_ids,
+                tolerance,
+            )
         }
     };
     let initial_focus = plan::focused_window_id(&windows);
@@ -1984,11 +1997,20 @@ async fn perform_undo(client: &Client, state: &mut NiriState) {
             }
             return;
         }
-        let percent = (*share * 100.0).clamp(1.0, 100.0);
+        let change = match record.kind {
+            UndoKind::SplitRight { client_widths } => {
+                let Some((_, width)) = client_widths.into_iter().find(|(id, _)| id == window_id)
+                else {
+                    return;
+                };
+                SizeChange::SetFixed(width)
+            }
+            _ => SizeChange::SetProportion((*share * 100.0).clamp(1.0, 100.0)),
+        };
         if client
             .action(Action::SetWindowWidth {
                 id: Some(*window_id),
-                change: SizeChange::SetProportion(percent),
+                change,
             })
             .await
             .is_err()
