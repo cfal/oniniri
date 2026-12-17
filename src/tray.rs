@@ -657,6 +657,8 @@ struct ActiveMenuStep {
     /// False when the old id now belongs to a mismatched node or the ancestor
     /// has not produced children yet; prevents using a reused id.
     resolved: bool,
+    /// True when the latest loaded layout no longer lists this submenu.
+    missing: bool,
 }
 
 fn menu_node_label(node: &wire::MenuNode) -> Option<String> {
@@ -667,15 +669,15 @@ fn menu_node_label(node: &wire::MenuNode) -> Option<String> {
         .map(str::to_string)
 }
 
-fn build_active_steps(
+fn build_active_steps_with_keys(
     root: &wire::MenuNode,
     path: &[i32],
+    keys: &[MenuPanelKey],
     previous: Option<&[ActiveMenuStep]>,
 ) -> Vec<ActiveMenuStep> {
     let previous = previous.unwrap_or(&[]);
-    let keys = menu_key_path_from(previous, path);
     let mut steps = Vec::with_capacity(path.len());
-    for (index, (id, key)) in path.iter().copied().zip(keys).enumerate() {
+    for (index, (id, key)) in path.iter().copied().zip(keys.iter().copied()).enumerate() {
         let previous_step = previous.get(index).filter(|step| step.id == id);
         let label = find_menu_node(root, id)
             .and_then(menu_node_label)
@@ -685,16 +687,53 @@ fn build_active_steps(
             id,
             label,
             resolved: true,
+            missing: false,
         });
     }
     steps
+}
+
+fn build_active_steps(
+    root: &wire::MenuNode,
+    path: &[i32],
+    previous: Option<&[ActiveMenuStep]>,
+) -> Vec<ActiveMenuStep> {
+    let keys = menu_key_path_from(previous.unwrap_or(&[]), path);
+    build_active_steps_with_keys(root, path, &keys, previous)
+}
+
+fn valid_menu_open_keys(rec: &ItemRecord, path: &[i32], keys: &[MenuPanelKey]) -> bool {
+    if keys.len() != path.len() || path.is_empty() {
+        return false;
+    }
+    let parent_len = keys.len() - 1;
+    if parent_len == 0 {
+        return true;
+    }
+    let Some(steps) = rec.active_path.as_deref() else {
+        return false;
+    };
+    if steps.len() < parent_len {
+        return false;
+    }
+    steps
+        .iter()
+        .take(parent_len)
+        .enumerate()
+        .all(|(index, step)| step.resolved && step.id == path[index] && step.key == keys[index])
+}
+
+enum MenuRelocation<'a> {
+    Matched(&'a wire::MenuNode),
+    Ambiguous,
+    Missing,
 }
 
 fn select_replacement_menu_node<'a>(
     parent: &'a wire::MenuNode,
     old_id: i32,
     label: Option<&str>,
-) -> Option<&'a wire::MenuNode> {
+) -> MenuRelocation<'a> {
     let wanted = label.map(str::trim).filter(|label| !label.is_empty());
     let mut label_match = None;
     let mut label_matches = 0usize;
@@ -704,29 +743,37 @@ fn select_replacement_menu_node<'a>(
         }
         if wanted.is_none() {
             if child.id == old_id {
-                return Some(child);
+                return MenuRelocation::Matched(child);
             }
             continue;
         }
-        if wanted.is_some_and(|wanted| {
+        let label_matches_wanted = wanted.is_some_and(|wanted| {
             child
                 .label
                 .as_deref()
                 .map(str::trim)
                 .is_some_and(|child_label| child_label == wanted)
-        }) {
+        });
+        if child.id == old_id && label_matches_wanted {
+            return MenuRelocation::Matched(child);
+        }
+        if label_matches_wanted {
             label_matches += 1;
             label_match = Some(child);
         }
     }
-    (label_matches == 1).then_some(label_match).flatten()
+    if label_matches == 1 {
+        label_match
+            .map(MenuRelocation::Matched)
+            .unwrap_or(MenuRelocation::Missing)
+    } else if label_matches > 1 {
+        MenuRelocation::Ambiguous
+    } else {
+        MenuRelocation::Missing
+    }
 }
 
-fn clear_submenu_state(rec: &mut ItemRecord, id: i32) {
-    rec.loaded_submenus.remove(&id);
-    rec.failed_submenus.remove(&id);
-    rec.terminal_submenus.remove(&id);
-    rec.recovery_attempts.remove(&id);
+fn cancel_submenu_fetch(rec: &mut ItemRecord, id: i32) {
     let seq = rec.menu_versions.remove(&id);
     if let Some(abort) = rec.menu_aborts.remove(&id) {
         abort.abort();
@@ -760,6 +807,7 @@ struct ItemRecord {
     menu_versions: HashMap<i32, u64>,
     menu_seq: u64,
     menu_aborts: HashMap<i32, AbortHandle>,
+    unknown_parent_refresh_rev: Option<u32>,
     open_seq: Option<u64>,
     open_abort: Option<AbortHandle>,
     props_seq: u64,
@@ -809,6 +857,7 @@ impl ItemRecord {
             menu_versions: HashMap::new(),
             menu_seq: 0,
             menu_aborts: HashMap::new(),
+            unknown_parent_refresh_rev: None,
             open_seq: None,
             open_abort: None,
             props_seq: 0,
@@ -1299,6 +1348,7 @@ impl Coordinator {
             abort.abort();
         }
         rec.open_seq = None;
+        rec.unknown_parent_refresh_rev = None;
         rec.menu_versions.clear();
         rec.menu_tree = None;
         rec.menu_revision = 0;
@@ -1489,6 +1539,9 @@ impl Coordinator {
                 return;
             }
             rec.menu_versions.remove(&parent_id);
+            if parent_id == 0 {
+                rec.unknown_parent_refresh_rev = None;
+            }
             if open_refresh && panel_epoch != current_epoch {
                 if rec.open_seq == Some(seq) {
                     rec.open_seq = None;
@@ -1564,7 +1617,7 @@ impl Coordinator {
     }
 
     fn reconcile_active_path(&mut self, slot: u64) {
-        let (plan, blocked) = {
+        let (plan, missing_from) = {
             let Some(rec) = self.items.get(&slot) else {
                 return;
             };
@@ -1576,31 +1629,31 @@ impl Coordinator {
             };
             let mut parent = &tree.root;
             let mut plan = Vec::new();
-            let mut blocked = Vec::new();
+            let mut missing_from = None;
             for (index, step) in steps.iter().enumerate() {
-                let Some(node) =
-                    select_replacement_menu_node(parent, step.id, step.label.as_deref())
-                else {
-                    if step.label.is_some()
-                        && parent.children.iter().any(|child| {
-                            child.id == step.id
-                                && child.visible
-                                && child.enabled
-                                && is_submenu_node(child)
-                                && menu_node_label(child) != step.label
-                        })
-                    {
-                        blocked.push(step.id);
-                    }
-                    break;
-                };
+                let node =
+                    match select_replacement_menu_node(parent, step.id, step.label.as_deref()) {
+                        MenuRelocation::Matched(node) => node,
+                        MenuRelocation::Ambiguous => break,
+                        MenuRelocation::Missing => {
+                            missing_from = Some(index);
+                            break;
+                        }
+                    };
                 plan.push((index, node.id, menu_node_label(node)));
                 parent = node;
                 if index + 1 < steps.len() && node.children.is_empty() {
+                    let pending = !rec.loaded_submenus.contains(&node.id)
+                        && !rec.terminal_submenus.contains_key(&node.id)
+                        && rec.recovery_attempts.get(&node.id).copied().unwrap_or(0)
+                            < MAX_SUBMENU_RECOVERY_ATTEMPTS;
+                    if !pending {
+                        missing_from = Some(index + 1);
+                    }
                     break;
                 }
             }
-            (plan, blocked)
+            (plan, missing_from)
         };
         let Some(rec) = self.items.get_mut(&slot) else {
             return;
@@ -1610,6 +1663,7 @@ impl Coordinator {
             let Some(steps) = rec.active_path.as_mut() else {
                 return;
             };
+            let matched_steps = plan.len();
             let mut replacements = Vec::new();
             for (index, new_id, new_label) in plan {
                 let Some(step) = steps.get_mut(index) else {
@@ -1619,6 +1673,7 @@ impl Coordinator {
                     step.resolved = true;
                     resolution_changed = true;
                 }
+                step.missing = false;
                 if let Some(label) = new_label {
                     step.label = Some(label);
                 }
@@ -1627,19 +1682,35 @@ impl Coordinator {
                     step.id = new_id;
                 }
             }
-            let blocked_ids = blocked.into_iter().collect::<HashSet<_>>();
-            for step in steps.iter_mut() {
-                if blocked_ids.contains(&step.id) && step.resolved {
+            for (offset, step) in steps.iter_mut().skip(matched_steps).enumerate() {
+                let index = matched_steps + offset;
+                if step.resolved {
                     step.resolved = false;
                     resolution_changed = true;
                 }
+                step.missing = missing_from.is_some_and(|from| index >= from);
             }
             replacements
         };
         let renamed = !replacements.is_empty();
         for (old_id, new_id) in replacements {
-            clear_submenu_state(rec, old_id);
-            clear_submenu_state(rec, new_id);
+            let old_terminal = rec.terminal_submenus.remove(&old_id);
+            let old_attempts = rec.recovery_attempts.remove(&old_id);
+            rec.failed_submenus.remove(&old_id);
+            rec.loaded_submenus.remove(&old_id);
+            cancel_submenu_fetch(rec, old_id);
+            rec.loaded_submenus.remove(&new_id);
+            rec.terminal_submenus.remove(&new_id);
+            rec.failed_submenus.remove(&new_id);
+            rec.recovery_attempts.remove(&new_id);
+            cancel_submenu_fetch(rec, new_id);
+            if let Some(timed_out) = old_terminal {
+                rec.terminal_submenus.insert(new_id, timed_out);
+                rec.failed_submenus.insert(new_id, timed_out);
+            }
+            if let Some(attempts) = old_attempts {
+                rec.recovery_attempts.insert(new_id, attempts);
+            }
         }
         let unresolved = rec
             .active_path
@@ -1650,7 +1721,9 @@ impl Coordinator {
             .map(|step| step.id)
             .collect::<Vec<_>>();
         for id in unresolved {
-            clear_submenu_state(rec, id);
+            rec.loaded_submenus.remove(&id);
+            rec.failed_submenus.remove(&id);
+            cancel_submenu_fetch(rec, id);
         }
         if renamed || resolution_changed {
             rec.menu_generation = rec.menu_generation.wrapping_add(1);
@@ -1751,7 +1824,6 @@ impl Coordinator {
                         .copied()
                         .or_else(|| rec.failed_submenus.get(&id).copied())
                         .unwrap_or(false);
-                    rec.terminal_submenus.insert(id, timed_out);
                     rec.failed_submenus.insert(id, timed_out);
                 }
                 self.publish();
@@ -1774,11 +1846,19 @@ impl Coordinator {
     }
 
     fn on_menu_signal(&mut self, slot: u64, parent: Option<i32>, revision: Option<u32>) {
-        let (has_menu, menu_revision, loaded) = match self.items.get(&slot) {
+        let panel_menu_active = self.open_panel.as_deref().is_some_and(|panel| {
+            panel
+                .strip_prefix("tray-menu-")
+                .and_then(|rest| rest.split('-').next())
+                .and_then(|slot_text| slot_text.parse::<u64>().ok())
+                == Some(slot)
+        });
+        let (has_menu, menu_revision, loaded, active_submenu) = match self.items.get(&slot) {
             Some(rec) => (
                 rec.props.menu_path.is_some(),
                 rec.menu_revision,
                 rec.loaded_submenus.iter().copied().collect::<Vec<_>>(),
+                rec.active_path.is_some(),
             ),
             None => return,
         };
@@ -1796,6 +1876,25 @@ impl Coordinator {
                         .is_some_and(|tree| find_menu_node(&tree.root, parent).is_some())
                 })
             {
+                let Some(rev) = revision else {
+                    return;
+                };
+                if rev <= menu_revision || !(active_submenu || panel_menu_active) {
+                    return;
+                }
+                let coalesced = self.items.get(&slot).is_some_and(|rec| {
+                    rec.menu_versions.contains_key(&0)
+                        && rec
+                            .unknown_parent_refresh_rev
+                            .is_some_and(|pending| pending >= rev)
+                });
+                if coalesced {
+                    return;
+                }
+                if let Some(rec) = self.items.get_mut(&slot) {
+                    rec.unknown_parent_refresh_rev = Some(rev);
+                }
+                self.schedule_menu_fetch(slot, 0, false, false);
                 return;
             }
             self.schedule_menu_fetch(slot, parent, false, false);
@@ -1952,27 +2051,51 @@ impl Coordinator {
             "menu-open" => {
                 let parent_id = cmd.value;
                 let stamp = parse_menu_stamp(&cmd.input);
-                let allowed = stamp.is_some_and(|(generation, path)| {
-                    self.items.get(&slot).is_some_and(|rec| {
-                        rec.menu_generation == generation
-                            && rec.props.menu_path.as_deref() == Some(path)
-                            && (parent_id == 0
-                                || rec.menu_tree.as_ref().is_some_and(|t| {
-                                    find_visible_menu_node(&t.root, parent_id).is_some()
-                                }))
+                let allowed = stamp.and_then(|(generation, path, key_path)| {
+                    let key_path = match key_path {
+                        Some(encoded) => Some(parse_panel_key_path(encoded)?),
+                        None => None,
+                    };
+                    self.items.get(&slot).and_then(|rec| {
+                        if rec.menu_generation != generation
+                            || rec.props.menu_path.as_deref() != Some(path)
+                        {
+                            return None;
+                        }
+                        if parent_id == 0 {
+                            return Some(None);
+                        }
+                        let tree = rec.menu_tree.as_ref()?;
+                        let node = find_visible_menu_node(&tree.root, parent_id)?;
+                        if !node.enabled || !is_submenu_node(node) {
+                            return None;
+                        }
+                        let path = find_menu_path(&tree.root, parent_id)
+                            .unwrap_or_else(|| vec![parent_id]);
+                        let steps = match key_path {
+                            Some(keys) => {
+                                if !valid_menu_open_keys(rec, &path, &keys) {
+                                    return None;
+                                }
+                                build_active_steps_with_keys(
+                                    &tree.root,
+                                    &path,
+                                    &keys,
+                                    rec.active_path.as_deref(),
+                                )
+                            }
+                            None => {
+                                build_active_steps(&tree.root, &path, rec.active_path.as_deref())
+                            }
+                        };
+                        Some(Some(steps))
                     })
                 });
-                if allowed {
+                if let Some(target) = allowed {
                     if let Some(rec) = self.items.get_mut(&slot) {
-                        if parent_id == 0 {
-                            rec.active_path = None;
-                        } else {
-                            let steps = rec.menu_tree.as_ref().map(|tree| {
-                                let path = find_menu_path(&tree.root, parent_id)
-                                    .unwrap_or_else(|| vec![parent_id]);
-                                build_active_steps(&tree.root, &path, rec.active_path.as_deref())
-                            });
-                            if let Some(steps) = steps {
+                        match target {
+                            None => rec.active_path = None,
+                            Some(steps) => {
                                 for step in &steps {
                                     rec.recovery_attempts.remove(&step.id);
                                     rec.terminal_submenus.remove(&step.id);
@@ -1987,7 +2110,7 @@ impl Coordinator {
             }
             "menu-click" => {
                 let id = cmd.value;
-                let admitted = parse_menu_stamp(&cmd.input).and_then(|(generation, path)| {
+                let admitted = parse_menu_stamp(&cmd.input).and_then(|(generation, path, _)| {
                     self.items.get(&slot).and_then(|rec| {
                         if rec.menu_generation != generation
                             || rec.props.menu_path.as_deref() != Some(path)
@@ -2296,9 +2419,10 @@ impl Coordinator {
                 .map(|_| menu_panel_id(*slot, &[]));
             let mk = |verb: &str| Command::new(Service::Tray, verb, item_id.clone());
             let menu_open = |verb: &str| {
-                stamp_menu_command(
+                stamp_menu_command_with_key(
                     rec,
                     Command::new(Service::Tray, verb, item_id.clone()).value(0),
+                    &[],
                 )
             };
             let left = if rec.props.item_is_menu {
@@ -2398,10 +2522,55 @@ fn stamp_menu_command(rec: &ItemRecord, mut cmd: Command) -> Command {
     cmd
 }
 
-fn parse_menu_stamp(input: &str) -> Option<(u64, &str)> {
-    let (generation, path) = input.split_once(MENU_STAMP_SEP)?;
+fn stamp_menu_command_with_key(
+    rec: &ItemRecord,
+    mut cmd: Command,
+    key_path: &[MenuPanelKey],
+) -> Command {
+    cmd.input = format!(
+        "{}{}{}{}{}",
+        rec.menu_generation,
+        MENU_STAMP_SEP,
+        rec.props.menu_path.as_deref().unwrap_or(""),
+        MENU_STAMP_SEP,
+        encode_panel_path(key_path)
+    );
+    cmd
+}
+
+fn parse_menu_stamp(input: &str) -> Option<(u64, &str, Option<&str>)> {
+    let (generation, rest) = input.split_once(MENU_STAMP_SEP)?;
     let generation = generation.parse::<u64>().ok()?;
-    Some((generation, path))
+    let (path, key_path) = match rest.split_once(MENU_STAMP_SEP) {
+        Some((path, key_path)) => (path, Some(key_path)),
+        None => (rest, None),
+    };
+    Some((generation, path, key_path))
+}
+
+fn parse_panel_key_path(encoded: &str) -> Option<Vec<MenuPanelKey>> {
+    if encoded.is_empty() || encoded == "root" {
+        return Some(Vec::new());
+    }
+    let mut keys = Vec::new();
+    for part in encoded.split('_') {
+        if part.is_empty() {
+            return None;
+        }
+        if let Some(rest) = part.strip_prefix('x') {
+            keys.push(MenuPanelKey {
+                id: rest.parse::<i32>().ok()?,
+                escaped: true,
+            });
+        } else if let Some(rest) = part.strip_prefix('n') {
+            let magnitude = rest.parse::<u32>().ok()?;
+            let id = i32::try_from(-i64::from(magnitude)).ok()?;
+            keys.push(MenuPanelKey::plain(id));
+        } else {
+            keys.push(MenuPanelKey::plain(part.parse::<i32>().ok()?));
+        }
+    }
+    Some(keys)
 }
 
 fn slot_from_item_id(id: &str) -> Option<u64> {
@@ -2655,6 +2824,29 @@ fn toggle_indicator(node: &wire::MenuNode) -> Option<Indicator> {
     })
 }
 
+fn back_row_to(
+    rec: &ItemRecord,
+    item_id: &str,
+    row_key_path: &[MenuPanelKey],
+    parent_key_path: &[MenuPanelKey],
+    parent_node_id: i32,
+) -> Row {
+    let parent_panel = menu_panel_id(rec.slot, parent_key_path);
+    Row::Buttons(vec![Item {
+        id: format!("tray-{}-back-{}", rec.slot, encode_panel_path(row_key_path)),
+        text: "\u{2190} Back".to_string(),
+        left: Action::Open(
+            parent_panel,
+            stamp_menu_command_with_key(
+                rec,
+                Command::new(Service::Tray, "menu-open", item_id).value(parent_node_id),
+                parent_key_path,
+            ),
+        ),
+        ..Item::default()
+    }])
+}
+
 fn back_row(
     rec: &ItemRecord,
     item_id: &str,
@@ -2662,23 +2854,23 @@ fn back_row(
     parent_node_id: i32,
 ) -> Row {
     let parent_path = &panel_key_path[..panel_key_path.len().saturating_sub(1)];
-    let parent_panel = menu_panel_id(rec.slot, parent_path);
-    Row::Buttons(vec![Item {
-        id: format!(
-            "tray-{}-back-{}",
-            rec.slot,
-            encode_panel_path(panel_key_path)
-        ),
-        text: "\u{2190} Back".to_string(),
-        left: Action::Open(
-            parent_panel,
-            stamp_menu_command(
-                rec,
-                Command::new(Service::Tray, "menu-open", item_id).value(parent_node_id),
-            ),
-        ),
-        ..Item::default()
-    }])
+    back_row_to(rec, item_id, panel_key_path, parent_path, parent_node_id)
+}
+
+fn nearest_resolved_parent(
+    steps: &[ActiveMenuStep],
+    before_index: usize,
+) -> (Vec<MenuPanelKey>, i32) {
+    let mut key_path = Vec::new();
+    let mut parent_node_id = 0;
+    for step in &steps[..before_index] {
+        if !step.resolved {
+            break;
+        }
+        key_path.push(step.key);
+        parent_node_id = step.id;
+    }
+    (key_path, parent_node_id)
 }
 
 fn render_menu_rows(
@@ -2715,9 +2907,10 @@ fn render_menu_rows(
             let child_panel = menu_panel_id(rec.slot, &key_path);
             Action::Open(
                 child_panel,
-                stamp_menu_command(
+                stamp_menu_command_with_key(
                     rec,
                     Command::new(Service::Tray, "menu-open", item_id).value(node.id),
+                    &key_path,
                 ),
             )
         } else {
@@ -2838,18 +3031,55 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
         for (i, step) in steps.iter().enumerate() {
             key_prefix.push(step.key);
             let pid = menu_panel_id(rec.slot, &key_prefix);
-            let failure = steps[..=i]
-                .iter()
-                .find_map(|step| rec.failed_submenus.get(&step.id).copied());
-            let parent_node_id = if i == 0 { 0 } else { steps[i - 1].id };
-            if let Some(timed_out) = failure {
+            let failure = steps[..=i].iter().enumerate().find_map(|(index, step)| {
+                rec.failed_submenus
+                    .get(&step.id)
+                    .map(|timed_out| (index, *timed_out))
+            });
+            let (parent_key_path, parent_node_id) = nearest_resolved_parent(steps, i);
+            if let Some((failure_index, timed_out)) = failure {
+                if !timed_out && is_network_applet_item(rec) && steps[failure_index].missing {
+                    let mut rows = vec![back_row_to(
+                        rec,
+                        &item_id,
+                        &key_prefix,
+                        &parent_key_path,
+                        parent_node_id,
+                    )];
+                    rows.push(Row::Text("Submenu no longer listed".to_string()));
+                    rows.push(Row::Buttons(vec![Item {
+                        id: format!(
+                            "tray-{}-open-network-{}",
+                            rec.slot,
+                            encode_panel_path(&key_prefix)
+                        ),
+                        text: "Open Network".to_string(),
+                        left: Action::Panel("network".to_string()),
+                        ..Item::default()
+                    }]));
+                    panels.insert(
+                        pid,
+                        Panel {
+                            title: "Menu".to_string(),
+                            radio: None,
+                            rows,
+                        },
+                    );
+                    continue;
+                }
                 let title = panels
                     .get(&pid)
                     .map(|panel| panel.title.clone())
                     .or_else(|| step.label.clone())
                     .filter(|s| !s.trim().is_empty())
                     .unwrap_or_else(|| "Menu".to_string());
-                let mut rows = vec![back_row(rec, &item_id, &key_prefix, parent_node_id)];
+                let mut rows = vec![back_row_to(
+                    rec,
+                    &item_id,
+                    &key_prefix,
+                    &parent_key_path,
+                    parent_node_id,
+                )];
                 rows.push(Row::Text(
                     if timed_out {
                         "Submenu timed out"
@@ -2882,7 +3112,7 @@ fn build_menu_panels(rec: &ItemRecord, item_text: &str, panels: &mut BTreeMap<St
                     title,
                     radio: None,
                     rows: vec![
-                        back_row(rec, &item_id, &key_prefix, parent_node_id),
+                        back_row_to(rec, &item_id, &key_prefix, &parent_key_path, parent_node_id),
                         Row::Text("Loading menu\u{2026}".to_string()),
                     ],
                 },
@@ -6341,6 +6571,7 @@ mod tests {
             id: 3,
             label: Some("More".into()),
             resolved: true,
+            missing: false,
         }]);
         coord.items.insert(1, rec);
         coord.by_key.insert("key".into(), 1);
@@ -6366,7 +6597,8 @@ mod tests {
             .expect("over-budget reply should refresh root once");
         let mut root_advancing = root_tree.clone();
         root_advancing.revision = 3;
-        coord.on_menu_loaded(1, 0, seq_root2, false, 0, Ok(root_advancing));
+        root_advancing.root.children[0].id = 4;
+        coord.on_menu_loaded(1, 0, seq_root2, false, 0, Ok(root_advancing.clone()));
         {
             let rec = coord.items.get(&1).unwrap();
             assert!(
@@ -6375,18 +6607,24 @@ mod tests {
                 rec.menu_versions
             );
             assert!(
-                rec.failed_submenus.contains_key(&3),
-                "over-budget submenu was not marked terminal"
+                rec.failed_submenus.contains_key(&4),
+                "over-budget submenu was not marked terminal after renumbering"
             );
             assert!(
-                rec.terminal_submenus.contains_key(&3),
-                "over-budget submenu rejection was not terminal"
+                rec.terminal_submenus.contains_key(&4),
+                "over-budget submenu rejection was not preserved across renumbering"
             );
+            assert_eq!(
+                rec.recovery_attempts.get(&4),
+                Some(&1),
+                "recovery budget was not preserved across renumbering"
+            );
+            assert_eq!(rec.active_path.as_ref().unwrap()[0].id, 4);
         }
         // Even a later external root revision must not automatically retry a
         // terminal rejection for this open.
         coord.items.get_mut(&1).unwrap().menu_versions.insert(0, 77);
-        let mut root_later = root_tree.clone();
+        let mut root_later = root_advancing;
         root_later.revision = 4;
         coord.on_menu_loaded(1, 0, 77, false, 0, Ok(root_later));
         let rec = coord.items.get(&1).unwrap();
@@ -6395,7 +6633,7 @@ mod tests {
             "terminal submenu rejection was retried after revision change: {:?}",
             rec.menu_versions
         );
-        assert!(rec.failed_submenus.contains_key(&3));
+        assert!(rec.failed_submenus.contains_key(&4));
         let view = updates_rx.borrow().clone();
         assert!(view.panels.keys().any(|k| k.starts_with("tray-menu-1")));
     }
@@ -7176,6 +7414,7 @@ mod tests {
         omit_available: bool,
         ambiguous_available: bool,
         lazy_available: bool,
+        layout_delay_ms: u64,
         loaded: HashSet<i32>,
     }
 
@@ -7311,6 +7550,9 @@ mod tests {
                 .get_layout_parents
                 .push(parent_id);
             let state = self.state.lock().unwrap().clone();
+            if state.layout_delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(state.layout_delay_ms)).await;
+            }
             if parent_id == 0 {
                 return (
                     state.revision,
@@ -7772,10 +8014,36 @@ mod tests {
             state.unrelated_action_id = 9001;
             state.entries = vec![(9101, "Office".to_string()), (9102, "GuestNew".to_string())];
             state.lazy_available = true;
+            state.layout_delay_ms = 150;
         }
         let emitter = SignalEmitter::new(&fake, menu_path).unwrap();
+        let root_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 0)
+            .count();
         emitter
-            .emit(DBUSMENU, "LayoutUpdated", &(2u32, 0i32))
+            .emit(DBUSMENU, "LayoutUpdated", &(2u32, 8460i32))
+            .await
+            .unwrap();
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 0)
+                    .count()
+                    > root_layouts_before
+            },
+            "unknown-parent root refresh",
+        )
+        .await;
+        emitter
+            .emit(DBUSMENU, "LayoutUpdated", &(2u32, 8460i32))
             .await
             .unwrap();
         let view = harness
@@ -7789,6 +8057,18 @@ mod tests {
                 })
             })
             .await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .get_layout_parents
+                .iter()
+                .filter(|id| **id == 0)
+                .count(),
+            root_layouts_before + 1,
+            "identical unknown-parent signals restarted the in-flight root refresh"
+        );
         assert_eq!(view.panels[&active_panel].title, "Available networks");
         assert!(!view.panels[&active_panel].rows.iter().any(|row| {
             matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "HomeNet"))
@@ -7846,6 +8126,7 @@ mod tests {
             state.unrelated_action_id = 9101;
             state.entries = vec![(9201, "Lab".to_string()), (9202, "Campus".to_string())];
             state.lazy_available = true;
+            state.layout_delay_ms = 0;
         }
         emitter
             .emit(DBUSMENU, "LayoutUpdated", &(3u32, 0i32))
@@ -7896,6 +8177,7 @@ mod tests {
         let view = harness.updates_rx.borrow().clone();
         let campus_click =
             send_command_from(find_button(&view.panels[&active_panel].rows, "Campus"));
+        let saved_campus_click = campus_click.clone();
         {
             let mut state = menu_state.lock().unwrap();
             state.revision = 4;
@@ -7941,14 +8223,28 @@ mod tests {
         )
         .await;
 
-        // Brief partial rebuild: the submenu disappears, then reappears as an
-        // ambiguous pair before resolving to a unique renumbered submenu.
+        // Brief partial rebuild: the submenu disappears while unrelated
+        // visible actions reuse the old submenu and leaf ids, then it comes
+        // back ambiguous before resolving to a unique renumbered submenu.
+        let view = harness.updates_rx.borrow().clone();
+        let old_open_available =
+            match &find_button_contains(&view.panels[&networks_panel].rows, "Available networks")
+                .left
+            {
+                Action::Open(_, cmd) => cmd.clone(),
+                _ => panic!("Available networks must open a submenu panel"),
+            };
+        let old_active_back =
+            match &find_button_contains(&view.panels[&active_panel].rows, "Back").left {
+                Action::Open(_, cmd) => cmd.clone(),
+                _ => panic!("Back must open the parent panel"),
+            };
         {
             let mut state = menu_state.lock().unwrap();
             state.revision = 5;
             state.omit_available = true;
-            state.unrelated_id = 0;
-            state.unrelated_action_id = 0;
+            state.unrelated_id = 8461;
+            state.unrelated_action_id = 9202;
         }
         emitter
             .emit(DBUSMENU, "LayoutUpdated", &(5u32, 0i32))
@@ -7958,17 +8254,80 @@ mod tests {
             .wait_view(|v| {
                 v.panels.get(&active_panel).is_some_and(|panel| {
                     panel.rows.iter().any(
-                        |row| matches!(row, Row::Text(text) if text.contains("Menu unavailable")),
+                        |row| matches!(row, Row::Text(text) if text == "Submenu no longer listed"),
                     )
                 })
             })
             .await;
-        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        {
+            let missing_panel = &view.panels[&active_panel];
+            assert_eq!(missing_panel.title, "Menu");
+            assert!(
+                !missing_panel
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Text(text) if text.contains("Menu unavailable")))
+            );
+            assert!(
+                !missing_panel
+                    .rows
+                    .iter()
+                    .any(|row| matches!(row, Row::Text(text) if text.contains("Loading")))
+            );
+            let open_network = find_button(&missing_panel.rows, "Open Network");
+            assert!(matches!(&open_network.left, Action::Panel(panel) if panel == "network"));
+            assert_eq!(
+                missing_panel
+                    .rows
+                    .iter()
+                    .filter(|row| matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "Open Network")))
+                    .count(),
+                1
+            );
+            for stale in ["Lab", "Campus", "Reserved action"] {
+                assert!(!missing_panel.rows.iter().any(|row| {
+                    matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == stale))
+                }));
+            }
+            let special_back = find_button_contains(&missing_panel.rows, "Back");
+            match &special_back.left {
+                Action::Open(back_panel, cmd) => {
+                    assert_eq!(back_panel, &networks_panel);
+                    assert_eq!(cmd.verb, "menu-open");
+                    assert_eq!(cmd.value, 300);
+                }
+                _ => panic!("missing submenu Back must open the parent panel"),
+            }
+        }
+        let campus_events_before = calls
+            .lock()
+            .unwrap()
+            .events
+            .iter()
+            .filter(|(id, _)| *id == 9202)
+            .count();
+        harness.send(saved_campus_click).await;
+        harness.send(old_open_available).await;
+        harness.send(old_active_back).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert_eq!(
+            calls
+                .lock()
+                .unwrap()
+                .events
+                .iter()
+                .filter(|(id, _)| *id == 9202)
+                .count(),
+            campus_events_before,
+            "stale action retargeted an unrelated reused leaf id"
+        );
+        let view = harness.updates_rx.borrow().clone();
+        assert_eq!(view.panels[&active_panel].title, "Menu");
         assert!(
-            !view.panels[&active_panel]
+            view.panels[&active_panel]
                 .rows
                 .iter()
-                .any(|row| matches!(row, Row::Text(text) if text.contains("Loading")))
+                .any(|row| matches!(row, Row::Text(text) if text == "Submenu no longer listed"))
         );
 
         {
@@ -7977,6 +8336,8 @@ mod tests {
             state.omit_available = false;
             state.ambiguous_available = true;
             state.available_id = 8475;
+            state.unrelated_id = 0;
+            state.unrelated_action_id = 0;
             state.entries = vec![(9401, "ShouldNotAppear".to_string())];
         }
         let root_layouts_before = calls
@@ -8093,6 +8454,16 @@ mod tests {
 
         // Back keeps the stable parent key while its command targets the
         // current numeric parent id.
+        let reopen_available =
+            match &find_button_contains(&view.panels[&networks_panel].rows, "Available networks")
+                .left
+            {
+                Action::Open(panel, cmd) => {
+                    assert_eq!(panel, &active_panel);
+                    cmd.clone()
+                }
+                _ => panic!("Available networks must open a submenu panel"),
+            };
         let back = find_button_contains(&view.panels[&active_panel].rows, "Back");
         let back_cmd = match &back.left {
             Action::Open(panel, cmd) => {
@@ -8103,6 +8474,64 @@ mod tests {
             }
             _ => panic!("Back must open the parent panel"),
         };
+        menu_state.lock().unwrap().layout_delay_ms = 200;
+        let parent400_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 400)
+            .count();
+        harness.send(back_cmd.clone()).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 400)
+                    .count()
+                    > parent400_layouts_before
+            },
+            "delayed Back parent layout",
+        )
+        .await;
+        let parent8480_layouts_before = calls
+            .lock()
+            .unwrap()
+            .get_layout_parents
+            .iter()
+            .filter(|id| **id == 8480)
+            .count();
+        harness.send(reopen_available).await;
+        wait_until(
+            || {
+                calls
+                    .lock()
+                    .unwrap()
+                    .get_layout_parents
+                    .iter()
+                    .filter(|id| **id == 8480)
+                    .count()
+                    > parent8480_layouts_before
+            },
+            "rapid reopen layout",
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(320)).await;
+        let view = harness.updates_rx.borrow().clone();
+        assert!(
+            view.panels.contains_key(&active_panel),
+            "published logical key disappeared on rapid Back/reopen"
+        );
+        assert_eq!(view.panels[&active_panel].title, "Available networks");
+        assert!(view.panels[&active_panel].rows.iter().any(|row| {
+            matches!(row, Row::Buttons(items) if items.iter().any(|i| i.text == "FinalNet"))
+        }));
+        assert!(!view.panels.contains_key(&format!("{root_panel}-100_8480")));
+
+        menu_state.lock().unwrap().layout_delay_ms = 0;
         harness.send(back_cmd).await;
         let view = harness
             .wait_view(|v| {

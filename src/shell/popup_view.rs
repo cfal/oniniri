@@ -16,7 +16,7 @@ pub(super) struct PopupSurface {
     focus: FocusHandle,
     shell: WeakEntity<Shell>,
     seen_active: bool,
-    activation_subscription: Option<Subscription>,
+    subscriptions: Option<[Subscription; 2]>,
 }
 
 impl PopupSurface {
@@ -34,13 +34,13 @@ impl PopupSurface {
             focus: cx.focus_handle(),
             shell,
             seen_active: false,
-            activation_subscription: None,
+            subscriptions: None,
         }
     }
 
     pub(super) fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let shell = self.shell.clone();
-        let subscription = cx.observe_window_activation(window, move |surface, window, cx| {
+        let activation = cx.observe_window_activation(window, move |surface, window, cx| {
             let active = window.is_window_active();
             if active {
                 surface.seen_active = true;
@@ -50,7 +50,15 @@ impl PopupSurface {
                 let _ = shell.update(cx, |shell, cx| shell.on_popup_blur(window_id, cx));
             }
         });
-        self.activation_subscription = Some(subscription);
+        // Toggling a radio replaces its button when the service confirms the
+        // new action. Keep Escape and Tab working if the focused button went
+        // away, without stealing focus from a surviving input or another app.
+        let restore = cx.on_focus_lost(window, |_, window, cx| {
+            if let Some(parent) = window.focus_lost_restore_target(cx) {
+                window.focus(&parent, cx);
+            }
+        });
+        self.subscriptions = Some([activation, restore]);
         let popup_focus = self.popup.focus_handle(cx);
         window.focus(&popup_focus, cx);
         window.activate_window();

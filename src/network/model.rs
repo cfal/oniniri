@@ -1071,10 +1071,8 @@ pub fn network_panel(input: &RenderInput<'_>) -> Panel {
             rows,
         };
     }
-    for key in ["wifi", "mobile"] {
-        if let Some(notice) = input.notices.get(key) {
-            rows.push(Row::Text(notice.clone()));
-        }
+    if let Some(notice) = input.notices.get("wifi") {
+        rows.push(Row::Text(notice.clone()));
     }
     if let Some(pending) = input.pending_wifi {
         let personal = pending.personal.as_deref().unwrap_or("");
@@ -1098,6 +1096,9 @@ pub fn network_panel(input: &RenderInput<'_>) -> Panel {
             "Cancel joining this network",
             "window-close-symbolic",
         )]));
+    }
+    if let Some(notice) = input.notices.get("mobile") {
+        rows.push(Row::Text(notice.clone()));
     }
 
     rows.push(Row::Heading("Mobile data".to_string()));
@@ -1928,6 +1929,84 @@ mod tests {
                 .unwrap_or_else(|| panic!("missing heading {heading}"));
             assert!(password_index < index);
         }
+    }
+
+    #[test]
+    fn mobile_notice_does_not_shift_password_row_identity() {
+        let nm = NmState {
+            available: true,
+            wireless_enabled: Some(true),
+            wifi_networks: sample_networks(),
+            ..NmState::default()
+        };
+        let mm = MmState::default();
+        let bt = BtState::default();
+        let speed = SpeedRates::default();
+        let pending = PendingWifi {
+            ap_path: "/org/freedesktop/NetworkManager/AccessPoint/1".into(),
+            ssid: "Home".into(),
+            ssid_bytes: b"Home".to_vec(),
+            secure: true,
+            personal: Some("wpa-psk".into()),
+        };
+        let without_mobile = network_panel(&RenderInput {
+            nm: &nm,
+            mm: &mm,
+            bt: &bt,
+            speed: &speed,
+            pending_wifi: Some(&pending),
+            notices: &EMPTY_NOTICES,
+            nm_owner: Some(":1.10"),
+            bt_owner: Some(":1.12"),
+        });
+        let notices = BTreeMap::from([("mobile", "Mobile error".to_string())]);
+        let with_mobile = network_panel(&RenderInput {
+            nm: &nm,
+            mm: &mm,
+            bt: &bt,
+            speed: &speed,
+            pending_wifi: Some(&pending),
+            notices: &notices,
+            nm_owner: Some(":1.10"),
+            bt_owner: Some(":1.12"),
+        });
+        let password_index = |panel: &Panel| {
+            panel
+                .rows
+                .iter()
+                .position(|row| matches!(row, Row::Password { .. }))
+                .expect("password row")
+        };
+        let without_index = password_index(&without_mobile);
+        let with_index = password_index(&with_mobile);
+        assert_eq!(without_index, with_index);
+        assert!(without_mobile.rows[without_index] == with_mobile.rows[with_index]);
+        let cancel_index = with_mobile
+            .rows
+            .iter()
+            .position(|row| {
+                matches!(row, Row::Buttons(items) if items.iter().any(|item| item.id == "wifi-password-cancel"))
+            })
+            .expect("cancel row");
+        let mobile_notice_index = with_mobile
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Text(text) if text == "Mobile error"))
+            .expect("mobile notice row");
+        let mobile_heading_index = with_mobile
+            .rows
+            .iter()
+            .position(|row| matches!(row, Row::Heading(text) if text == "Mobile data"))
+            .expect("mobile heading");
+        assert!(with_index < cancel_index);
+        assert!(cancel_index < mobile_notice_index);
+        assert!(mobile_notice_index < mobile_heading_index);
+        assert!(
+            !without_mobile
+                .rows
+                .iter()
+                .any(|row| matches!(row, Row::Text(text) if text == "Mobile error"))
+        );
     }
 
     #[test]
@@ -3044,10 +3123,10 @@ mod tests {
             }
             _ => panic!("expected password row"),
         }
-        assert!(wifi_notice < mobile_notice);
-        assert!(mobile_notice < password);
+        assert!(wifi_notice < password);
         assert!(password < cancel);
-        assert!(cancel < mobile_heading);
+        assert!(cancel < mobile_notice);
+        assert!(mobile_notice < mobile_heading);
         assert!(mobile_heading < wifi_heading);
         assert!(wifi_heading < vpn_heading);
         // Mobile details and SIM profiles stay together above Wi-Fi APs.

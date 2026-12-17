@@ -207,20 +207,41 @@ tracks = [y for y, row in enumerate(rows) if sum(row.count(c) for c in colors) >
 if len(tracks) < 3:
     sys.exit(1)
 background = bytes.fromhex("191f29")
-print(max(y for y, row in enumerate(rows) if row.count(background) > 50))
-' "$(grep -c '^cpu[0-9]' /proc/stat)"
+bottom = max(y for y, row in enumerate(rows) if row.count(background) > 50)
+if sys.argv[2]:
+    # The right-aligned percentage above the first track is much narrower
+    # than "Loading…", even for 100%. Do not compare two loading frames.
+    y = tracks[0]
+    left = next(x for x in range(410) if rows[y][3*x:3*x+3] in colors)
+    ink = [x for x in range(left+70, left+150)
+           if any(r[3*x] > 142 for r in rows[y-24:y-7])]
+    if not ink or max(ink)-min(ink) > 44 or bottom != int(sys.argv[2]):
+        sys.exit(1)
+print(bottom)
+' "$(grep -c '^cpu[0-9]' /proc/stat)" "${1:-}"
 }
+panel_title() { grim -s 1 -g '1428,54 135x24' -t ppm - | cksum; }
 for page in main network wifi mobile bluetooth audio power brightness; do
     "$app" ctl panel "$page"
     echo "Testing $page"
     wait_for popup_content
-    if [[ $page == power ]]; then
+    if [[ $page == main ]]; then
+        # The clicked Network tile disappears when the surface switches
+        # pages. Escape below must still work without another pointer press.
+        title=$(panel_title)
+        wlrctl pointer move -4000 -4000
+        wlrctl pointer move 1500 120
+        sleep .1
+        wlrctl pointer click
+        sleep .4
+        wait_for popup_content
+        [[ $(panel_title) != "$title" ]]
+    elif [[ $page == power ]]; then
         # The first full frame must already reserve room for all the cores.
         initial=$(power_meters)
-        sleep 1.4
-        measured=$(power_meters)
-        echo "Power panel bottom before and after sampling: $initial, $measured"
-        [[ $initial == "$measured" ]]
+        sleep 1
+        wait_for power_meters "$initial" >/dev/null
+        echo "Power kept its height when CPU percentages appeared"
     fi
     wtype -k Escape
     wait_for layers 'all(.[]; .namespace!="oniniri-popup")'
