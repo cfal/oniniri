@@ -27,7 +27,10 @@ async fn run_with_source(mut ctx: Context, source: SocketSource) {
         settings.borrow().clone()
     };
 
-    let mut state = NiriState::default();
+    let mut state = NiriState {
+        bar_height: current_settings.config.bar.height,
+        ..Default::default()
+    };
     let (event_tx, mut event_rx) = mpsc::channel::<StreamMsg>(EVENT_QUEUE);
     let event_source = source.clone();
     let event_task = tokio::spawn(event_stream_loop(move || event_source.path(), event_tx));
@@ -133,6 +136,7 @@ async fn run_with_source(mut ctx: Context, source: SocketSource) {
                             let _ = settings.borrow_and_update();
                             settings.borrow().clone()
                         };
+                        state.bar_height = current_settings.config.bar.height;
                         let hidden = current_settings.config.hidden_apps.clone();
                         ctx.publish(view::build_view_for_panel(
                             &state,

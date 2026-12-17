@@ -13,7 +13,8 @@ pub const POWER_ICON_PX: f32 = 13.0;
 pub const MODULE_PADDING_X: f32 = 7.0;
 pub const INDICATOR_DOT_PX: f32 = 7.0;
 pub const INDICATOR_GAP_PX: f32 = 6.0;
-/// Gap between numeric text and an inline power/brightness icon.
+/// Gap between numeric text and an inline icon for sound, network,
+/// brightness and power.
 pub const INLINE_ICON_GAP_PX: f32 = 4.0;
 pub const SPEED_FONT_PX: f32 = 10.0;
 pub const SPEED_LINE_HEIGHT_PX: f32 = 12.0;

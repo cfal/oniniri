@@ -1,6 +1,6 @@
 //! Pure mapping from UI actions to shell effects.
 
-use crate::model::{Action, Command};
+use crate::model::{Action, Command, Service};
 use crate::shell::controller::TriggerKind;
 use crate::shell::layout;
 
@@ -26,7 +26,9 @@ pub fn route_action(action: Action, window_menu_open: bool) -> Route {
         Action::Close => Route::ClosePopup,
         Action::Inhibit => Route::ToggleIdle,
         Action::Send(command) => Route::Send {
-            close_window_menu_first: window_menu_open,
+            close_window_menu_first: window_menu_open
+                && !(command.service == Service::Desktop
+                    && matches!(command.verb.as_str(), "width-step" | "height-step")),
             command,
         },
         Action::Panel(key) => Route::Trigger {
@@ -68,6 +70,23 @@ mod tests {
             route_action(Action::Inhibit, false),
             Route::ToggleIdle
         ));
+    }
+
+    #[test]
+    fn only_desktop_size_steps_keep_the_window_menu_open() {
+        for verb in ["width-step", "height-step"] {
+            for service in [Service::Desktop, Service::System] {
+                let action = Action::Send(Command::new(service, verb, "42"));
+                let Route::Send {
+                    close_window_menu_first,
+                    ..
+                } = route_action(action, true)
+                else {
+                    panic!("expected a resize command")
+                };
+                assert_eq!(close_window_menu_first, service != Service::Desktop);
+            }
+        }
     }
 
     #[test]

@@ -627,24 +627,16 @@ fn build_workspaces_panel(state: &NiriState, hidden: &[String], shared: &ViewSha
     } else {
         "The previous layout no longer matches"
     };
-    rows.push(Row::Buttons(vec![
-        cmd_button(
-            "undo",
-            state
-                .undo
-                .as_ref()
-                .map(|record| record.kind.label())
-                .unwrap_or("Undo"),
-            undo_command,
-            undo_tooltip,
-        ),
-        cmd_button(
-            "scratchpad",
-            "Scratchpad",
-            Some(cmd(state, "scratchpad", "")),
-            "Toggle the F1 Ghostty scratchpad",
-        ),
-    ]));
+    rows.push(Row::Buttons(vec![cmd_button(
+        "undo",
+        state
+            .undo
+            .as_ref()
+            .map(|record| record.kind.label())
+            .unwrap_or("Undo"),
+        undo_command,
+        undo_tooltip,
+    )]));
 
     Panel {
         title: "Workspaces".to_string(),
@@ -911,6 +903,21 @@ fn build_window_panel(state: &NiriState, window_id: u64, shared: &ViewShared) ->
         ),
     ]));
 
+    if let Some([width, height]) = state.tile_percentages(window) {
+        for (label, verb, value) in [
+            ("Width", "width-step", width),
+            ("Height", "height-step", height),
+        ] {
+            rows.push(Row::Slider {
+                label: label.into(),
+                value,
+                min: 5,
+                max: 100,
+                command: cmd(state, verb, &id_text),
+            });
+        }
+    }
+
     let cycle_disabled = if window.is_floating {
         Some("Width cycling is unavailable for floating windows")
     } else {
@@ -1133,46 +1140,6 @@ fn build_window_panel(state: &NiriState, window_id: u64, shared: &ViewShared) ->
             "Set the dynamic cast target to this window",
         ),
     ]));
-    let mut global_buttons = vec![
-        cmd_button(
-            format!("window-{window_id}-screenshot-ui"),
-            "Screenshot UI",
-            Some(cmd(state, "screenshot-ui", "")),
-            "Open Niri's interactive screenshot UI",
-        ),
-        cmd_button(
-            format!("window-{window_id}-screenshot-screen"),
-            "Screenshot screen",
-            Some(cmd(state, "screenshot-screen", "")),
-            "Screenshot the focused screen",
-        ),
-        cmd_button(
-            format!("window-{window_id}-overview"),
-            if state.overview_open {
-                "Close overview"
-            } else {
-                "Overview"
-            },
-            Some(cmd(state, "overview", "")),
-            "Toggle the Niri overview",
-        ),
-        cmd_button(
-            format!("window-{window_id}-scratchpad"),
-            "Scratchpad",
-            Some(cmd(state, "scratchpad", "")),
-            "Toggle the F1 Ghostty scratchpad",
-        ),
-    ];
-    if state.config_failed {
-        global_buttons.push(cmd_button(
-            format!("window-{window_id}-reload-config"),
-            "Reload Niri config",
-            Some(cmd(state, "reload-config", "")),
-            "Ask Niri to reload its config file",
-        ));
-    }
-    rows.push(Row::Buttons(global_buttons));
-
     let sessions = shared
         .cast_sessions
         .get(&window_id)
@@ -1199,22 +1166,18 @@ fn build_window_panel(state: &NiriState, window_id: u64, shared: &ViewShared) ->
         rows.push(Row::Buttons(stop_buttons));
     }
 
-    rows.push(Row::Separator);
-    let undo_valid = shared.undo_valid;
-    rows.push(Row::Buttons(vec![cmd_button(
-        format!("window-{window_id}-undo"),
-        state
-            .undo
-            .as_ref()
-            .map(|record| record.kind.label())
-            .unwrap_or("Undo"),
-        undo_valid.then(|| cmd(state, "undo", "")),
-        if undo_valid {
-            "Restore the previous column order, widths and focus"
-        } else {
-            "The previous layout no longer matches"
-        },
-    )]));
+    if shared.undo_valid
+        && let Some(record) = state.undo.as_ref()
+        && record.affected_ids.contains(&window_id)
+    {
+        rows.push(Row::Separator);
+        rows.push(Row::Buttons(vec![cmd_button(
+            format!("window-{window_id}-undo"),
+            record.kind.label(),
+            Some(cmd(state, "undo", &id_text)),
+            "Restore the previous column order, widths and focus",
+        )]));
+    }
 
     Some(Panel {
         title: format!("Window {window_id}"),
@@ -1978,8 +1941,61 @@ mod tests {
     }
 
     #[test]
+    fn window_menu_sizes_use_the_tiles_own_output_and_track_layout_changes() {
+        let mut state = ready_state();
+        state.epoch = 12;
+        state.bar_height = 30;
+        state.windows.get_mut(&2).unwrap().layout.tile_size = (900.0, 1050.0);
+        let controls = |state: &NiriState, id: u64| {
+            let key = format!("window-{id}");
+            let panel = build_view_for_panel(state, &[], Some(&key));
+            panel.panels[&key]
+                .rows
+                .iter()
+                .filter_map(|row| {
+                    let Row::Slider {
+                        label,
+                        value,
+                        min,
+                        max,
+                        command,
+                    } = row
+                    else {
+                        return None;
+                    };
+                    assert_eq!((*min, *max), (5, 100));
+                    assert!(command.service == Service::Desktop);
+                    assert_eq!(command.epoch, 12);
+                    assert_eq!(command.target, id.to_string());
+                    assert_eq!(command.value, 0);
+                    Some((label.clone(), command.verb.clone(), *value))
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            controls(&state, 2),
+            [
+                ("Width".into(), "width-step".into(), 50),
+                ("Height".into(), "height-step".into(), 100)
+            ]
+        );
+        let mut layout = state.windows[&2].layout.clone();
+        layout.tile_size = (810.0, 525.0);
+        state.apply_event(niri_ipc::Event::WindowLayoutsChanged {
+            changes: vec![(2, layout)],
+        });
+        assert_eq!(controls(&state, 2)[0].2, 45);
+        assert_eq!(controls(&state, 2)[1].2, 50);
+        assert!(controls(&state, 5).is_empty());
+        state.outputs.remove("eDP-1");
+        assert_eq!(state.tile_percentages(&state.windows[&2]), None);
+    }
+
+    #[test]
     fn window_menu_has_all_actions_and_disables_unsupported_items() {
-        let state = ready_state();
+        let mut state = ready_state();
+        state.config_failed = true;
+        state.overview_open = true;
         let view = build_view_for_panel(&state, &[], Some("window-2"));
         let panel = &view.panels["window-2"];
         let buttons: Vec<&Item> = panel
@@ -2006,6 +2022,19 @@ mod tests {
                 _ => false,
             })
         };
+        for global in [
+            "scratchpad",
+            "overview",
+            "screenshot-ui",
+            "screenshot-screen",
+            "reload-config",
+            "undo",
+        ] {
+            assert!(
+                !find_action(global, ""),
+                "unexpected global action {global}"
+            );
+        }
         for verb in [
             "focus",
             "close",
@@ -2156,6 +2185,7 @@ mod tests {
             .flatten()
             .collect();
         assert!(texts.iter().any(|text| text.contains("overview")));
+        assert!(!texts.iter().any(|text| text == "Scratchpad"));
         assert!(texts.iter().any(|text| text.contains("Screenshot")));
     }
 

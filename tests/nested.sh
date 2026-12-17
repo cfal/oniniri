@@ -93,7 +93,7 @@ no_watcher() {
     [[ "$owners" != *org.kde.StatusNotifierWatcher* ]]
 }
 open_window() {
-    alacritty --class "$1" --title "$1" -e sleep 85 >"$1.log" 2>&1 &
+    alacritty --class "$1" --title "$1" -o "colors.primary.background='${2:-#000000}'" -e sleep 85 >"$1.log" 2>&1 &
     wait_for windows "any(.[]; .app_id==\"$1\" and .is_focused)"
 }
 # F1 can name the only empty workspace at login. Normal windows opened
@@ -160,10 +160,11 @@ leave_bar
 niri msg action set-column-width 50%
 wait_for windows 'any(.[]; .app_id=="Editor" and (.layout.tile_size[0]-900|fabs)<3)'
 echo 'Clock tooltip stayed dismissed after pointer exit and the window received the click'
-open_window Files
-open_window Browser
+open_window Files '#127032'
+open_window Browser '#123370'
 ids=$(niri msg -j windows | jq 'map({key:.app_id,value:.id})|from_entries')
 editor=$(jq .Editor <<<"$ids")
+files=$(jq .Files <<<"$ids")
 browser=$(jq .Browser <<<"$ids")
 niri msg action focus-window --id "$editor"
 sleep .2
@@ -393,6 +394,45 @@ wait_for compact_icon_visible
 printf '[bar]\nright = []\n' >config/oniniri/config.toml
 wait_for windows "any(.[]; .id==$editor and .layout.tile_size[1]==($before - 30))"
 echo 'Compact task icon painted above the focus edge'
+# Niri can restore the pre-F2 view even when IPC reports the right
+# column order and sizes. Check the actual clients across both halves.
+visible_pair() {
+    grim -s 1 -g '0,600 1800x2' -t ppm - | python3 -c '
+import sys
+s = sys.stdin.buffer
+assert s.readline().strip() == b"P6"
+assert s.readline().split() == [b"1800", b"2"] and s.readline().strip() == b"255"
+row = s.read(1800 * 3)
+def client(x):
+    r, g, b = row[3*x:3*x+3]
+    if g > max(r, b) + 35: return "Files"
+    if b > max(r, g) + 35: return "Browser"
+    return "Editor" if max(r, g, b) < 60 else "unknown"
+sys.exit(0 if all(client(x) == sys.argv[1 + x//900] for x in range(50,1800,100)) else 1)
+' "$1" "$2"
+}
+niri msg action set-window-width --id "$editor" 50%
+niri msg action set-window-width --id "$files" 50%
+niri msg action set-window-width --id "$browser" 100%
+wait_for visible_pair Editor Files
+niri msg action focus-window --id "$files"
+wait_for visible_pair Editor Files
+niri msg action maximize-window-to-edges --id "$files"
+wait_for visible_pair Files Files
+wlrctl pointer move -4000 -4000
+wlrctl pointer move 1788 14
+sleep .2
+wlrctl pointer click
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | map(.app_id)==["Editor","Files","Browser"] and .[1].is_focused and all(.[]; (.layout.tile_size[0]-900|fabs)<3)'
+wait_for visible_pair Files Browser
+"$app" ctl undo
+wait_for windows 'sort_by(.layout.pos_in_scrolling_layout) | .[1].is_focused and all(.[1:3][]; (.layout.tile_size[0]-1800|fabs)<3)'
+niri msg action focus-window --id "$editor"
+niri msg action set-window-width --id "$editor" 40%
+niri msg action set-window-width --id "$files" 50%
+niri msg action set-window-width --id "$browser" 60%
+wait_for windows "$original"
+echo 'Splitting after F2 revealed the selected pair instead of the previous left neighbor'
 wlrctl pointer move -4000 -4000
 wlrctl pointer move 1788 14
 sleep .38

@@ -669,6 +669,7 @@ impl LayoutModel {
                     SizeChange::SetFixed(width) => {
                         f64::from(width) / self.workspace_width(self.windows[&id].workspace)
                     }
+                    SizeChange::AdjustProportion(delta) => self.widths[&id] + delta / 100.0,
                     _ => panic!("unexpected relative width"),
                 };
                 if self.delay_width_apply_reads == 0 {
@@ -1296,6 +1297,64 @@ async fn cycle_width_steps_and_restores_focus_for_non_focused_target() {
 }
 
 #[tokio::test]
+async fn menu_size_steps_target_the_column_or_row_without_focusing() {
+    let mut model = LayoutModel::new();
+    model.set_columns(10, vec![vec![1], vec![2, 3]]);
+    model.set_focus(Some(1));
+    model.set_width(2, 0.5);
+    model.add_named_window(7, "Float");
+    model.windows.get_mut(&7).unwrap().floating = true;
+    let (_dir, path, shared, server) = start_layout_mock(model).await;
+    let mut state = state_for(&shared.lock().unwrap());
+    state.bar_height = 80;
+    state.epoch = 4;
+    for (verb, target, value, epoch) in [
+        ("width-step", "2", -5, 4),
+        ("height-step", "3", -5, 4),
+        ("width-step", "2", -10, 4),
+        ("width-step", "1", 5, 4),
+        ("height-step", "7", -5, 4),
+        ("width-step", "2", -5, 3),
+        ("height-step", "91", -5, 4),
+    ] {
+        let mut command = desktop_cmd(verb, target);
+        command.epoch = epoch;
+        command.value = value;
+        exec::handle_command(&path, &mut state, command).await;
+    }
+    {
+        let model = shared.lock().unwrap();
+        assert_eq!(model.focused, Some(1));
+        assert_eq!(model.widths[&2], 0.45);
+        assert_eq!(model.widths[&3], 0.45);
+        assert!(matches!(
+            model.actions.as_slice(),
+            [
+                Action::SetWindowWidth {
+                    id: Some(2),
+                    change: SizeChange::AdjustProportion(-5.0)
+                },
+                Action::SetWindowHeight {
+                    id: Some(3),
+                    change: SizeChange::AdjustProportion(-5.0)
+                }
+            ]
+        ));
+    }
+    // Use fresh geometry for each step, including non-multiples of five.
+    for (initial, delta, expected) in [(0.08, -5, 0.05), (0.97, 5, 1.0)] {
+        shared.lock().unwrap().set_width(2, initial);
+        let mut command = desktop_cmd("width-step", "2");
+        command.value = delta;
+        exec::handle_command(&path, &mut state, command.clone()).await;
+        exec::handle_command(&path, &mut state, command).await;
+        assert_eq!(shared.lock().unwrap().widths[&2], expected);
+    }
+    assert_eq!(shared.lock().unwrap().actions.len(), 4);
+    server.abort();
+}
+
+#[tokio::test]
 async fn floating_window_cycle_is_disabled() {
     let mut model = LayoutModel::new();
     model.set_columns(10, vec![vec![1], vec![2]]);
@@ -1683,6 +1742,73 @@ async fn power_rate_buttons_target_exact_fractional_modes_and_reject_stale_or_mi
         requests_before
     );
     server.abort();
+}
+
+#[tokio::test]
+async fn full_width_split_pins_the_viewport_and_scopes_undo_to_the_pair() {
+    use crate::model::{Action as UiAction, Row};
+    for conflict in [false, true] {
+        let mut model = LayoutModel::new();
+        model.set_columns(10, vec![vec![1], vec![2], vec![3]]);
+        model.set_focus(Some(2));
+        model.steal_focus_on_set_width = conflict.then_some(1);
+        let (_dir, path, shared, server) = start_layout_mock(model).await;
+        let mut state = state_for(&shared.lock().unwrap());
+        let mut command = desktop_cmd("split-right", "3");
+        command.input = "2".into();
+        exec::handle_command(&path, &mut state, command).await;
+        {
+            let model = shared.lock().unwrap();
+            assert!(matches!(
+                model.actions.first(),
+                Some(Action::SetWindowWidth {
+                    id: Some(2),
+                    change: SizeChange::SetFixed(1000)
+                })
+            ));
+            if conflict {
+                assert_eq!(model.focused, Some(1));
+                assert_eq!(model.actions.len(), 1);
+                assert!(state.undo.is_none());
+                server.abort();
+                continue;
+            }
+            assert_eq!(model.focused, Some(2));
+            assert!(matches!(
+                &model.actions[1..],
+                [
+                    Action::SetWindowWidth {
+                        id: Some(2),
+                        change: SizeChange::SetFixed(500)
+                    },
+                    Action::SetWindowWidth {
+                        id: Some(3),
+                        change: SizeChange::SetFixed(500)
+                    },
+                ]
+            ));
+        }
+        for id in ["1", "2", "3"] {
+            let key = format!("window-{id}");
+            let v = view::build_view_for_panel(&state, &[], Some(&key));
+            let undo = v.panels[&key].rows.iter().find_map(|row| {
+                let Row::Buttons(items) = row else {
+                    return None;
+                };
+                items.iter().find_map(|item| match &item.left {
+                    UiAction::Send(c) if c.verb == "undo" => Some(c.target.as_str()),
+                    _ => None,
+                })
+            });
+            assert_eq!(undo, (id != "1").then_some(id));
+        }
+        exec::handle_command(&path, &mut state, desktop_cmd("undo", "1")).await;
+        assert!(state.undo_valid());
+        exec::handle_command(&path, &mut state, desktop_cmd("undo", "2")).await;
+        let model = shared.lock().unwrap();
+        assert_eq!((model.widths[&2], model.widths[&3]), (1.0, 1.0));
+        server.abort();
+    }
 }
 
 #[tokio::test]

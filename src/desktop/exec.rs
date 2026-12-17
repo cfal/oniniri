@@ -530,6 +530,18 @@ async fn handle_command_with_client(client: &Client, state: &mut NiriState, comm
             }
         }
         "cycle" => cycle_width(client, state, &target).await,
+        "width-step" | "height-step" => {
+            if let Some(id) = parse_id(&target) {
+                step_size(
+                    client,
+                    state,
+                    id,
+                    command.verb == "height-step",
+                    command.value,
+                )
+                .await;
+            }
+        }
         "float" => {
             if let Some(id) = parse_id(&target)
                 && window_available(client, id).await
@@ -562,7 +574,20 @@ async fn handle_command_with_client(client: &Client, state: &mut NiriState, comm
         }
         "split-next" => split_neighbor(client, state, plan::SplitDirection::Next).await,
         "split-previous" => split_neighbor(client, state, plan::SplitDirection::Previous).await,
-        "undo" => perform_undo(client, state).await,
+        "undo" => {
+            // Window menu requests are scoped to the window that offered
+            // Undo. Workspace and ctl requests have no such target.
+            if target.is_empty()
+                || parse_id(&target).is_some_and(|id| {
+                    state
+                        .undo
+                        .as_ref()
+                        .is_some_and(|undo| undo.affected_ids.contains(&id))
+                })
+            {
+                perform_undo(client, state).await;
+            }
+        }
         "scratchpad" => toggle_scratchpad(client).await,
         "overview" => {
             let _ = client.action(Action::ToggleOverview {}).await;
@@ -695,6 +720,36 @@ async fn handle_command_with_client(client: &Client, state: &mut NiriState, comm
         }
         _ => {}
     }
+}
+
+async fn step_size(client: &Client, state: &NiriState, id: u64, height: bool, delta: i32) {
+    if !matches!(delta, -5 | 5) {
+        return;
+    }
+    let Ok(windows) = fresh_windows(client).await else {
+        return;
+    };
+    let Some(size) = windows.get(&id).and_then(|w| state.tile_percentages(w)) else {
+        return;
+    };
+    let current = size[usize::from(height)];
+    if (delta < 0 && current <= 5) || (delta > 0 && current >= 100) {
+        return;
+    }
+    // Let Niri accumulate repeated clicks against pending changes. Only
+    // specify an absolute size at the endpoints to avoid overshooting.
+    let change = match current + delta {
+        ..=5 => SizeChange::SetProportion(5.0),
+        100.. => SizeChange::SetProportion(100.0),
+        _ => SizeChange::AdjustProportion(f64::from(delta)),
+    };
+    let id = Some(id);
+    let action = if height {
+        Action::SetWindowHeight { id, change }
+    } else {
+        Action::SetWindowWidth { id, change }
+    };
+    let _ = act(client, action).await;
 }
 
 async fn cycle_width(client: &Client, state: &mut NiriState, target: &str) {
@@ -1205,7 +1260,18 @@ async fn execute_split(
         .await;
         return;
     }
-    for (index, id) in ids.into_iter().enumerate() {
+    // Leaving maximize-to-edges (F2) can restore the pre-maximize scroll
+    // position. If the anchor used to be on the right, shrinking it directly
+    // reveals its left neighbor and leaves the requested partner offscreen.
+    // First turn the existing full width into a regular column at that same
+    // width. This keeps the viewport on the anchor without focusing its partner.
+    let clear_saved_view = kind == SplitKind::Right
+        && focused_col > 1
+        && plan::output_width_for_window(&focused, &state.workspaces, &state.outputs)
+            .is_some_and(|width| (focused.layout.tile_size.0 - width).abs() < 1.0);
+    let prepare = clear_saved_view.then_some((0, baselines[0]));
+    for (index, target) in prepare.into_iter().chain(targets.into_iter().enumerate()) {
+        let id = ids[index];
         latest = match fresh_windows(client).await {
             Ok(windows) => windows,
             Err(_) => return,
@@ -1243,7 +1309,7 @@ async fn execute_split(
             }
             return;
         }
-        let change = targets[index].change();
+        let change = target.change();
         if client
             .action(Action::SetWindowWidth {
                 id: Some(id),

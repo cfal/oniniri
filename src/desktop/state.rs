@@ -42,6 +42,7 @@ pub struct UndoRecord {
 
 #[derive(Default)]
 pub struct NiriState {
+    pub bar_height: u32,
     pub workspaces: Workspaces,
     pub windows: Windows,
     pub casts: BTreeMap<u64, Cast>,
@@ -62,6 +63,27 @@ pub struct NiriState {
 }
 
 impl NiriState {
+    /// Tile dimensions are logical pixels. Exclude the space reserved by our
+    /// bar so an ordinary full-height column reads 100% at any output scale.
+    pub fn tile_percentages(&self, window: &niri_ipc::Window) -> Option<[i32; 2]> {
+        plan::tiled_pos(window)?;
+        let output = self
+            .workspaces
+            .get(&window.workspace_id?)?
+            .output
+            .as_ref()?;
+        let logical = self.outputs.get(output)?.logical?;
+        let height = logical.height.checked_sub(self.bar_height)?;
+        let (w, h) = window.layout.tile_size;
+        if logical.width == 0 || height == 0 || !(w > 0.0 && h > 0.0) {
+            return None;
+        }
+        Some([
+            (100.0 * w / f64::from(logical.width)).round() as i32,
+            (100.0 * h / f64::from(height)).round() as i32,
+        ])
+    }
+
     pub fn ready(&self) -> bool {
         self.got_workspaces && self.got_windows
     }

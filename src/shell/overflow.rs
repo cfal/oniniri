@@ -60,10 +60,11 @@ pub fn indicator_extra_width(item: &Item) -> f32 {
     }
 }
 
-/// Gap between numeric text and an inline power/brightness icon. Other
-/// modules keep their existing tight text/icon layout.
+/// Gap between numeric text and an inline icon for sound, network, brightness
+/// and power. It applies only when both text and icon are shown; tray items
+/// with icons are icon-only and other modules keep their tight layout.
 pub fn inline_icon_gap(module: &str, item: &Item) -> f32 {
-    if matches!(module, "power" | "brightness")
+    if matches!(module, "sound" | "network" | "brightness" | "power")
         && item.icon.is_some()
         && bar_item_shows_text(module, item)
     {
@@ -447,8 +448,11 @@ mod tests {
         let names: Vec<&str> = entries.iter().map(|e| e.module.as_str()).collect();
         // Retired idle module never gets a bar entry or width.
         assert_eq!(names, vec!["sound", "tray", "speed", "power"]);
-        // Sound: 2 chars text + 16px icon + 14px padding.
-        assert_eq!(entries[0].width, 2.0 * 7.0 + 16.0 + 14.0);
+        // Sound: 2 chars text + 4px inline icon gap + 16px icon + 14px padding.
+        assert_eq!(
+            entries[0].width,
+            2.0 * 7.0 + INLINE_ICON_GAP_PX + 16.0 + 14.0
+        );
         // Tray: two text items.
         assert_eq!(entries[1].width, 2.0 * (7.0 + 14.0));
         // Speed uses a fixed module width and never measures its changing text.
@@ -462,10 +466,10 @@ mod tests {
     }
 
     #[test]
-    fn inline_icon_gap_applies_only_after_power_and_brightness_numeric_text() {
+    fn inline_icon_gap_applies_to_all_four_modules_only_with_text_and_icon() {
         let icon = Some(crate::model::Icon::Name("profile-balanced-symbolic".into()));
         let mut measure = |text: &str, _font: f32| text.chars().count() as f32 * 7.0;
-        for module in ["power", "brightness"] {
+        for module in ["sound", "network", "brightness", "power"] {
             let item = Item {
                 id: module.into(),
                 text: "80%".into(),
@@ -490,18 +494,40 @@ mod tests {
                     + INDICATOR_GAP_PX
                     + INDICATOR_DOT_PX
             );
+
+            let text_only = Item {
+                id: module.into(),
+                text: "80%".into(),
+                ..Default::default()
+            };
+            assert_eq!(inline_icon_gap(module, &text_only), 0.0);
+            assert_eq!(
+                item_width(module, &text_only, BAR_FONT_PX, &mut measure),
+                3.0 * 7.0 + 14.0
+            );
+
+            let icon_only = Item {
+                id: module.into(),
+                icon: icon.clone(),
+                ..Default::default()
+            };
+            assert_eq!(inline_icon_gap(module, &icon_only), 0.0);
+            assert_eq!(
+                item_width(module, &icon_only, BAR_FONT_PX, &mut measure),
+                icon_width + 14.0
+            );
         }
 
-        let network = Item {
-            id: "network".into(),
+        let other = Item {
+            id: "clock".into(),
             text: "80%".into(),
-            icon,
+            icon: icon.clone(),
             ..Default::default()
         };
-        assert_eq!(inline_icon_gap("network", &network), 0.0);
+        assert_eq!(inline_icon_gap("clock", &other), 0.0);
         assert_eq!(
-            item_width("network", &network, BAR_FONT_PX, &mut measure),
-            3.0 * 7.0 + crate::shell::layout::ICON_PX + 14.0
+            item_width("clock", &other, BAR_FONT_PX, &mut measure),
+            3.0 * 7.0 + module_icon_width("clock") + 14.0
         );
     }
 
@@ -611,8 +637,8 @@ mod tests {
         let bt_width = item_width("bluetooth", &bluetooth, BAR_FONT_PX, &mut measure);
         let net_width = item_width("network", &network, BAR_FONT_PX, &mut measure);
         assert_eq!(bt_width, 7.0 + 13.0 + 14.0);
-        assert_eq!(net_width, 7.0 + 16.0 + 14.0);
-        assert_eq!(bt_width, net_width - 3.0);
+        assert_eq!(net_width, 7.0 + INLINE_ICON_GAP_PX + 16.0 + 14.0);
+        assert_eq!(bt_width, net_width - 3.0 - INLINE_ICON_GAP_PX);
     }
 
     #[test]
@@ -807,9 +833,12 @@ mod tests {
         let sound_width = item_width("sound", &sound_with_icon, BAR_FONT_PX, &mut measure_sound);
         assert_eq!(
             sound_width,
-            2.0 * 7.0 + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
+            2.0 * 7.0 + INLINE_ICON_GAP_PX + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
         );
         assert!(measured_sound.iter().any(|text| text == "50"));
+        // Tray icon-only items never get the inline text/icon gap.
+        assert_eq!(inline_icon_gap("tray", &tray_with_icon), 0.0);
+        assert_eq!(inline_icon_gap("tray", &tray_without_icon), 0.0);
 
         // The right-side plan uses the same icon-only tray width.
         let mut snapshot = Snapshot::default();
@@ -839,7 +868,7 @@ mod tests {
         );
         assert_eq!(
             entries[1].width,
-            2.0 * 7.0 + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
+            2.0 * 7.0 + INLINE_ICON_GAP_PX + crate::shell::layout::ICON_PX + MODULE_PADDING_X * 2.0
         );
     }
 
