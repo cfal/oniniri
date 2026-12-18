@@ -57,6 +57,13 @@ pub(crate) enum ChannelKind {
 }
 
 impl ChannelKind {
+    pub(super) fn maximum(self) -> i32 {
+        match self {
+            Self::Output => super::MAX_OUTPUT_VOLUME,
+            Self::Input => 100,
+        }
+    }
+
     fn verb_prefix(self) -> &'static str {
         match self {
             Self::Output => "sink",
@@ -78,6 +85,8 @@ pub(crate) struct Device {
     pub(crate) label: String,
     pub(crate) description: String,
     pub(crate) volume: i32,
+    // A local control limit for this device, independent of its server level.
+    pub(super) volume_limit: i32,
     pub(crate) muted: bool,
     pub(crate) available: bool,
     pub(crate) is_default: bool,
@@ -145,6 +154,14 @@ pub(crate) struct VolumeTarget {
 }
 
 impl VolumeTarget {
+    fn limit(&self, state: &Option<AudioState>) -> i32 {
+        state
+            .as_ref()
+            .and_then(|s| s.device(self.channel, &self.device))
+            .map_or(100, |d| d.volume_limit)
+            .min(self.channel.maximum())
+    }
+
     fn for_default(state: &AudioState, channel: ChannelKind) -> Option<Self> {
         state.default_device(channel).map(|device| Self {
             channel,
@@ -188,6 +205,7 @@ pub(crate) enum WriteOp {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum BackendCmd {
     Write(WriteOp),
+    OutputLimit { device: String, percent: i32 },
     Resume,
     Refresh,
 }
@@ -215,7 +233,7 @@ impl Drop for TaskGuard {
 
 pub(crate) fn volume_percent_from_pactl(raw: u64) -> i32 {
     let percent = raw.saturating_mul(100).saturating_add(32768) / 65536;
-    percent.min(100) as i32
+    percent.min(ChannelKind::Output.maximum() as u64) as i32
 }
 
 pub(crate) fn parse_info(text: &str) -> Result<(Option<String>, Option<String>), String> {
@@ -371,7 +389,8 @@ pub(crate) fn parse_devices_json(
             name: name.to_owned(),
             label: device_label(item, name),
             description,
-            volume: volume_percent_from_pactl(volume),
+            volume: volume_percent_from_pactl(volume).min(channel.maximum()),
+            volume_limit: 100,
             muted: item.get("mute").and_then(Value::as_bool).unwrap_or(false),
             available: ports_available(item),
             is_default: default_name == Some(name),
@@ -616,13 +635,14 @@ fn throttle_refresh(deadline: &mut Option<Instant>) {
 }
 
 fn queue_volume(
+    state: &Option<AudioState>,
     pending: &mut BTreeMap<VolumeTarget, i32>,
     overrides: &mut BTreeMap<VolumeTarget, i32>,
     deadline: &mut Option<Instant>,
     target: VolumeTarget,
     value: i32,
 ) {
-    let value = value.clamp(0, 100);
+    let value = value.clamp(0, target.limit(state));
     pending.insert(target.clone(), value);
     overrides.insert(target, value);
     if deadline.is_none() {
@@ -716,7 +736,7 @@ async fn write_volume(
     value: i32,
 ) -> Result<(), String> {
     let verb = format!("set-{}-volume", target.channel.verb_prefix());
-    let percent = format!("{}%", value.clamp(0, 100));
+    let percent = format!("{}%", value.clamp(0, target.channel.maximum()));
     run_pactl(
         options,
         &[verb.as_str(), target.device.as_str(), percent.as_str()],
@@ -746,7 +766,7 @@ async fn flush_pending_volumes(
             last_error = Some("Audio device is no longer available".to_owned());
             continue;
         }
-        if let Err(err) = write_volume(options, &target, value).await {
+        if let Err(err) = write_volume(options, &target, value.min(target.limit(raw_state))).await {
             overrides.remove(&target);
             last_error = Some(err);
         }
@@ -810,7 +830,19 @@ async fn refresh_and_confirm(
     read_retry_backoff: &mut Duration,
 ) -> bool {
     match read_audio_state(options).await {
-        Ok(state) => {
+        Ok(mut state) => {
+            // Keep an opt-in boost through refreshes for the same connected
+            // sink. A newly connected output always starts with a 100% limit.
+            if let Some(previous) = raw_state.as_ref() {
+                for device in &mut state.outputs {
+                    if let Some(old) = previous.device(ChannelKind::Output, &device.name)
+                        && old.available
+                        && device.available
+                    {
+                        device.volume_limit = old.volume_limit;
+                    }
+                }
+            }
             *raw_state = Some(state);
             *read_error = None;
             if clear_write_error {
@@ -844,7 +876,7 @@ fn publish_snapshot(
     if let Some(state) = &mut state {
         for (target, value) in overrides {
             if let Some(device) = state.device_mut(target.channel, &target.device) {
-                device.volume = (*value).clamp(0, 100);
+                device.volume = (*value).clamp(0, device.volume_limit);
             }
         }
     }
@@ -916,6 +948,33 @@ pub(crate) async fn run_backend(
                     break;
                 };
                 match command {
+                    BackendCmd::OutputLimit {device, percent} => {
+                        let target = VolumeTarget {channel: ChannelKind::Output, device};
+                        // Recheck an already committed level before reducing it. An
+                        // external mixer may have lowered it since the last event.
+                        if !pending_volumes.contains_key(&target) {
+                            refresh_and_confirm(
+                                &options, &mut raw_state, &mut read_error, &mut write_error,
+                                false, &mut overrides, &pending_volumes, &mut refresh_deadline,
+                                &mut read_retry_backoff,
+                            ).await;
+                        }
+                        if let Some(output) = raw_state.as_mut()
+                            .and_then(|s| s.device_mut(ChannelKind::Output, &target.device))
+                            .filter(|d| d.is_default && d.available)
+                            && super::OUTPUT_LIMITS.contains(&percent)
+                        {
+                            let previous = output.volume_limit;
+                            output.volume_limit = percent;
+                            let value = pending_volumes.get(&target).copied().unwrap_or(output.volume);
+                            if percent <= previous && value > percent {
+                                queue_volume(
+                                    &raw_state, &mut pending_volumes, &mut overrides,
+                                    &mut volume_deadline, target, percent,
+                                );
+                            }
+                        }
+                    }
                     BackendCmd::Write(op) => {
                         if is_route_change(&op) && !pending_volumes.is_empty() {
                             volume_deadline = None;
@@ -935,6 +994,7 @@ pub(crate) async fn run_backend(
                                     resolve_volume_target(&raw_state, channel, device.as_deref())
                                 {
                                     queue_volume(
+                                        &raw_state,
                                         &mut pending_volumes,
                                         &mut overrides,
                                         &mut volume_deadline,
@@ -955,8 +1015,9 @@ pub(crate) async fn run_backend(
                                 if let Some(target) = &existing_target
                                     && let Some(base) = overrides.get(target).copied()
                                 {
-                                    let value = base.saturating_add(delta).clamp(0, 100);
+                                    let value = base.saturating_add(delta);
                                     queue_volume(
+                                        &raw_state,
                                         &mut pending_volumes,
                                         &mut overrides,
                                         &mut volume_deadline,
@@ -998,10 +1059,14 @@ pub(crate) async fn run_backend(
                                                     })
                                                     .map(|device| device.volume)
                                             });
-                                            if let Some(base) = base {
-                                                let value =
-                                                    base.saturating_add(delta).clamp(0, 100);
+                                            // An external mixer can exceed the chosen cap.
+                                            // Scrolling up must never turn it down.
+                                            if let Some(base) = base
+                                                && (delta < 0 || base < target.limit(&raw_state))
+                                            {
+                                                let value = base.saturating_add(delta);
                                                 queue_volume(
+                                                    &raw_state,
                                                     &mut pending_volumes,
                                                     &mut overrides,
                                                     &mut volume_deadline,
@@ -1344,7 +1409,9 @@ mod tests {
         assert_eq!(volume_percent_from_pactl(32768), 50);
         assert_eq!(volume_percent_from_pactl(49152), 75);
         assert_eq!(volume_percent_from_pactl(65536), 100);
-        assert_eq!(volume_percent_from_pactl(98304), 100);
+        assert_eq!(volume_percent_from_pactl(98304), 150);
+        assert_eq!(volume_percent_from_pactl(131072), 200);
+        assert_eq!(volume_percent_from_pactl(u64::MAX), 200);
     }
 
     #[test]

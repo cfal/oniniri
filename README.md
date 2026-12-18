@@ -111,7 +111,7 @@ Click a module again or press Escape to dismiss its panel. Right-click Bluetooth
 | Module | Controls |
 | --- | --- |
 | Tray | Keep `nm-applet` running and the tray enabled for its network list, VPNs, radio toggles and connection editor. Oniniri hides the duplicate icon while Network can open that menu. |
-| Sound | Drag the output and microphone sliders to adjust volume as you move. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
+| Sound | Drag the output and microphone sliders to adjust volume as you move. Choose an **Output limit** of 100% (default), 150% or 200%. Scroll to adjust output, right-click to mute or unmute output, middle-click for GNOME Sound Settings. |
 | Bluetooth | Show connected, paired and other known devices. Choose **Open Blueman** to manage or pair devices. Oniniri hides the duplicate Blueman tray icon and leaves the applet running. |
 | Network | Click for Wi-Fi, mobile data and VPNs in one panel. Right-click opens the NetworkManager applet menu when available and the Network panel otherwise. If the applet temporarily removes a submenu during a scan, choose **Open Network** or wait for the list to return. |
 | Brightness | Click the sun and drag the slider to adjust the screen as you move. Use − and + for 20-point steps or scroll for smaller steps. Reads on resume never set a level. |
@@ -119,6 +119,8 @@ Click a module again or press Escape to dismiss its panel. Right-click Bluetooth
 | Clock, throughput | The clock shows times like 6:14 PM. Click for a calendar or right-click for the date. The fixed-width speed display shows download above upload. Hover for individual interface rates. |
 
 The **Idle inhibitor** in Power stays on after you close the popup. Turn it off in Power to resume normal idle behavior. Keep swayidle and its before-sleep lock hook running.
+
+Raising the output limit unlocks more slider and scroll range without turning up the volume. Lowering the limit also turns down an output above that limit. A marker shows 100% on the slider. The amber range above it can distort sound. Each connected output has its own limit until the audio service restarts or the device disappears. The microphone stays capped at 100%. Compositor volume shortcuts that call an external mixer keep their own limits.
 
 Audio uses `pactl` against PipeWire's PulseAudio interface. Networking uses NetworkManager, ModemManager and BlueZ. Power controls use UPower, power profiles and logind. Some actions require your existing authorization agent. For GNOME Sound Settings the bar can use the existing `~/.config/waybar/open-sound-settings.sh` helper. Without it, the bar launches GNOME Settings directly.
 

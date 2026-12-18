@@ -99,6 +99,7 @@ pub(crate) const ACCENT: u32 = 0x63e1a2;
 pub(crate) const ACCENT_TEXT: u32 = 0x10151c;
 pub(crate) const DISABLED: u32 = 0x7b899e;
 pub(crate) const TRACK: u32 = 0x39485c;
+const BOOST: u32 = 0xf6c85f;
 
 const POPUP_KEY_CONTEXT: &str = "OniniriPopup";
 const PASSWORD_KEY_CONTEXT: &str = "PanelPasswordInput";
@@ -189,6 +190,13 @@ fn is_brightness_stepper(items: &[Item]) -> bool {
     items.len() == 3 && items.iter().any(|item| item.id == "link-brightness")
 }
 
+fn is_output_limit_row(items: &[Item]) -> bool {
+    items.len() == 3
+        && items
+            .iter()
+            .all(|item| item.id.starts_with("output-limit-"))
+}
+
 fn is_profile_row(items: &[Item]) -> bool {
     items.len() == 3 && items.iter().all(|item| item.id.starts_with("profile-"))
 }
@@ -202,7 +210,7 @@ fn profile_row_tile_width() -> f32 {
 }
 
 fn buttons_row_height_for_items(items: &[Item]) -> f32 {
-    if is_brightness_stepper(items) {
+    if is_brightness_stepper(items) || is_output_limit_row(items) {
         BUTTON_HEIGHT
     } else if is_profile_row(items) {
         TILE_HEIGHT
@@ -2508,8 +2516,20 @@ impl Popup {
         let focus_handle = control.focus_handle.clone();
         let display = control.model.display_value(value, min, max);
         let (lo, hi) = normalize_range(min, max);
-        let value_text = if lo == 0 && hi == 100 {
-            format!("{}%", display)
+        let audio = command.service == Service::Audio;
+        // A different mixer can leave the output above the chosen limit.
+        // Keep the actual reading visible until the next explicit adjustment.
+        let reading = if audio
+            && value > hi
+            && !control.model.dragging
+            && control.model.pending_value.is_none()
+        {
+            value
+        } else {
+            display
+        };
+        let value_text = if audio || (lo == 0 && hi == 100) {
+            format!("{reading}%")
         } else {
             display.to_string()
         };
@@ -2589,6 +2609,35 @@ impl Popup {
                         fill_bounds,
                         gpui::Corners::all(px(3.)),
                         rgb(ACCENT),
+                        gpui::Edges::all(px(0.)),
+                        gpui::transparent_black(),
+                        gpui::BorderStyle::default(),
+                    ));
+                }
+                if audio && hi > 100 {
+                    // Mark unity gain and color just the amplified part of the fill.
+                    let unity = track_width * fraction_from_value(100, lo, hi);
+                    let split = track_left + unity;
+                    if fill_width > unity {
+                        window.paint_quad(quad(
+                            Bounds::new(
+                                point(split, track_y),
+                                size(fill_width - unity, track_height),
+                            ),
+                            gpui::Corners::all(px(0.)),
+                            rgb(BOOST),
+                            gpui::Edges::all(px(0.)),
+                            gpui::transparent_black(),
+                            gpui::BorderStyle::default(),
+                        ));
+                    }
+                    window.paint_quad(quad(
+                        Bounds::new(
+                            point(split - px(1.), track_y - px(3.)),
+                            size(px(2.), track_height + px(6.)),
+                        ),
+                        gpui::Corners::all(px(1.)),
+                        rgb(TEXT),
                         gpui::Edges::all(px(0.)),
                         gpui::transparent_black(),
                         gpui::BorderStyle::default(),
@@ -2694,6 +2743,7 @@ impl Popup {
             .tab_stop(true)
             .role(Role::Slider)
             .aria_label(SharedString::from(label.clone()))
+            .aria_value(SharedString::from(value_text.clone()))
             .aria_numeric_value(display as f64)
             .aria_min_numeric_value(lo as f64)
             .aria_max_numeric_value(hi as f64)
@@ -2726,7 +2776,7 @@ impl Popup {
                     )
                     .child(
                         div()
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(if audio && reading > 100 { BOOST } else { MUTED }))
                             .text_size(px(13.))
                             .child(value_text),
                     ),
@@ -3197,15 +3247,25 @@ impl Render for Popup {
                     if items.is_empty() {
                         continue;
                     }
-                    if is_profile_row(items) {
-                        let profile_width = profile_row_tile_width();
+                    let limit_row = is_output_limit_row(items);
+                    if limit_row || is_profile_row(items) {
+                        let button_width = if limit_row {
+                            72.0
+                        } else {
+                            profile_row_tile_width()
+                        };
                         let mut row_el = div()
-                            .id(("panel-profile-row", ix))
+                            .id(("panel-choices", ix))
                             .flex()
                             .flex_row()
                             .items_center()
                             .gap(px(BUTTON_GAP))
-                            .w_full();
+                            .w_full()
+                            .when(limit_row, |row| {
+                                row.child(
+                                    div().flex_1().text_color(rgb(MUTED)).child("Output limit"),
+                                )
+                            });
                         for item in items {
                             let identity = button_identity(self.buttons_generation, item);
                             let occurrence = *occurrences.entry(identity.action_hash).or_insert(0);
@@ -3213,10 +3273,10 @@ impl Render for Popup {
                             row_el = row_el.child(self.render_button(
                                 item,
                                 ButtonPresentation {
-                                    span: ButtonSpan::Fixed(profile_width),
+                                    span: ButtonSpan::Fixed(button_width),
                                     tall: false,
                                     inline_detail: false,
-                                    vertical: true,
+                                    vertical: !limit_row,
                                     identity,
                                     occurrence,
                                     hover_enabled,
@@ -4304,6 +4364,21 @@ mod tests {
             item("brightness-up", "+", Action::Close),
         ]);
         assert_eq!(brightness_row, BUTTON_HEIGHT);
+    }
+
+    #[test]
+    fn output_limit_choices_fit_one_button_row() {
+        let choices = [100, 150, 200].map(|percent| {
+            item(
+                &format!("output-limit-{percent}"),
+                &format!("{percent}%"),
+                Action::Close,
+            )
+        });
+        assert!(is_output_limit_row(&choices));
+        assert_eq!(buttons_row_height_for_items(&choices), BUTTON_HEIGHT);
+        assert!(!is_output_limit_row(&choices[..2]));
+        assert!(!is_profile_row(&choices));
     }
 
     #[test]

@@ -17,6 +17,8 @@ use tokio::sync::{mpsc, watch};
 const MODULE_ID: &str = "sound";
 const PANEL_ID: &str = "audio";
 const VOLUME_STEP: i32 = 5;
+const MAX_OUTPUT_VOLUME: i32 = 200;
+const OUTPUT_LIMITS: [i32; 3] = [100, 150, MAX_OUTPUT_VOLUME];
 const MAX_LISTED_DEVICES: usize = 16;
 const MAX_LISTED_CARDS: usize = 8;
 const MAX_LISTED_PROFILES: usize = 8;
@@ -155,12 +157,22 @@ fn translate_command(command: &Command) -> Option<BackendCmd> {
     match verb {
         "resume" => Some(BackendCmd::Resume),
         "refresh" => Some(BackendCmd::Refresh),
+        "output-limit"
+            if command.target == "sink"
+                && valid_peer_arg(&command.input)
+                && OUTPUT_LIMITS.contains(&command.value) =>
+        {
+            Some(BackendCmd::OutputLimit {
+                device: command.input.clone(),
+                percent: command.value,
+            })
+        }
         "set-volume" | "volume" => {
             let channel = parse_channel(&command.target)?;
             let device = optional_device_input(command)?;
             make(WriteOp::SetVolume {
                 channel,
-                value: command.value.clamp(0, 100),
+                value: command.value.clamp(0, channel.maximum()),
                 device,
             })
         }
@@ -314,7 +326,7 @@ fn sound_detail(output: Option<&Device>) -> String {
             let level = if device.muted {
                 "Muted".to_owned()
             } else {
-                format!("{}%", device.volume.clamp(0, 100))
+                format!("{}%", device.volume)
             };
             let device = one_line(&device.label, MAX_DETAIL_DEVICE_CHARS);
             if device.is_empty() {
@@ -332,7 +344,7 @@ fn build_sound_item(snapshot: &BackendSnapshot, settings: &Settings) -> Item {
     let output = state.and_then(AudioState::default_output);
     let input = state.and_then(AudioState::default_input);
     let text = match output {
-        Some(device) => device.volume.clamp(0, 100).to_string(),
+        Some(device) => device.volume.to_string(),
         None => "—".to_owned(),
     };
     let mut tooltip_lines = Vec::new();
@@ -340,7 +352,7 @@ fn build_sound_item(snapshot: &BackendSnapshot, settings: &Settings) -> Item {
         Some(device) => tooltip_lines.push(format!(
             "Output: {} · {}%{}",
             one_line(&device.label, 48),
-            device.volume.clamp(0, 100),
+            device.volume,
             if device.muted { " · muted" } else { "" }
         )),
         None => tooltip_lines.push("No output device".to_owned()),
@@ -499,8 +511,37 @@ fn mute_button(channel: ChannelKind, device: &Device) -> Item {
     }
 }
 
+fn output_limits(device: &Device) -> Row {
+    Row::Buttons(
+        OUTPUT_LIMITS
+            .into_iter()
+            .map(|percent| {
+                let selected = device.volume_limit == percent;
+                let mut tooltip = format!("Set the output limit to {percent}%");
+                if selected {
+                    tooltip.push_str(" (selected)");
+                }
+                if percent > 100 {
+                    tooltip.push_str(". Boosting above 100% can distort sound.");
+                }
+                Item {
+                    id: format!("output-limit-{percent}"),
+                    text: format!("{percent}%"),
+                    tooltip,
+                    background: selected.then_some(crate::panels::ACCENT),
+                    foreground: selected.then_some(crate::panels::ACCENT_TEXT),
+                    left: Action::Send(
+                        bound_command("output-limit", "sink", Some(device)).value(percent),
+                    ),
+                    ..Default::default()
+                }
+            })
+            .collect(),
+    )
+}
+
 fn volume_slider(channel: ChannelKind, device: &Device) -> Row {
-    let value = device.volume.clamp(0, 100);
+    let value = device.volume;
     let label = match channel {
         ChannelKind::Output => "Output volume",
         ChannelKind::Input => "Input volume",
@@ -514,7 +555,7 @@ fn volume_slider(channel: ChannelKind, device: &Device) -> Row {
         label: label.to_owned(),
         value,
         min: 0,
-        max: 100,
+        max: device.volume_limit,
         command,
     }
 }
@@ -578,6 +619,9 @@ fn push_channel_rows(
     match default_device {
         Some(device) if device.available => {
             rows.push(volume_slider(channel, device));
+            if channel == ChannelKind::Output && valid_peer_arg(&device.name) {
+                rows.push(output_limits(device));
+            }
             rows.push(Row::Buttons(vec![mute_button(channel, device)]));
         }
         Some(_) => {

@@ -186,7 +186,7 @@ try:
         default_key = "default_sink" if key == "sinks" else "default_source"
         target = args[1]
         pct = int(args[2].rstrip("%"))
-        value = max(0, min(65536, (pct * 65536 + 50) // 100))
+        value = max(0, min(131072, (pct * 65536 + 50) // 100))
         for item in state.get(key, []):
             selected = item["name"] == target
             if key == "sinks" and target == "@DEFAULT_SINK@" and item["name"] == state.get(default_key):
@@ -882,10 +882,10 @@ fn translates_commands_safely() {
         Some(BackendCmd::Refresh)
     );
     assert_eq!(
-        translate_command(&Command::new(Service::Audio, "set-volume", "sink").value(140)),
+        translate_command(&Command::new(Service::Audio, "set-volume", "sink").value(240)),
         Some(BackendCmd::Write(WriteOp::SetVolume {
             channel: ChannelKind::Output,
-            value: 100,
+            value: 200,
             device: None
         }))
     );
@@ -1064,6 +1064,181 @@ async fn starts_and_publishes_state_from_fake_pactl() {
     }
     assert!(harness.env.log().contains("--format=json info"));
     harness.close().await;
+}
+
+fn limit_command(view: &View, percent: i32) -> Command {
+    let button = find_button(audio_panel(view), &format!("{percent}%")).unwrap();
+    let Action::Send(command) = &button.left else {
+        panic!("missing limit action")
+    };
+    assert_eq!(command.verb, "output-limit");
+    assert_eq!(command.value, percent);
+    command.clone()
+}
+
+fn has_output_limit(view: &View, limit: i32) -> bool {
+    view.panels.get("audio").is_some_and(|panel| {
+        panel.rows.iter().any(|row| {
+            matches!(row, Row::Slider { label, max, .. } if label == "Output volume" && *max == limit)
+        })
+    })
+}
+
+#[tokio::test]
+async fn output_limits_extend_slider_and_wheel_without_raising_volume_or_boosting_mic() {
+    let mut harness = Harness::start(FakeEnv::new());
+    let initial = harness.wait_view(|view| has_output_limit(view, 100)).await;
+    assert!(
+        find_button(audio_panel(&initial), "100%")
+            .unwrap()
+            .background
+            .is_some()
+    );
+    let enable = limit_command(&initial, 150);
+    assert_eq!(enable.input, SINK_DEFAULT);
+    harness.send(enable).await;
+    let extended = harness.wait_view(|view| has_output_limit(view, 150)).await;
+    assert_eq!(sound_item(&extended).text, "50");
+    assert_eq!(harness.env.log_count("set-sink-volume"), 0);
+    assert!(
+        find_button(audio_panel(&extended), "150%")
+            .unwrap()
+            .background
+            .is_some()
+    );
+    assert!(
+        audio_panel(&extended).rows.iter().any(
+            |row| matches!(row, Row::Slider { label, max: 100, .. } if label == "Input volume")
+        )
+    );
+    let slider = audio_panel(&extended)
+        .rows
+        .iter()
+        .find_map(|row| match row {
+            Row::Slider { command, .. } if command.target == "sink" => Some(command.clone()),
+            _ => None,
+        })
+        .unwrap();
+    harness.send(slider.clone().value(145)).await;
+    let Action::Send(up) = &sound_item(&extended).up else {
+        panic!()
+    };
+    for _ in 0..3 {
+        harness.send(up.clone()).await;
+    }
+    let boosted = harness.wait_view(|v| sound_item(v).text == "150").await;
+    assert!(sound_item(&boosted).tooltip.contains("150%"));
+    assert!(sound_item(&boosted).detail.starts_with("150%"));
+    assert_eq!(
+        slider_value(audio_panel(&boosted), "Output volume"),
+        Some(150)
+    );
+    harness.send(limit_command(&boosted, 200)).await;
+    let full = harness.wait_view(|view| has_output_limit(view, 200)).await;
+    assert_eq!(sound_item(&full).text, "150");
+    harness.send(slider.value(210)).await;
+    harness
+        .send(Command::new(Service::Audio, "set-volume", "source").value(180))
+        .await;
+    let env = harness.close().await;
+    assert_eq!(sink_raw_volume(&env.state(), SINK_DEFAULT), Some(raw(200)));
+    assert_eq!(
+        source_raw_volume(&env.state(), SOURCE_DEFAULT),
+        Some(raw(100))
+    );
+}
+
+#[tokio::test]
+async fn lowering_output_limit_caps_pending_and_confirmed_writes() {
+    let mut harness = Harness::start(FakeEnv::new());
+    let initial = harness.wait_view(|v| has_output_limit(v, 100)).await;
+    harness.send(limit_command(&initial, 200)).await;
+    harness.wait_view(|v| has_output_limit(v, 200)).await;
+    harness
+        .send(Command::new(Service::Audio, "set-volume", "sink").value(185))
+        .await;
+    harness.send(limit_command(&initial, 150)).await;
+    harness
+        .wait_view(|v| has_output_limit(v, 150) && sound_item(v).text == "150")
+        .await;
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while sink_raw_volume(&harness.env.state(), SINK_DEFAULT) != Some(raw(150)) {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!harness.env.log().contains("185%"));
+    harness.send(limit_command(&initial, 100)).await;
+    harness
+        .wait_view(|v| has_output_limit(v, 100) && sound_item(v).text == "100")
+        .await;
+    let env = harness.close().await;
+    assert_eq!(sink_raw_volume(&env.state(), SINK_DEFAULT), Some(raw(100)));
+}
+
+#[tokio::test]
+async fn external_boost_is_reported_and_lower_limit_checks_current_level() {
+    let env = FakeEnv::new();
+    let mut state = env.state();
+    set_sink_volume_in_state(&mut state, SINK_DEFAULT, 140);
+    env.set_state(&state);
+    let mut harness = Harness::start(env);
+    let initial = harness.wait_view(|v| has_output_limit(v, 100)).await;
+    assert_eq!(sound_item(&initial).text, "140");
+    let Action::Send(up) = &sound_item(&initial).up else {
+        panic!()
+    };
+    harness.send(up.clone()).await;
+    harness.send(limit_command(&initial, 150)).await;
+    let extended = harness.wait_view(|v| has_output_limit(v, 150)).await;
+    assert_eq!(sound_item(&extended).text, "140");
+    // The mixer changes before its next subscription notification.
+    set_sink_volume_in_state(&mut state, SINK_DEFAULT, 35);
+    harness.env.set_state(&state);
+    harness.send(limit_command(&extended, 100)).await;
+    harness
+        .wait_view(|v| has_output_limit(v, 100) && sound_item(v).text == "35")
+        .await;
+    let env = harness.close().await;
+    assert_eq!(env.log_count("set-sink-volume"), 0);
+}
+
+#[tokio::test]
+async fn boost_is_bound_to_the_selected_output_and_survives_refresh() {
+    let mut harness = Harness::start(FakeEnv::new());
+    let initial = harness.wait_view(|v| has_output_limit(v, 100)).await;
+    let mut invalid = limit_command(&initial, 150);
+    invalid.value = 199;
+    assert!(translate_command(&invalid).is_none());
+    invalid.value = 150;
+    invalid.target = "source".into();
+    assert!(translate_command(&invalid).is_none());
+    harness.send(limit_command(&initial, 150)).await;
+    harness
+        .send(Command::new(Service::Audio, "set-default-sink", SINK_BT))
+        .await;
+    let bt = harness
+        .wait_view(|v| has_output_limit(v, 100) && sound_item(v).text == "70")
+        .await;
+    assert_eq!(limit_command(&bt, 200).input, SINK_BT);
+    harness.send(limit_command(&initial, 200)).await; // stale button
+    harness
+        .send(Command::new(Service::Audio, "set-volume", "sink").value(180))
+        .await;
+    harness
+        .send(Command::new(
+            Service::Audio,
+            "set-default-sink",
+            SINK_DEFAULT,
+        ))
+        .await;
+    harness
+        .wait_view(|v| has_output_limit(v, 150) && sound_item(v).text == "50")
+        .await;
+    let env = harness.close().await;
+    assert_eq!(sink_raw_volume(&env.state(), SINK_BT), Some(raw(100)));
+    assert_eq!(sink_raw_volume(&env.state(), SINK_DEFAULT), Some(raw(50)));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
